@@ -32,7 +32,7 @@ import {
 } from "./PullRequestProvider.ts";
 import * as PullRequestProviderRegistryLayer from "./PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./PullRequestService.ts";
-import { PullRequestReleaseTracker } from "./pullRequestReleases.ts";
+import { PullRequestReleaseReadError, PullRequestReleaseTracker } from "./pullRequestReleases.ts";
 import * as PullRequestObservations from "./PullRequestObservations.ts";
 import * as PullRequestViewedFilesStore from "./PullRequestViewedFilesStore.ts";
 import * as NodeSqliteClient from "../persistence/NodeSqliteClient.ts";
@@ -163,6 +163,7 @@ const stubProvider = (
   capabilities,
   getViewer: () => Effect.succeed("octocat"),
   listChangeRequests: () => Effect.succeed([]),
+  listMergedChangeRequests: unreachable("listMergedChangeRequests"),
   getChangeRequest: unreachable("getChangeRequest"),
   getChangeRequestActivity: unreachable("getChangeRequestActivity"),
   getDiff: unreachable("getDiff"),
@@ -3672,6 +3673,7 @@ describe("PullRequestService viewed files", () => {
                   ],
                   isShallow: false,
                 },
+                readBucket: () => Effect.succeed(null),
                 classify: () =>
                   Effect.succeed({
                     mergeCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -3745,6 +3747,152 @@ describe("PullRequestService viewed files", () => {
           });
         }).pipe(Effect.provide(customLayer));
       }),
+  );
+
+  it.effect("lists one release in full, keeping only the rows whose commits are in it", () =>
+    Effect.gen(function* () {
+      withProjects([
+        project({
+          id: "project-alpha",
+          title: "Alpha",
+          provider: "github",
+          repository: "octocat/example-app",
+        }),
+        project({
+          id: "project-broken",
+          title: "Broken",
+          provider: "github",
+          repository: "octocat/broken",
+        }),
+        project({
+          id: "project-unreadable",
+          title: "Unreadable",
+          provider: "github",
+          repository: "octocat/unreadable",
+        }),
+      ]);
+      let latestStable = { tag: "v0.15.2", sha: "d".repeat(40), commitCount: 28 };
+      const inRelease = "a".repeat(40);
+      const row = (number: number, sha: string) => ({
+        number,
+        title: `Change ${number}`,
+        url: `https://github.com/octocat/example-app/pull/${number}`,
+        author: null,
+        headBranch: `feature/${number}`,
+        baseBranch: "main",
+        state: "merged" as const,
+        isDraft: false,
+        additions: 1,
+        deletions: 0,
+        createdAt: "2026-12-20T10:00:00Z",
+        updatedAt: "2026-12-21T10:00:00Z",
+        settledAt: "2026-12-21T10:00:00Z",
+        mergeCommitShas: [sha],
+        reviewRequestedLogins: [],
+        labels: [],
+      });
+      const asked: string[] = [];
+      const provider: PullRequestProviderApi = {
+        ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+        getRepositoryAccess: () =>
+          Effect.succeed({
+            writeAccess: "allowed" as const,
+            mergeMethods: ["squash" as const],
+            defaultBranch: "main",
+          }),
+        listChangeRequests: unreachable("listChangeRequests"),
+        listMergedChangeRequests: (input) => {
+          asked.push(`${input.repository} ${input.baseBranch} ${input.mergedSince}`);
+          return input.repository === "octocat/broken"
+            ? Effect.fail(
+                new PullRequestProviderError({
+                  provider: "github",
+                  operation: "list",
+                  reason: "failed",
+                  detail: "HTTP 502",
+                }),
+              )
+            : Effect.succeed({
+                rows: [row(7, inRelease), row(8, "b".repeat(40))],
+                capped: true,
+              });
+        },
+      };
+      const tracker = PullRequestReleaseTracker.of({
+        resolveForProject: (input) =>
+          Effect.succeed({
+            track: {
+              projectId: input.projectId,
+              defaultBranch: "main",
+              headSha: "c".repeat(40),
+              unreleasedCommitCount: 0,
+              prereleaseCommitCount: 0,
+              prereleases: [],
+              latestStable: { ...latestStable, taggedAt: "2026-12-22T05:32:57Z", commitIndex: 262 },
+              isShallow: false,
+            },
+            classify: () => Effect.succeed({}),
+            readBucket: (channel) =>
+              input.projectId === "project-unreadable"
+                ? Effect.fail(new PullRequestReleaseReadError({ channel }))
+                : Effect.succeed({
+                    commitCount: latestStable.commitCount,
+                    mergedSince: "2026-12-21T00:00:00.000Z",
+                    mergedUntil: "2026-12-23T00:00:00.000Z",
+                    place: (shas) =>
+                      shas.includes(inRelease)
+                        ? {
+                            mergeCommitSha: inRelease,
+                            release: { channel: "stable", tag: latestStable.tag, commitIndex: 262 },
+                          }
+                        : null,
+                  }),
+          }),
+        invalidateProjects: () => Effect.void,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* PullRequestService.PullRequestService;
+        const list = (force?: true) =>
+          service.list({ state: "merged", release: "stable", ...(force ? { force } : {}) });
+        const listing = yield* list();
+        assert.deepStrictEqual(
+          listing.entries.map((entry) => [entry.number, entry.release, entry.viewerWriteAccess]),
+          [[7, { channel: "stable", tag: "v0.15.2", commitIndex: 262 }, "allowed"]],
+        );
+        assert.isTrue(listing.releaseListCapped);
+        // One repository failing, at its host or in Git, leaves the other's rows in place.
+        assert.deepStrictEqual(
+          listing.errors.map((error) => error.repository),
+          ["octocat/broken", "octocat/unreadable"],
+        );
+        assert.deepStrictEqual(asked, [
+          "octocat/example-app main 2026-12-21T00:00:00.000Z",
+          "octocat/broken main 2026-12-21T00:00:00.000Z",
+        ]);
+
+        yield* list();
+        assert.equal(asked.length, 2);
+        yield* list(true);
+        assert.equal(asked.length, 4);
+        // A new tag is a different release, so the old one's rows do not answer for it.
+        latestStable = { tag: "v0.16.0", sha: "e".repeat(40), commitCount: 3 };
+        assert.equal((yield* list()).entries[0]?.release?.tag, "v0.16.0");
+      }).pipe(
+        Effect.provide(
+          PullRequestService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+                projectionsLayer,
+                PullRequestObservations.layer,
+                Layer.succeed(PullRequestReleaseTracker, tracker),
+              ),
+            ),
+          ),
+        ),
+      );
+    }),
   );
 
   it.effect(

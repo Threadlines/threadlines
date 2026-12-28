@@ -507,6 +507,52 @@ describe("GitHubPullRequestProvider.listChangeRequests", () => {
     ...input.overrides,
   });
 
+  it.effect(
+    "searches a release's pull requests by when they merged, and says when it hit the limit",
+    () =>
+      Effect.gen(function* () {
+        const sha = "a".repeat(40);
+        mockExecute.mockReturnValue(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify([
+                {
+                  ...listRow({ number: 7, author: { login: "octocat" } }),
+                  state: "MERGED",
+                  mergedAt: "2026-08-31T10:00:00Z",
+                  mergeCommit: { oid: sha },
+                },
+                { number: "a row gh sent in a shape we cannot use" },
+              ]),
+            ),
+          ),
+        );
+        const provider = yield* GitHubPullRequestProvider.make();
+        const read = (limit: number) =>
+          provider.listMergedChangeRequests({
+            ...repository,
+            baseBranch: "main",
+            mergedSince: "2026-08-30T00:00:00.000Z",
+            mergedUntil: "2026-09-01T00:00:00.000Z",
+            limit,
+          });
+
+        const listing = yield* read(500);
+        assert.deepStrictEqual(
+          listing.rows.map((row) => [row.number, row.mergeCommitShas]),
+          [[7, [sha]]],
+        );
+        assert.isFalse(listing.capped);
+        const args = calls()[0]!.args;
+        assert.strictEqual(args[args.indexOf("--base") + 1], "main");
+        assert.strictEqual(
+          args[args.indexOf("--search") + 1],
+          "merged:2026-08-30T00:00:00.000Z..2026-09-01T00:00:00.000Z",
+        );
+        assert.isTrue((yield* read(2)).capped);
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("batches uncached protection rules for different base branches", () =>
     Effect.gen(function* () {
       mockExecute.mockImplementation((input) => {

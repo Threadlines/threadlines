@@ -443,6 +443,10 @@
       "types": "./src/pullRequestDismissals.ts",
       "import": "./src/pullRequestDismissals.ts"
     },
+    "./pullRequestReleases": {
+      "types": "./src/pullRequestReleases.ts",
+      "import": "./src/pullRequestReleases.ts"
+    },
     "./pullRequestPolling": {
       "types": "./src/pullRequestPolling.ts",
       "import": "./src/pullRequestPolling.ts"

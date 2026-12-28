@@ -77,6 +77,8 @@ const PREVIEW_API_VERSION = "7.1-preview";
 const MERGE_TIMEOUT_MS = 60_000;
 const ITERATION_CHANGES_PAGE_SIZE = 1_000;
 const MAX_ITERATION_CHANGE_PAGES = 10;
+const MERGED_LIST_PAGE_SIZE = 200;
+const MERGED_LIST_MAX_ROWS = 2_000;
 const ITEMS_BATCH_SIZE = 100;
 // `az devops invoke` prints only the JSON body (not HTTP response headers such
 // as `x-ms-continuationtoken`), so request up to 1,000 commits in one page.
@@ -1032,6 +1034,53 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
         ],
         decode: decodeAzureDevOpsPullRequestListJson,
       }).pipe(Effect.map((rows) => rows.map(toChangeRequest))),
+
+    // `az` cannot filter by time, so this reads back through the completed pull
+    // requests, newest first, until a whole page closed before the span.
+    listMergedChangeRequests: (input) =>
+      Effect.gen(function* () {
+        const rows: ProviderChangeRequest[] = [];
+        for (let skip = 0; skip < MERGED_LIST_MAX_ROWS; skip += MERGED_LIST_PAGE_SIZE) {
+          const page = yield* read({
+            operation: "list",
+            subject: "PR list",
+            cwd: input.cwd,
+            args: [
+              "repos",
+              "pr",
+              "list",
+              ...detectArgs,
+              "--repository",
+              repositoryName(input.repository),
+              ...statusArgs("merged"),
+              "--target-branch",
+              input.baseBranch,
+              "--include-links",
+              "--top",
+              String(MERGED_LIST_PAGE_SIZE),
+              "--skip",
+              String(skip),
+            ],
+            decode: decodeAzureDevOpsPullRequestPageJson,
+          });
+          const inSpan = page.rows.filter(
+            (row) =>
+              row.closedAt === null ||
+              (Date.parse(row.closedAt) >= Date.parse(input.mergedSince) &&
+                Date.parse(row.closedAt) <= Date.parse(input.mergedUntil)),
+          );
+          rows.push(...inSpan.map(toChangeRequest));
+          if (rows.length >= input.limit) break;
+          const beforeSpan =
+            page.rows.length > 0 &&
+            page.rows.every(
+              (row) =>
+                row.closedAt !== null && Date.parse(row.closedAt) < Date.parse(input.mergedSince),
+            );
+          if (page.rawCount < MERGED_LIST_PAGE_SIZE || beforeSpan) return { rows, capped: false };
+        }
+        return { rows, capped: true };
+      }),
 
     lookupChangeRequests: (input) =>
       Effect.gen(function* () {

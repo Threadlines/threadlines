@@ -330,4 +330,46 @@ describe("GitLabPullRequestProvider Phase 4C automation primitives", () => {
       assert.equal(lookup.branches.has("main"), false);
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("pages through a release's merge requests even when a row cannot be read", () =>
+    Effect.gen(function* () {
+      const mergeRequest = (iid: number) => ({
+        iid,
+        title: `Change ${iid}`,
+        web_url: `https://gitlab.com/acme/platform/tools/-/merge_requests/${iid}`,
+        source_branch: `feat/${iid}`,
+        target_branch: "main",
+        state: "merged",
+        created_at: "2026-08-30T10:00:00Z",
+        updated_at: "2026-08-31T10:00:00Z",
+        merged_at: "2026-08-31T10:00:00Z",
+      });
+      const paths: string[] = [];
+      mockExecute.mockImplementation((input) => {
+        const path = input.args[1] ?? "";
+        paths.push(path);
+        // A full first page with one malformed row still has a second page.
+        const rows = path.endsWith("page=1")
+          ? [{ iid: "bad" }, ...Array.from({ length: 99 }, (_, index) => mergeRequest(index + 1))]
+          : [mergeRequest(100)];
+        return Effect.succeed(processOutput(JSON.stringify(rows)));
+      });
+      const provider = yield* GitLabPullRequestProvider.make();
+      const read = (limit: number) =>
+        provider.listMergedChangeRequests({
+          ...repository,
+          baseBranch: "main",
+          mergedSince: "2026-08-30T00:00:00.000Z",
+          mergedUntil: "2026-09-01T00:00:00.000Z",
+          limit,
+        });
+
+      const all = yield* read(500);
+      assert.equal(all.rows.length, 100);
+      assert.isFalse(all.capped);
+      assert.include(paths[0], "target_branch=main");
+      assert.include(decodeURIComponent(paths[0]!), "merged_after=2026-08-30T00:00:00.000Z");
+      assert.isTrue((yield* read(50)).capped);
+    }).pipe(Effect.provide(layer)),
+  );
 });

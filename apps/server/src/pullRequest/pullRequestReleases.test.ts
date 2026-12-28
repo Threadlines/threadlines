@@ -494,4 +494,77 @@ describe("makePullRequestReleaseTracker", () => {
       }
     }),
   );
+
+  it.effect(
+    "counts the latest stable release from the one before it, and keeps older releases out of its bucket",
+    () =>
+      Effect.gen(function* () {
+        const repo = initRemoteAndClone();
+        const publisherClone = path.join(repo.root, "publisher");
+        try {
+          const baseTime = 1_765_500_000;
+          const c0 = commitFile(repo.cloneDir, "f.txt", "0", "c0", baseTime);
+          git(repo.cloneDir, ["tag", "v1.0.0", c0]);
+          const c1 = commitFile(repo.cloneDir, "f.txt", "1", "c1", baseTime + 60);
+          git(repo.cloneDir, ["push", "-u", "origin", "main", "--tags"]);
+          // v1.0.1 was cut on a release branch from another computer, so its
+          // tag is not on main and this clone has never seen its commit.
+          git(repo.root, ["clone", repo.bareRemote, publisherClone]);
+          git(publisherClone, ["checkout", "-b", "release/1.0"]);
+          const patch = commitFile(publisherClone, "patch.txt", "p", "patch", baseTime + 90);
+          git(publisherClone, ["tag", "v1.0.1", patch]);
+          git(publisherClone, ["push", "origin", "release/1.0", "--tags"]);
+          const c2 = commitFile(repo.cloneDir, "f.txt", "2", "c2", baseTime + 120);
+          const c3 = commitFile(repo.cloneDir, "f.txt", "3", "c3", baseTime + 180);
+          git(repo.cloneDir, ["tag", "v1.1.0", c3]);
+          const c4 = commitFile(repo.cloneDir, "f.txt", "4", "c4", baseTime + 240);
+          git(repo.cloneDir, ["push", "origin", "main", "--tags"]);
+
+          const tracker = yield* makePullRequestReleaseTracker();
+          const state = (yield* tracker.resolveForProject({
+            projectId,
+            workspaceRoot: repo.cloneDir,
+            remoteName: "origin",
+          }))!;
+          assert.equal(state.track.latestStable?.tag, "v1.1.0");
+          assert.equal(state.track.latestStable?.commitCount, 2);
+
+          const releaseOf = (sha: string) =>
+            state
+              .classify({ baseBranch: "main", mergeCommitShas: [sha] })
+              .pipe(Effect.map(({ release }) => release));
+          assert.deepEqual(yield* releaseOf(c2), {
+            channel: "stable",
+            tag: "v1.1.0",
+            commitIndex: 2,
+          });
+          assert.deepEqual(yield* releaseOf(c1), {
+            channel: "stable",
+            tag: "v1.0.1",
+            commitIndex: 3,
+            superseded: true,
+          });
+          assert.deepEqual(yield* releaseOf(c0), {
+            channel: "stable",
+            tag: "v1.0.0",
+            commitIndex: 4,
+            superseded: true,
+          });
+
+          const stable = (yield* state.readBucket("stable"))!;
+          assert.isBelow(Date.parse(stable.mergedSince), (baseTime + 120) * 1000);
+          assert.isAbove(Date.parse(stable.mergedUntil), (baseTime + 180) * 1000);
+          assert.deepEqual(stable.place([c2.slice(0, 12)]), {
+            mergeCommitSha: c2,
+            release: { channel: "stable", tag: "v1.1.0", commitIndex: 2 },
+          });
+          assert.isNull(stable.place([c1]));
+          assert.isNull(stable.place([c4]));
+          assert.isNotNull((yield* state.readBucket("unreleased"))?.place([c4]) ?? null);
+          assert.isNull(yield* state.readBucket("prerelease"));
+        } finally {
+          repo.cleanup();
+        }
+      }),
+  );
 });

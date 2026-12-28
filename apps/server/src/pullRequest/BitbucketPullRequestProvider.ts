@@ -405,6 +405,28 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
         }).pipe(Effect.map((page) => page.items.map(toChangeRequest))),
       ),
 
+    // Bitbucket filters on the last update, which is never before the merge. A
+    // later comment can move a row past the end of the span, so only the start
+    // is asked for. The state belongs in the query: Bitbucket ignores the
+    // `state` parameter beside one.
+    listMergedChangeRequests: (input) =>
+      withRepository("list", input.repository, ({ path }) =>
+        readPagesUpToLimit({
+          operation: "list",
+          subject: "PR list",
+          path: `${path}/pullrequests?q=${encodeURIComponent(
+            `state = "MERGED" AND updated_on >= ${input.mergedSince.replace("Z", "+00:00")} AND destination.branch.name = "${escapeBitbucketQueryValue(input.baseBranch)}"`,
+          )}&pagelen=${MAX_PAGE_SIZE}&sort=updated_on&fields=%2Bvalues.reviewers`,
+          maxPages: Math.ceil(input.limit / MAX_PAGE_SIZE),
+          decode: decodeBitbucketPullRequestPageJson,
+        }).pipe(
+          Effect.map(({ items, truncated }) => ({
+            rows: items.map(toChangeRequest),
+            capped: truncated,
+          })),
+        ),
+      ),
+
     getChangeRequest: (input) =>
       withRepository("detail", input.repository, ({ path, fullName }) =>
         Effect.gen(function* () {

@@ -30,7 +30,9 @@ import {
   refreshPullRequestList,
   useLoadedPullRequestEntries,
   usePullRequestLists,
+  usePullRequestReleaseRows,
   type PullRequestEnvironmentFailure,
+  type PullRequestReleaseRows,
 } from "../../lib/pullRequestsReactQuery";
 import { cn, newThreadId } from "../../lib/utils";
 import {
@@ -81,6 +83,7 @@ import {
   pullRequestReviewTone,
 } from "./pullRequestPresentation";
 import {
+  isInPullRequestReleaseBucket,
   formatPullRequestSelection,
   groupPullRequests,
   hasPullRequestProject,
@@ -115,6 +118,7 @@ import {
   buildPullRequestReleaseSections,
   describeEmptyPullRequestReleaseSummaryBucket,
   effectivePullRequestReleaseFilter,
+  isPullRequestReleaseBucketIncomplete,
   isPullRequestReleaseTimelineSort,
   pullRequestReleaseProjectEntries,
   pullRequestReleaseSummaryBuckets,
@@ -291,15 +295,35 @@ export function PullRequestsView({
       }),
     [filters, projects, snapshot.entries, snapshot.releaseTracks, state, workspaceRepositoryCount],
   );
-  const releaseProjectEntries = useMemo(
-    () => (releaseTrack ? pullRequestReleaseProjectEntries(snapshot.entries, releaseTrack) : []),
-    [releaseTrack, snapshot.entries],
-  );
   const releaseBuckets = useMemo(
     () => (releaseSummary ? pullRequestReleaseSummaryBuckets(releaseSummary) : null),
     [releaseSummary],
   );
   const releaseFilter = effectivePullRequestReleaseFilter(filters, releaseBuckets);
+  // The listing stops at its most recent rows, so a bucket that holds more
+  // commits than rows is read in full once the user picks it.
+  const releaseBucket = releaseBuckets?.find((bucket) => bucket.channel === releaseFilter);
+  const releaseRows = usePullRequestReleaseRows({
+    bucket:
+      releaseBucket && isPullRequestReleaseBucketIncomplete(releaseBucket)
+        ? releaseBucket
+        : undefined,
+    projectKey: filters.project.trim(),
+  });
+  const entries = useMemo(() => {
+    if (releaseRows.entries.length === 0) return snapshot.entries;
+    // The bucket's own rows win: their places in it were all read at once, so
+    // they stay in order after more work lands on the branch.
+    const inBucket = new Set(releaseRows.entries.map(pullRequestEntryKey));
+    return [
+      ...snapshot.entries.filter((entry) => !inBucket.has(pullRequestEntryKey(entry))),
+      ...releaseRows.entries,
+    ];
+  }, [releaseRows.entries, snapshot.entries]);
+  const releaseProjectEntries = useMemo(
+    () => (releaseTrack ? pullRequestReleaseProjectEntries(entries, releaseTrack) : []),
+    [entries, releaseTrack],
+  );
   const showsReleaseTimeline = releaseTrack !== null && isPullRequestReleaseTimelineSort(sort);
 
   // A release bucket belongs to the project whose summary set it, so a new
@@ -314,11 +338,11 @@ export function PullRequestsView({
   const visibleEntries = useMemo(
     () =>
       narrowPullRequests(
-        snapshot.entries.filter((entry) => matchesPullRequestQuery(entry, query)),
+        entries.filter((entry) => matchesPullRequestQuery(entry, query)),
         filters,
         { applyRelease: releaseFilter !== undefined },
       ),
-    [filters, query, releaseFilter, snapshot.entries],
+    [entries, filters, query, releaseFilter],
   );
   const releaseSections = useMemo(
     () =>
@@ -356,8 +380,8 @@ export function PullRequestsView({
   // Over every row, not just the visible ones: the selected pull request keeps
   // naming its thread while a search hides the row it came from.
   const threadsByEntryKey = useMemo(
-    () => linkThreadsToPullRequests(snapshot.entries, threads, projects),
-    [projects, snapshot.entries, threads],
+    () => linkThreadsToPullRequests(entries, threads, projects),
+    [entries, projects, threads],
   );
   const span = useMemo(() => resolvePullRequestListSpan(visibleEntries), [visibleEntries]);
 
@@ -513,7 +537,7 @@ export function PullRequestsView({
   // enough, and dropping it would make Escape the only way back.
   const selectedEntry = useMemo(() => {
     if (!effectiveSelection) return null;
-    const exactProjectMatch = snapshot.entries.find(
+    const exactProjectMatch = entries.find(
       (entry) =>
         entry.environmentId === effectiveSelection.environmentId &&
         entry.projectId === effectiveSelection.projectId &&
@@ -521,10 +545,10 @@ export function PullRequestsView({
     );
     return (
       exactProjectMatch ??
-      snapshot.entries.find((entry) => matchesPullRequestSelection(effectiveSelection, entry)) ??
+      entries.find((entry) => matchesPullRequestSelection(effectiveSelection, entry)) ??
       null
     );
-  }, [effectiveSelection, snapshot.entries]);
+  }, [effectiveSelection, entries]);
   // The panel addresses a pull request by host and repository as well as
   // number. The URL carries them, and a legacy link without host uses the
   // linked project's host before falling back to any matched list row.
@@ -576,7 +600,7 @@ export function PullRequestsView({
   const loadedEntries = useLoadedPullRequestEntries();
   const tabStatuses = useMemo(() => {
     const byId = new Map<string, PullRequestTabStatus>();
-    for (const entry of [...loadedEntries, ...snapshot.entries]) {
+    for (const entry of [...loadedEntries, ...entries]) {
       byId.set(
         pullRequestTabId({
           environmentId: entry.environmentId,
@@ -593,7 +617,7 @@ export function PullRequestsView({
       );
     }
     return byId;
-  }, [loadedEntries, snapshot.entries]);
+  }, [entries, loadedEntries]);
   useEffect(() => {
     markTabStatus(tabStatuses);
   }, [markTabStatus, tabStatuses]);
@@ -664,7 +688,10 @@ export function PullRequestsView({
     if (snapshot.environments.length === 0) {
       return <PullRequestsEmpty description="Pull requests need a newer Threadlines server." />;
     }
-    if (snapshot.isPending && visibleEntries.length === 0) {
+    if (
+      (snapshot.isPending || (releaseFilter !== undefined && releaseRows.isPending)) &&
+      visibleEntries.length === 0
+    ) {
       return <PullRequestsLoadingSkeleton />;
     }
     // Every computer failed, so the page itself says so and the notice above
@@ -723,6 +750,25 @@ export function PullRequestsView({
       const narrowedBeyondProject =
         query.trim().length > 0 ||
         pullRequestFilterChips(filters).some((chip) => chip.id !== "project");
+      if (releaseFilter !== undefined && releaseRows.hasFailed) {
+        return (
+          <PullRequestsEmpty
+            description="Couldn't load these pull requests."
+            action={
+              <Button variant="outline" size="sm" disabled={isRefreshing} onClick={handleRefresh}>
+                Try again
+              </Button>
+            }
+          />
+        );
+      }
+      if (
+        releaseFilter !== undefined &&
+        releaseRows.isCapped &&
+        !entries.some((entry) => isInPullRequestReleaseBucket(entry, releaseFilter))
+      ) {
+        return <PullRequestsEmpty description="This release is too far back to list." />;
+      }
       if (releaseFilter !== undefined && releaseSummary) {
         return (
           <PullRequestsEmpty
@@ -954,6 +1000,13 @@ export function PullRequestsView({
               )}
             >
               {body}
+              {releaseFilter !== undefined && visibleEntries.length > 0 ? (
+                <PullRequestReleaseRowsStatus
+                  rows={releaseRows}
+                  isRetrying={isRefreshing}
+                  onRetry={handleRefresh}
+                />
+              ) : null}
             </div>
           </div>
         </div>
@@ -1034,6 +1087,36 @@ export function PullRequestsView({
             );
           }}
         />
+      ) : null}
+    </div>
+  );
+}
+
+/** The end of a release's rows while more of them are coming, or when some are not. */
+function PullRequestReleaseRowsStatus({
+  rows,
+  isRetrying,
+  onRetry,
+}: {
+  readonly rows: PullRequestReleaseRows;
+  readonly isRetrying: boolean;
+  readonly onRetry: () => void;
+}) {
+  const text = rows.isPending
+    ? "Loading older pull requests…"
+    : rows.hasFailed
+      ? "Couldn't load older pull requests."
+      : rows.isCapped
+        ? "Some pull requests aren't listed."
+        : null;
+  if (text === null) return null;
+  return (
+    <div role="status" className="mt-4 flex items-center gap-3">
+      <PullRequestReleaseNote>{text}</PullRequestReleaseNote>
+      {rows.hasFailed && !rows.isPending ? (
+        <Button variant="outline" size="xs" disabled={isRetrying} onClick={onRetry}>
+          Try again
+        </Button>
       ) : null}
     </div>
   );

@@ -114,6 +114,7 @@ const GiteaPullRequestRowSchema = Schema.Struct({
   created_at: Schema.optional(Schema.NullOr(Schema.String)),
   updated_at: Schema.optional(Schema.NullOr(Schema.String)),
   merged_at: Schema.optional(Schema.NullOr(Schema.String)),
+  merge_commit_sha: Schema.optional(Schema.NullOr(Schema.String)),
   closed_at: Schema.optional(Schema.NullOr(Schema.String)),
   html_url: TrimmedNonEmptyString,
   user: Schema.optional(Schema.NullOr(GiteaUserSchema)),
@@ -265,6 +266,7 @@ export interface GiteaPullRequestRow {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly mergedAt: string | null;
+  readonly mergeCommitShas?: ReadonlyArray<string>;
   readonly closedAt: string | null;
   readonly settledAt?: string | null;
   readonly labels: ReadonlyArray<PullRequestLabel>;
@@ -503,6 +505,7 @@ function normalizePullRequestRow(
       : state === "closed"
         ? (closedAt ?? updatedAt)
         : undefined;
+  const mergeCommitSha = state === "merged" ? trimOptional(raw.merge_commit_sha) : null;
   const headSha = trimOptional(raw.head.sha) ?? undefined;
   const baseSha = trimOptional(raw.base.sha) ?? undefined;
   const mergeability: PullRequestMergeability =
@@ -569,6 +572,7 @@ function normalizePullRequestRow(
     createdAt,
     updatedAt,
     mergedAt,
+    ...(mergeCommitSha === null ? {} : { mergeCommitShas: [mergeCommitSha] }),
     closedAt,
     ...(settledAt === undefined ? {} : { settledAt }),
     labels,

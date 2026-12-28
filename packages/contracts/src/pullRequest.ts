@@ -94,6 +94,12 @@ export const PullRequestEntryRelease = Schema.Struct({
   tag: Schema.optionalKey(TrimmedNonEmptyString),
   /** Zero-based first-parent distance from the default branch tip, when within the commit walk. */
   commitIndex: Schema.optionalKey(NonNegativeInt),
+  /**
+   * Stable only: it shipped in a stable release older than the latest one, so
+   * it does not count toward the latest. `tag` is absent where Git could not
+   * say which release that was. Absent from older servers.
+   */
+  superseded: Schema.optionalKey(Schema.Boolean),
 });
 export type PullRequestEntryRelease = typeof PullRequestEntryRelease.Type;
 
@@ -102,6 +108,11 @@ export const PullRequestReleaseTagSummary = Schema.Struct({
   sha: TrimmedNonEmptyString,
   taggedAt: IsoDateTime,
   commitIndex: NonNegativeInt,
+  /**
+   * First-parent commits this release added since the stable release before it.
+   * Absent where Git could not say, and from older servers.
+   */
+  commitCount: Schema.optionalKey(NonNegativeInt),
 });
 export type PullRequestReleaseTagSummary = typeof PullRequestReleaseTagSummary.Type;
 
@@ -238,6 +249,9 @@ export type PullRequestListProjectError = typeof PullRequestListProjectError.Typ
  */
 export const PULL_REQUEST_SETTLED_LIST_LIMIT = 30;
 
+/** How many pull requests a listing of one release bucket carries per repository. */
+export const PULL_REQUEST_RELEASE_LIST_LIMIT = 500;
+
 export const PullRequestListInput = Schema.Struct({
   state: PullRequestListState,
   /** Limits the listing to one project; every eligible project otherwise. */
@@ -249,6 +263,13 @@ export const PullRequestListInput = Schema.Struct({
    * not point at join the listing. On unless a caller turns it off.
    */
   includeAuthored: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Merged only: the pull requests in this release bucket, however long ago
+   * they merged, instead of the most recent ones. The answer leaves out the
+   * viewer's outside work and `projectReleases`. Older servers ignore this and
+   * answer with their usual listing.
+   */
+  release: Schema.optionalKey(PullRequestReleaseChannel),
 });
 export type PullRequestListInput = typeof PullRequestListInput.Type;
 
@@ -259,6 +280,8 @@ export const PullRequestListResult = Schema.Struct({
   errors: Schema.Array(PullRequestListProjectError),
   /** Release tag tracks for workspace projects with reachable semver tags; populated on merged listings only. */
   projectReleases: Schema.optionalKey(Schema.Array(PullRequestProjectReleaseTrack)),
+  /** A release listing stopped at its limit before reaching every pull request in the bucket. */
+  releaseListCapped: Schema.optionalKey(Schema.Boolean),
 });
 export type PullRequestListResult = typeof PullRequestListResult.Type;
 

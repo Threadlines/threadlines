@@ -34,6 +34,7 @@ import {
   decodeGitLabDiscussionsPageJson,
   decodeGitLabMergeRequestDetailJson,
   decodeGitLabMergeRequestListJson,
+  decodeGitLabMergeRequestPageJson,
   decodeGitLabNotesPageJson,
   decodeGitLabOwnAwardIdJson,
   decodeGitLabPipelineJobsPageJson,
@@ -50,6 +51,7 @@ import {
 import { capPullRequestDiff, PULL_REQUEST_DIFF_MAX_BYTES } from "./pullRequestDiff.ts";
 import {
   PullRequestProviderError,
+  type ProviderChangeRequest,
   type ProviderChangeRequestLookup,
   type ProviderChangeRequestSummary,
   type ProviderRepositoryRef,
@@ -212,6 +214,14 @@ function toLookupSummary(row: GitLabMergeRequestRow): ProviderChangeRequestSumma
     ...(row.settledAt === undefined ? {} : { settledAt: row.settledAt }),
     ...(row.autoMergeEnabled === undefined ? {} : { autoMergeEnabled: row.autoMergeEnabled }),
   };
+}
+
+/**
+ * GitLab reports neither added nor removed lines on a merge request, so the
+ * row omits the stat rather than inventing one.
+ */
+function withoutLineCounts(row: GitLabMergeRequestRow): ProviderChangeRequest {
+  return { ...row, additions: 0, deletions: 0 };
 }
 
 /** GitLab's own name for each slice; `closed` already excludes merged ones. */
@@ -404,17 +414,38 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
           ["per_page", String(Math.min(input.limit, MAX_PAGE_SIZE))],
         ])}`,
         decode: decodeGitLabMergeRequestListJson,
-      }).pipe(
-        Effect.map((rows) =>
-          rows.map((row) => ({
-            ...row,
-            // GitLab reports neither added nor removed lines on a merge
-            // request, so the row omits the stat rather than inventing one.
-            additions: 0,
-            deletions: 0,
-          })),
-        ),
-      ),
+      }).pipe(Effect.map((rows) => rows.map(withoutLineCounts))),
+
+    // Only the start of the span is asked for: a fast-forward merge keeps its
+    // commit's older date, so it can land long after the release seems to end.
+    listMergedChangeRequests: (input) =>
+      Effect.gen(function* () {
+        const rows: ProviderChangeRequest[] = [];
+        for (let pageNumber = 1; rows.length < input.limit; pageNumber += 1) {
+          const page = yield* apiRead({
+            operation: "list",
+            subject: "MR list",
+            cwd: input.cwd,
+            ...hostOpt(input.host),
+            path: `projects/${projectPath(input.repository)}/merge_requests?${query([
+              ["state", "merged"],
+              ["target_branch", input.baseBranch],
+              ["merged_after", input.mergedSince],
+              // A merge updates the request, so this narrows the answer of an
+              // older GitLab that does not know the one above.
+              ["updated_after", input.mergedSince],
+              ["order_by", "updated_at"],
+              ["sort", "asc"],
+              ["per_page", String(MAX_PAGE_SIZE)],
+              ["page", String(pageNumber)],
+            ])}`,
+            decode: decodeGitLabMergeRequestPageJson,
+          });
+          rows.push(...page.rows.map(withoutLineCounts));
+          if (page.rawCount < MAX_PAGE_SIZE) return { rows, capped: false };
+        }
+        return { rows, capped: true };
+      }),
 
     getChangeRequest: (input) =>
       Effect.gen(function* () {

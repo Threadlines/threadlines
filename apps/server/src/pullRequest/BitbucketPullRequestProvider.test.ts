@@ -485,4 +485,29 @@ describe("BitbucketPullRequestProvider.getChangeRequestActivity", () => {
       assert.include(userOutage.detail, "503");
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("asks for a release's pull requests by time and target branch", () =>
+    Effect.gen(function* () {
+      const paths: string[] = [];
+      mockRequest.mockImplementation((input) => {
+        paths.push(input.path);
+        return answer(JSON.stringify({ values: [], next: "/next" }));
+      });
+      const provider = yield* BitbucketPullRequestProvider.make();
+      const listing = yield* provider.listMergedChangeRequests({
+        ...repository,
+        baseBranch: 'rel"ease',
+        mergedSince: "2026-08-30T00:00:00.000Z",
+        mergedUntil: "2026-09-01T00:00:00.000Z",
+        limit: 100,
+      });
+      assert.include(
+        decodeURIComponent(paths[0]!),
+        'q=state = "MERGED" AND updated_on >= 2026-08-30T00:00:00.000+00:00 AND destination.branch.name = "rel\\"ease"',
+      );
+      // Two pages of 50 reach the limit with more still to read.
+      assert.equal(paths.length, 2);
+      assert.isTrue(listing.capped);
+    }).pipe(Effect.provide(layer)),
+  );
 });

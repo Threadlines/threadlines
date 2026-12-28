@@ -621,4 +621,48 @@ describe("GiteaPullRequestProvider", () => {
         assert.isUndefined(stub.calls.find((call) => call.path.includes("state=closed")));
       }),
   );
+
+  it.effect("reads back to the start of a release and stops there", () =>
+    Effect.gen(function* () {
+      const merged = (number: number, updatedAt: string, base = "main") =>
+        makePrJson({
+          number,
+          state: "closed",
+          merged: true,
+          merged_at: updatedAt,
+          merge_commit_sha: `sha-${number}`,
+          updated_at: updatedAt,
+          base: { ref: base, label: base, sha: "b", repo_id: 100, repo: { full_name: "team/app" } },
+        });
+      const stub = makeStubGiteaApi((req) =>
+        okJson(
+          [
+            merged(12, "2026-10-03T00:00:00Z"),
+            merged(11, "2026-10-02T12:00:00Z", "release/1.0"),
+            merged(10, "2026-10-02T00:00:00Z"),
+            merged(9, "2026-09-01T00:00:00Z"),
+          ],
+          { link: `<https://git.corp.internal:8443${req.path}&more>; rel="next"` },
+        ),
+      );
+      const provider = yield* make().pipe(Effect.provide(stub.layer));
+      const listing = yield* provider.listMergedChangeRequests({
+        ...REPO_REF,
+        baseBranch: "main",
+        mergedSince: "2026-10-01T00:00:00.000Z",
+        mergedUntil: "2026-10-04T00:00:00.000Z",
+        limit: 500,
+      });
+      // Without its merge commit a row could not be matched to the release.
+      assert.deepStrictEqual(
+        listing.rows.map((row) => [row.number, row.mergeCommitShas]),
+        [
+          [12, ["sha-12"]],
+          [10, ["sha-10"]],
+        ],
+      );
+      assert.isFalse(listing.capped);
+      assert.equal(stub.calls.length, 1);
+    }),
+  );
 });

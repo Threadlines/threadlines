@@ -251,6 +251,29 @@ export interface PullRequestProviderApi {
   ) => Effect.Effect<ReadonlyArray<ProviderChangeRequest>, PullRequestProviderError>;
 
   /**
+   * The change requests merged into `baseBranch` around a span of time, for one
+   * release's worth of history the capped listing no longer reaches. The caller
+   * matches the rows to commits, so a host that cannot filter this closely may
+   * answer with more rows than asked for, but says so when it stopped early.
+   */
+  readonly listMergedChangeRequests: (
+    input: ProviderRepositoryRef & {
+      readonly baseBranch: string;
+      /** ISO times. */
+      readonly mergedSince: string;
+      readonly mergedUntil: string;
+      readonly limit: number;
+    },
+  ) => Effect.Effect<
+    {
+      readonly rows: ReadonlyArray<ProviderChangeRequest>;
+      /** More rows may be in the span than the ones here. */
+      readonly capped: boolean;
+    },
+    PullRequestProviderError
+  >;
+
+  /**
    * The viewer's own change requests anywhere on this host, including
    * repositories the workspace does not point at. Absent from a host with no
    * such search, whose listing is then only what the workspace covers. The

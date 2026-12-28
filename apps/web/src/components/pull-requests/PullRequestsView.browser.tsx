@@ -731,6 +731,79 @@ describe("PullRequestsView", () => {
     await rendered.cleanup();
   });
 
+  it("loads the rest of a release when its box is picked, and offers a retry when that fails", async () => {
+    const shipped = (number: number, title: string, commitIndex: number) =>
+      makeEntry({
+        number,
+        title,
+        state: "merged",
+        url: `https://github.com/threadlines/threadlines/pull/${number}`,
+        release: { channel: "stable", tag: "v0.15.2", commitIndex },
+      });
+    const recent: PullRequestListResult = {
+      viewer: "ada",
+      entries: [
+        {
+          ...shipped(9, "Merged after the release", 0),
+          release: { channel: "unreleased", commitIndex: 0 },
+        },
+      ],
+      errors: [],
+      projectReleases: [
+        {
+          projectId: PROJECT_ID,
+          defaultBranch: "main",
+          headSha: "a".repeat(40),
+          unreleasedCommitCount: 1,
+          prereleaseCommitCount: 0,
+          prereleases: [],
+          latestStable: {
+            tag: "v0.15.2",
+            sha: "b".repeat(40),
+            taggedAt: "2026-08-28T12:00:00.000Z",
+            commitIndex: 1,
+            commitCount: 2,
+          },
+          isShallow: false,
+        },
+      ],
+    };
+    let releaseReads = 0;
+    const list = vi.fn(
+      async (input?: { readonly release?: string }): Promise<PullRequestListResult> => {
+        if (input?.release === undefined) return recent;
+        releaseReads += 1;
+        if (releaseReads === 1) throw new Error("HTTP 502");
+        return {
+          viewer: "ada",
+          entries: [shipped(8, "Shipped in the release", 1), shipped(7, "Shipped first", 2)],
+          errors: [],
+        };
+      },
+    );
+    const rendered = await renderPage(recent, { list, start: { state: "merged" } });
+
+    const stable = page.getByTestId("pull-requests-release-bucket-stable");
+    await expect.element(stable).toHaveAttribute("aria-label", "Latest stable: 2 commits, v0.15.2");
+    // Nothing past the recent rows is read until someone asks for it.
+    expect(releaseReads).toBe(0);
+
+    await userEvent.click(stable);
+    await expect.element(page.getByText("Couldn't load these pull requests.")).toBeVisible();
+    expect(list).toHaveBeenCalledWith({
+      state: "merged",
+      release: "stable",
+      includeAuthored: false,
+    });
+
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect.element(page.getByText("Shipped in the release")).toBeVisible();
+    await expect.element(page.getByText("Shipped first")).toBeVisible();
+    await expect.element(page.getByText("Merged after the release")).not.toBeInTheDocument();
+
+    await rendered.cleanup();
+  });
+
   it("opens a row into the detail column and closes back to the list", async () => {
     const rendered = await renderPage({
       viewer: "ada",

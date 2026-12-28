@@ -118,6 +118,7 @@ import {
 import {
   type GitHubPullRequestListRow,
   decodeGitHubPullRequestListJson,
+  decodeGitHubPullRequestPageJson,
   GITHUB_PULL_REQUEST_LIST_CHECKS_FIELD,
   GITHUB_PULL_REQUEST_LIST_FIELDS,
   GITHUB_PULL_REQUEST_LIST_MERGE_COMMIT_FIELD,
@@ -268,6 +269,16 @@ function repositoryParts(repository: string): { readonly owner: string; readonly
   const [owner = "", name = ""] = repository.trim().split("/");
   return { owner, name };
 }
+
+/** A merged row says nothing about merging, and asking GitHub to work it out is slow. */
+const MERGED_LIST_FIELDS = [
+  ...GITHUB_PULL_REQUEST_LIST_FIELDS.filter(
+    (field) => field !== "mergeable" && field !== "mergeStateStatus",
+  ),
+  GITHUB_PULL_REQUEST_LIST_MERGE_COMMIT_FIELD,
+].join(",");
+/** Several pages of search results, one after another. */
+const MERGED_LIST_TIMEOUT_MS = 90_000;
 
 function listFieldsFor(state: PullRequestListState): string {
   if (state === "open") {
@@ -1235,6 +1246,56 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           Effect.flatMap((rows) => withBranchRequirements(validated, rows)),
         );
       }),
+
+    // `gh` pages through the search itself, up to the limit.
+    listMergedChangeRequests: (input) =>
+      withValidatedRef("list", input, (validated) =>
+        run({
+          operation: "list",
+          cwd: validated.cwd,
+          host: resolveHost(validated.host),
+          timeoutMs: MERGED_LIST_TIMEOUT_MS,
+          maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
+          args: [
+            "pr",
+            "list",
+            ...repositoryArgs(validated.repository, validated.host),
+            "--state",
+            "merged",
+            "--base",
+            validated.baseBranch,
+            "--search",
+            `merged:${validated.mergedSince}..${validated.mergedUntil}`,
+            "--limit",
+            String(validated.limit),
+            "--json",
+            MERGED_LIST_FIELDS,
+          ],
+        }).pipe(
+          Effect.tap(recordBytes),
+          Effect.flatMap((output) => {
+            const decoded = decodeGitHubPullRequestPageJson(output.stdout.trim() || "[]");
+            return Result.isSuccess(decoded)
+              ? Effect.succeed(decoded.success)
+              : Effect.fail(decodeError("list", "PR list", decoded.failure));
+          }),
+          Effect.tap(({ rows }) => Effect.annotateCurrentSpan({ count: rows.length })),
+          Effect.withSpan("GitHubPullRequestProvider.mergedList"),
+          Effect.flatMap(({ rows, rawCount }) =>
+            withAuthorAvatars({
+              operation: "list",
+              cwd: validated.cwd,
+              ...(validated.host === undefined ? {} : { host: validated.host }),
+              rows,
+            }).pipe(
+              Effect.map((withAvatars) => ({
+                rows: withAvatars,
+                capped: rawCount >= validated.limit,
+              })),
+            ),
+          ),
+        ),
+      ),
 
     lookupChangeRequests: (input) => lookupChangeRequests(input),
 
