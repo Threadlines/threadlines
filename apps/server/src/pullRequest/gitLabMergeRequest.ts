@@ -581,6 +581,16 @@ const decodeProject = decodeJsonResult(GitLabProjectSchema);
 export function decodeGitLabMergeRequestListJson(
   raw: string,
 ): Result.Result<ReadonlyArray<GitLabMergeRequestRow>, DecodeFailure> {
+  return Result.map(decodeGitLabMergeRequestPageJson(raw), (page) => page.rows);
+}
+
+/** One page of merge requests; `rawCount` says whether the page was full. */
+export function decodeGitLabMergeRequestPageJson(
+  raw: string,
+): Result.Result<
+  { readonly rows: ReadonlyArray<GitLabMergeRequestRow>; readonly rawCount: number },
+  DecodeFailure
+> {
   const payload = decodeUnknownList(raw);
   if (!Result.isSuccess(payload)) {
     return Result.fail(payload.failure);
@@ -592,7 +602,7 @@ export function decodeGitLabMergeRequestListJson(
       rows.push(toRow(decoded.value));
     }
   }
-  return Result.succeed(rows);
+  return Result.succeed({ rows, rawCount: payload.success.length });
 }
 
 export function decodeGitLabMergeRequestDetailJson(

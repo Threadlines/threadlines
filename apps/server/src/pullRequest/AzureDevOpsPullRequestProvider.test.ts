@@ -1365,4 +1365,55 @@ describe("AzureDevOpsPullRequestProvider policy checks, fresh reads, viewer erro
         assert.include(outageErr.detail, "503");
       }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "reads back through completed pull requests until a page closed before the release",
+    () =>
+      Effect.gen(function* () {
+        const completed = (id: number, closedDate: string) =>
+          JSON.parse(
+            samplePullRequestJson({
+              pullRequestId: id,
+              status: "completed",
+              closedDate,
+              lastMergeCommit: { commitId: SHA_COMMON },
+            }),
+          );
+        const skips: string[] = [];
+        mockExecute.mockImplementation((input) => {
+          const skip = input.args[input.args.indexOf("--skip") + 1] ?? "";
+          skips.push(skip);
+          const page = Array.from({ length: 200 }, (_, index) =>
+            completed(1_000 - Number(skip) - index, "2026-09-09T00:00:00Z"),
+          );
+          if (skip === "200") page[0] = completed(7, "2026-08-31T00:00:00Z");
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify(
+                // A page nothing can be read from says nothing about how far back it is.
+                skip === "400"
+                  ? page.map(() => ({ pullRequestId: 2 }))
+                  : skip === "600"
+                    ? page.map((row) => ({ ...row, closedDate: "2026-08-01T00:00:00Z" }))
+                    : page,
+              ),
+            ),
+          );
+        });
+        const provider = yield* AzureDevOpsPullRequestProvider.make();
+        const listing = yield* provider.listMergedChangeRequests({
+          ...repository,
+          baseBranch: "main",
+          mergedSince: "2026-08-30T00:00:00.000Z",
+          mergedUntil: "2026-09-01T00:00:00.000Z",
+          limit: 500,
+        });
+        assert.deepStrictEqual(
+          listing.rows.map((row) => row.number),
+          [7],
+        );
+        assert.isFalse(listing.capped);
+        assert.deepStrictEqual(skips, ["0", "200", "400", "600"]);
+      }).pipe(Effect.provide(layer)),
+  );
 });

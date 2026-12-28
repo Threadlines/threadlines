@@ -1831,6 +1831,14 @@ export function matchesPullRequestQuery(entry: PullRequestEntry, query: string):
   return words.every((word) => haystack.includes(word));
 }
 
+/** Whether a row counts toward a bucket. Older stable releases are past all three. */
+export function isInPullRequestReleaseBucket(
+  entry: PullRequestEntry,
+  channel: PullRequestReleaseChannel,
+): boolean {
+  return entry.release?.channel === channel && entry.release.superseded !== true;
+}
+
 /** A comma separated field as the list of names it stands for. */
 function parseNameList(value: string): readonly string[] {
   return value
@@ -1905,7 +1913,7 @@ export function narrowPullRequests(
     if (filters.checks === "passing" && entry.checksState !== "success") return false;
     if (filters.checks === "failing" && entry.checksState !== "failure") return false;
     if (filters.checks === "running" && entry.checksState !== "pending") return false;
-    if (release !== undefined && entry.release?.channel !== release) return false;
+    if (release !== undefined && !isInPullRequestReleaseBucket(entry, release)) return false;
     return true;
   });
 }

@@ -16,6 +16,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   ProjectId,
+  PULL_REQUEST_RELEASE_LIST_LIMIT,
   PULL_REQUEST_SETTLED_LIST_LIMIT,
   PULL_REQUEST_LOOKUP_SHARED_TTL_MS,
   PullRequestServiceError,
@@ -49,6 +50,7 @@ import {
   type PullRequestMergeMethod,
   type PullRequestProjectReleaseTrack,
   type PullRequestReactionInput,
+  type PullRequestReleaseChannel,
   type PullRequestRef,
   type PullRequestReviewerCandidateList,
   type PullRequestReviewerRequestInput,
@@ -64,6 +66,7 @@ import {
 } from "@threadlines/contracts";
 
 import { sameCommitSha } from "@threadlines/shared/pullRequestPolling";
+import { pullRequestReleaseBucketId } from "@threadlines/shared/pullRequestReleases";
 import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import {
   canonicalSourceControlHost,
@@ -95,7 +98,7 @@ import {
   type ProviderChangeRequestSummary,
   type ProviderRepositoryAccess,
   type PullRequestProviderApi,
-  type PullRequestProviderError,
+  PullRequestProviderError,
 } from "./PullRequestProvider.ts";
 
 const PROJECT_CONCURRENCY = 4;
@@ -254,6 +257,10 @@ interface PullRequestListCacheKey {
    * would hand whichever caller asked second the other one's rows.
    */
   readonly includeAuthored: boolean;
+  /** Merged only: one release bucket in full instead of the most recent rows. */
+  readonly release?: PullRequestReleaseChannel;
+  /** What was in that bucket, so a new tag never answers with the old one's rows. */
+  readonly bucketId?: string;
 }
 
 /** What one project contributed to a listing: its rows, or the reason it failed. */
@@ -301,7 +308,7 @@ interface RepositoryCacheKey {
 }
 
 const listCacheKey = (key: PullRequestListCacheKey) =>
-  `${key.state}|${key.includeAuthored ? "1" : "0"}|${key.projectId ?? "*"}`;
+  `${key.state}${key.release === undefined ? "" : `:${key.release}:${key.bucketId ?? ""}`}|${key.includeAuthored ? "1" : "0"}|${key.projectId ?? "*"}`;
 
 const projectListCacheKey = (
   provider: SourceControlProviderKind,
@@ -337,13 +344,14 @@ const repositoryCacheKey = (key: RepositoryCacheKey) =>
 function parseListCacheKey(key: string): PullRequestListCacheKey {
   const stateIndex = key.indexOf("|");
   const authoredIndex = key.indexOf("|", stateIndex + 1);
-  const rawState = key.slice(0, stateIndex);
+  const [rawState, release] = key.slice(0, stateIndex).split(":");
   const rawProjectId = key.slice(authoredIndex + 1);
   const state: PullRequestListState =
     rawState === "merged" ? "merged" : rawState === "closed" ? "closed" : "open";
   return {
     state,
     includeAuthored: key.slice(stateIndex + 1, authoredIndex) === "1",
+    ...(release === undefined ? {} : { release: release as PullRequestReleaseChannel }),
     ...(rawProjectId === "*" ? {} : { projectId: ProjectId.make(rawProjectId) }),
   };
 }
@@ -418,6 +426,19 @@ function toPullRequestProject(
     repository,
     remoteName: identity?.locator.remoteName ?? "origin",
     remoteKey: `${host.toLowerCase()}/${repository.toLowerCase()}`,
+  };
+}
+
+function toProjectError(
+  project: PullRequestProject,
+  error: PullRequestProviderError,
+): PullRequestListProjectError {
+  return {
+    projectId: project.projectId,
+    projectTitle: project.title,
+    repository: project.repository,
+    reason: error.reason,
+    detail: error.detail,
   };
 }
 
@@ -1226,13 +1247,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
               project: input.project,
               entries: [],
               candidateShasByNumber: new Map(),
-              error: {
-                projectId: input.project.projectId,
-                projectTitle: input.project.title,
-                repository: input.project.repository,
-                reason: error.reason,
-                detail: error.detail,
-              },
+              error: toProjectError(input.project, error),
               fetchedAtMs: nowMs,
             })),
           ),
@@ -1845,17 +1860,147 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     } satisfies CachedPullRequestListEntry;
   }, Effect.scoped);
 
+  /** Names a release bucket's commits across projects; the tracker holds them between reads. */
+  const readBucketId = (projectId: ProjectId | undefined, release: PullRequestReleaseChannel) =>
+    readProjects(projectId).pipe(
+      Effect.flatMap((projects) =>
+        Effect.forEach(
+          dedupeProjectsByRemote(projects),
+          (project) =>
+            releaseTracker.resolveForProject({
+              projectId: project.projectId,
+              workspaceRoot: project.workspaceRoot,
+              remoteName: project.remoteName,
+            }),
+          { concurrency: PROJECT_CONCURRENCY },
+        ),
+      ),
+      Effect.map((states) =>
+        pullRequestReleaseBucketId(
+          states.flatMap((state) => (state === null ? [] : [state.track])),
+          release,
+        ),
+      ),
+    );
+
+  /**
+   * One release bucket in full. Git says which commits are in it and when they
+   * landed, the host is asked about that span, and the commits decide which of
+   * its rows belong. The rows are settled history, so they are not published as
+   * observations, which would push live pull requests out of that record.
+   */
+  const loadReleaseList = Effect.fn("PullRequestService.loadRelease")(function* (
+    key: PullRequestListCacheKey,
+    release: PullRequestReleaseChannel,
+  ) {
+    const account = authGeneration;
+    const projects = dedupeProjectsByRemote(yield* readProjects(key.projectId));
+    yield* Effect.annotateCurrentSpan({ release, count: projects.length });
+    let partial = false;
+    const reads = yield* Effect.forEach(
+      projects,
+      (project) =>
+        Effect.gen(function* () {
+          const provider = registry.get(project.provider);
+          const releases = yield* releaseTracker.resolveForProject(
+            {
+              projectId: project.projectId,
+              workspaceRoot: project.workspaceRoot,
+              remoteName: project.remoteName,
+            },
+            {
+              onRefreshFailure: () => {
+                partial = true;
+              },
+            },
+          );
+          const bucket =
+            releases === null
+              ? null
+              : yield* releases.readBucket(release).pipe(
+                  Effect.mapError(
+                    () =>
+                      new PullRequestProviderError({
+                        provider: project.provider,
+                        operation: "list",
+                        reason: "failed",
+                        detail: "Git could not list the commits in this release.",
+                      }),
+                  ),
+                );
+          if (provider === null || releases === null || bucket === null) return null;
+
+          const observedAt = DateTime.formatIso(yield* DateTime.now);
+          const [listing, viewer, access] = yield* Effect.all(
+            [
+              provider.listMergedChangeRequests({
+                cwd: project.workspaceRoot,
+                host: project.host,
+                repository: project.repository,
+                baseBranch: releases.track.defaultBranch,
+                mergedSince: bucket.mergedSince,
+                mergedUntil: bucket.mergedUntil,
+                limit: PULL_REQUEST_RELEASE_LIST_LIMIT,
+              }),
+              readViewer(project),
+              readWriteAccess(project),
+            ],
+            { concurrency: 3 },
+          );
+          const entries = listing.rows.flatMap((row): ReadonlyArray<PullRequestListEntry> => {
+            const placed = bucket.place(row.mergeCommitShas ?? []);
+            if (placed === null) return [];
+            const entry = toEntry({ project, row, viewer, origin: "workspace", observedAt });
+            return [{ ...withWriteAccess(entry, access), ...placed }];
+          });
+          // A row for every commit is all there is, wherever the host stopped.
+          return { viewer, capped: listing.capped && entries.length < bucket.commitCount, entries };
+        }).pipe(
+          Effect.catch((error) => {
+            partial = true;
+            return Effect.succeed({ error: toProjectError(project, error) });
+          }),
+        ),
+      { concurrency: PROJECT_CONCURRENCY },
+    );
+    if (account !== authGeneration) {
+      return yield* new PullRequestServiceError({
+        operation: "list",
+        detail: "The signed-in account changed. Refresh and try again.",
+      });
+    }
+
+    const listings = reads.flatMap((read) => (read === null || "error" in read ? [] : [read]));
+    return {
+      result: {
+        viewer: listings.find((listing) => listing.viewer !== null)?.viewer ?? null,
+        entries: listings.flatMap((listing) => listing.entries),
+        errors: reads.flatMap((read) => (read !== null && "error" in read ? [read.error] : [])),
+        ...(listings.some((listing) => listing.capped) ? { releaseListCapped: true } : {}),
+      } satisfies PullRequestListResult,
+      ttlMs: Duration.toMillis(partial ? SHORT_LIST_TTL : listTtl("merged")),
+    } satisfies CachedPullRequestListEntry;
+  });
+
   const listCache = yield* Cache.makeWith<
     string,
     CachedPullRequestListEntry,
     PullRequestServiceError
-  >((key: string) => loadList(parseListCacheKey(key), progressFor(key)), {
-    capacity: LIST_CACHE_CAPACITY,
-    timeToLive: Exit.match({
-      onSuccess: (entry) => Duration.millis(entry.ttlMs),
-      onFailure: () => Duration.zero,
-    }),
-  });
+  >(
+    (key: string) => {
+      const parsed = parseListCacheKey(key);
+      return parsed.release === undefined
+        ? loadList(parsed, progressFor(key))
+        : loadReleaseList(parsed, parsed.release);
+    },
+    {
+      capacity: LIST_CACHE_CAPACITY,
+      timeToLive: Exit.match({
+        onSuccess: (entry) => Duration.millis(entry.ttlMs),
+        onFailure: () => Duration.zero,
+      }),
+    },
+  );
 
   // All callers on a cache miss share one read. Replay finished projects to
   // a page that joins after another window has already started the load.
@@ -2379,11 +2524,18 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   return PullRequestService.of({
     list: (input, onProject) =>
       Effect.suspend(() => {
-        const key = listCacheKey({
+        const release = input.state === "merged" ? input.release : undefined;
+        const listKey = {
           state: input.state,
-          includeAuthored: input.includeAuthored !== false,
+          includeAuthored: release === undefined && input.includeAuthored !== false,
           ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
-        });
+        };
+        const key =
+          release === undefined
+            ? Effect.succeed(listCacheKey(listKey))
+            : readBucketId(input.projectId, release).pipe(
+                Effect.map((bucketId) => listCacheKey({ ...listKey, release, bucketId })),
+              );
         const invalidateReleases =
           input.force === true && input.state === "merged"
             ? readProjects(input.projectId).pipe(
@@ -2426,7 +2578,8 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                 })
               : Effect.void,
           ),
-          Effect.andThen(readList(key, input, onProject)),
+          Effect.andThen(key),
+          Effect.flatMap((resolvedKey) => readList(resolvedKey, input, onProject)),
         );
       }),
     lookup,

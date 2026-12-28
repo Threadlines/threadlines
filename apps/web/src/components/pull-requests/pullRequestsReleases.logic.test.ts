@@ -15,6 +15,7 @@ import {
 } from "./pullRequests.logic";
 import {
   buildPullRequestReleaseSections,
+  isPullRequestReleaseBucketIncomplete,
   pullRequestReleaseSummaryBuckets,
   resolveActivePullRequestReleaseTrack,
   resolvePullRequestReleaseSummaryScope,
@@ -238,6 +239,41 @@ describe("buildPullRequestReleaseSections", () => {
     });
   });
 
+  it("puts work from before the latest release under its own tag, out of the latest's count", () => {
+    const stableTrack = track({
+      latestStable: { ...track().latestStable!, commitCount: 28 },
+    });
+    const rows = [
+      row(1226, { channel: "stable", tag: "v0.13.1", commitIndex: 35, superseded: true }),
+      row(1225, { channel: "stable", commitIndex: 40, superseded: true }),
+      row(1228, { channel: "stable", tag: "v0.13.2", commitIndex: 7 }),
+    ];
+    expect(
+      outline(
+        buildPullRequestReleaseSections({
+          track: stableTrack,
+          entries: rows,
+          projectEntries: rows,
+        }),
+      ).slice(1),
+    ).toEqual([
+      { heading: "v0.13.2", note: null, rows: [1228] },
+      { heading: "v0.13.1", note: null, rows: [1226] },
+      { heading: "Earlier releases", note: null, rows: [1225] },
+    ]);
+    expect(
+      pullRequestReleaseSummaryBuckets({
+        mode: "single",
+        track: stableTrack,
+        entries: rows,
+      }).map(({ channel, count, loadedCount }) => [channel, count, loadedCount]),
+    ).toEqual([
+      ["unreleased", 3, 0],
+      ["prerelease", 4, 0],
+      ["stable", 28, 1],
+    ]);
+  });
+
   it("stands the latest stable tag alone when it is older than every loaded row", () => {
     const rows = Array.from({ length: 30 }, (_, index) =>
       row(index + 1, { channel: "prerelease", tag: NIGHTLY_NEW, commitIndex: index + 3 }),
@@ -337,6 +373,26 @@ describe("All projects release summary", () => {
     expect(stable?.projectCount).toBe(2);
   });
 
+  it("gives no total, and reads the rest, when one project's release could not be counted", () => {
+    const counted = track({ latestStable: { ...track().latestStable!, commitCount: 1 } });
+    const scope = resolvePullRequestReleaseSummaryScope({
+      state: "merged",
+      filters: EMPTY_PULL_REQUEST_FILTERS,
+      // The uncounted project's one row must not stand in for the counted one's.
+      entries: [
+        row(1240, { channel: "unreleased", commitIndex: 0 }),
+        cliRow(205, { channel: "stable", tag: "v1.4.0", commitIndex: 4 }),
+      ],
+      tracks: [counted, cliTrack()],
+      workspaceRepositoryCount: 2,
+    })!;
+    const stable = pullRequestReleaseSummaryBuckets(scope).find(
+      (bucket) => bucket.channel === "stable",
+    )!;
+    expect(stable.count).toBeUndefined();
+    expect(isPullRequestReleaseBucketIncomplete(stable)).toBe(true);
+  });
+
   it("deduplicates shared repositories across Fleet environments without double-counting commits", () => {
     const remoteProject = ProjectId.make("project-threadlines-remote");
     const scope = resolvePullRequestReleaseSummaryScope({
@@ -392,7 +448,7 @@ describe("All projects release summary", () => {
     expect(scope?.mode).toBe("single");
     if (scope?.mode !== "single") return;
     expect(scope.projectLabel).toBeUndefined();
-    expect(pullRequestReleaseSummaryBuckets(scope)[0]?.commitCount).toBe(3);
+    expect(pullRequestReleaseSummaryBuckets(scope)[0]?.count).toBe(3);
   });
 
   it("adopts release metadata from a secondary Fleet environment when the local checkout lacks tags", () => {
@@ -505,7 +561,9 @@ describe("All projects release summary", () => {
     const stableBucket = pullRequestReleaseSummaryBuckets(scope).find(
       (bucket) => bucket.channel === "stable",
     );
-    expect(stableBucket?.count).toBe(1);
+    expect(stableBucket?.loadedCount).toBe(1);
+    // A server from before stable counts gives none, rather than the rows it listed.
+    expect(stableBucket?.count).toBeUndefined();
     const narrowed = narrowPullRequests(
       merged.entries,
       { ...EMPTY_PULL_REQUEST_FILTERS, release: "stable" },

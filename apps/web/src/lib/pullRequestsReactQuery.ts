@@ -5,22 +5,23 @@ import {
   useAllPullRequestRecords,
   usePullRequestRecord,
 } from "~/environments/pullRequests/pullRequestRecordsStore";
-import type {
-  EnvironmentId,
+import {
+  type EnvironmentId,
   ProjectId,
-  PullRequestAction,
-  PullRequestCommentUpdateKind,
-  PullRequestListState,
-  PullRequestListResult,
-  PullRequestLookupItem,
-  PullRequestMergeMethod,
-  PullRequestObservation,
-  PullRequestReactionContent,
-  PullRequestRef,
-  PullRequestReviewCommentDraft,
-  PullRequestReviewVerdict,
-  PullRequestReviewerKind,
-  PullRequestUpdateMethod,
+  type PullRequestAction,
+  type PullRequestCommentUpdateKind,
+  type PullRequestListState,
+  type PullRequestListResult,
+  type PullRequestLookupItem,
+  type PullRequestMergeMethod,
+  type PullRequestObservation,
+  type PullRequestReactionContent,
+  type PullRequestRef,
+  type PullRequestReleaseChannel,
+  type PullRequestReviewCommentDraft,
+  type PullRequestReviewVerdict,
+  type PullRequestReviewerKind,
+  type PullRequestUpdateMethod,
 } from "@threadlines/contracts";
 import type {
   PullRequestDetail,
@@ -57,6 +58,7 @@ import {
 } from "~/components/pull-requests/pullRequestReviewStore";
 import { resolveEnvironmentOptionLabel } from "~/components/BranchToolbar.logic";
 import {
+  isInPullRequestReleaseBucket,
   mergePullRequestListResults,
   withPullRequestRecordOnDetail,
   withPullRequestRecordOnEntry,
@@ -64,6 +66,7 @@ import {
   type PullRequestProjectFailure,
   type PullRequestReleaseTrack,
 } from "~/components/pull-requests/pullRequests.logic";
+import type { PullRequestReleaseBucket } from "~/components/pull-requests/pullRequestsReleases.logic";
 import { ensureEnvironmentApi } from "~/environmentApi";
 import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "~/environments/primary";
 import {
@@ -89,6 +92,9 @@ export const PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS = 300_000;
 
 /** How often maps and active chats recheck history. */
 export const PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS = 600_000;
+
+/** Matches the server's cache of merged listings; a release past the recent rows barely moves. */
+const PULL_REQUEST_RELEASE_STALE_TIME_MS = 300_000;
 
 /** The header and the conversation move at the same pace as the server's caches. */
 const PULL_REQUEST_READ_STALE_TIME_MS = 15_000;
@@ -188,6 +194,26 @@ export const pullRequestQueryKeys = {
   all: ["pull-requests"] as const,
   list: (environmentId: EnvironmentId, state: PullRequestListState) =>
     ["pull-requests", "list", environmentId, state] as const,
+  /** Every pull request of one release bucket; without a bucket, all of a computer's. */
+  release: (
+    environmentId: EnvironmentId,
+    bucket?: {
+      readonly channel: PullRequestReleaseChannel;
+      /** What is in the bucket, so a new tag never shows the old one's rows. */
+      readonly id: string;
+      readonly projectId: ProjectId | undefined;
+    },
+  ) =>
+    bucket === undefined
+      ? (["pull-requests", "release", environmentId] as const)
+      : ([
+          "pull-requests",
+          "release",
+          environmentId,
+          bucket.channel,
+          bucket.projectId ?? null,
+          bucket.id,
+        ] as const),
   lookup: (
     environmentId: EnvironmentId,
     projectId: ProjectId,
@@ -1285,6 +1311,12 @@ export async function refreshPullRequestList(
       }),
     staleTime: 0,
   });
+  // The forced read above dropped the server's release listings too.
+  if (input.state === "merged") {
+    await queryClient.invalidateQueries({
+      queryKey: pullRequestQueryKeys.release(input.environmentId),
+    });
+  }
 }
 
 /**
@@ -1494,6 +1526,81 @@ export function usePullRequestLists(input: {
         isFetching: results.some((result) => result.isFetching),
       };
     },
+  });
+}
+
+/** The rows of one release bucket, past what the capped merged listing reaches. */
+export interface PullRequestReleaseRows {
+  readonly entries: readonly PullRequestEntry[];
+  /** The bucket holds more pull requests than a listing carries. */
+  readonly isCapped: boolean;
+  readonly isPending: boolean;
+  /** Some of the bucket could not be read; `entries` has the rest. */
+  readonly hasFailed: boolean;
+}
+
+/**
+ * Every pull request in one release bucket, read when the user picks it: the
+ * merged listing stops at its most recent rows, and a release can be older
+ * than all of them. An older server answers with those same recent rows.
+ */
+export function usePullRequestReleaseRows(input: {
+  readonly bucket: Pick<PullRequestReleaseBucket, "channel" | "id"> | undefined;
+  /** One project, spelled the way the filters spell it; empty for all of them. */
+  readonly projectKey: string;
+}): PullRequestReleaseRows {
+  const { projectKey } = input;
+  const channel = input.bucket?.channel;
+  const id = input.bucket?.id;
+  const allEnvironments = usePullRequestEnvironments();
+  const attended = useSurfaceAttended();
+  const targets = useMemo(
+    () =>
+      channel === undefined || id === undefined
+        ? []
+        : allEnvironments.flatMap((environment) => {
+            const prefix = `${environment.environmentId}:`;
+            if (projectKey.length > 0 && !projectKey.startsWith(prefix)) return [];
+            const projectId =
+              projectKey.length === 0 ? undefined : ProjectId.make(projectKey.slice(prefix.length));
+            return [{ environment, channel, id, projectId }];
+          }),
+    [allEnvironments, channel, id, projectKey],
+  );
+
+  return useQueries({
+    queries: targets.map((target) => ({
+      queryKey: pullRequestQueryKeys.release(target.environment.environmentId, target),
+      queryFn: () =>
+        ensureEnvironmentApi(target.environment.environmentId).pullRequests.list({
+          state: "merged",
+          release: target.channel,
+          includeAuthored: false,
+          ...(target.projectId === undefined ? {} : { projectId: target.projectId }),
+        }),
+      retry: false,
+      staleTime: PULL_REQUEST_RELEASE_STALE_TIME_MS,
+      gcTime: PULL_REQUEST_LIST_GC_TIME_MS,
+      refetchInterval: attended ? PULL_REQUEST_RELEASE_STALE_TIME_MS : false,
+      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: false,
+    })),
+    combine: (results) => ({
+      entries: mergePullRequestListResults({
+        state: "merged",
+        results: targets.map((target, index) => ({
+          environmentId: target.environment.environmentId,
+          environmentLabel: target.environment.label,
+          data: results[index]?.data,
+        })),
+        // An older server answers with its usual listing, some of it not in the bucket.
+      }).entries.filter(
+        (entry) => channel !== undefined && isInPullRequestReleaseBucket(entry, channel),
+      ),
+      isCapped: results.some((result) => result.data?.releaseListCapped === true),
+      isPending: results.some((result) => result.isPending),
+      hasFailed: results.some((result) => result.isError || (result.data?.errors.length ?? 0) > 0),
+    }),
   });
 }
 

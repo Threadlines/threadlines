@@ -5,8 +5,14 @@ import {
   type PullRequestReleaseChannel,
 } from "@threadlines/contracts";
 
+import {
+  pullRequestReleaseBucketId,
+  pullRequestReleaseBucketRange,
+} from "@threadlines/shared/pullRequestReleases";
+
 import type { Project } from "../../types";
 import {
+  isInPullRequestReleaseBucket,
   projectRepositoryScope,
   pullRequestProjectKey,
   pullRequestRepositoryScope,
@@ -243,11 +249,17 @@ export interface PullRequestReleaseBucketDetail {
 /** One cell of the release summary above the merged list. */
 export interface PullRequestReleaseBucket {
   readonly channel: PullRequestReleaseChannel;
+  /** Names the commits in the bucket; a new tag or commit changes it. */
+  readonly id: string;
   readonly label: string;
-  /** Merged pull requests in the loaded listing that sit in this bucket. */
-  readonly count: number;
-  /** Unreleased only: first-parent commits on the default branch(es) past the newest tag. */
-  readonly commitCount?: number;
+  /**
+   * Commits in this bucket, counted by Git. The listing stops at its most
+   * recent rows, so it cannot count a release. Absent where Git could not say
+   * for every project in the bucket.
+   */
+  readonly count?: number;
+  /** Pull requests in the listing that sit in this bucket. */
+  readonly loadedCount: number;
   /** Unreleased only: default branch name for a single-project bucket. */
   readonly defaultBranch?: string;
   /** Project name when one tagged project is shown inside an All projects view. */
@@ -272,229 +284,94 @@ const RELEASE_BUCKET_LABELS: Readonly<Record<PullRequestReleaseChannel, string>>
   stable: "Latest stable",
 };
 
-/**
- * The summary's cells, newest first. Unreleased always; In prerelease only
- * while a prerelease sits ahead of the latest stable; Latest stable only once
- * there is one.
- */
-export function pullRequestReleaseBuckets(
-  track: PullRequestReleaseTrack,
-  projectEntries: readonly PullRequestEntry[],
-  options?: { readonly projectLabel?: string },
-): readonly PullRequestReleaseBucket[] {
-  const counts: Record<PullRequestReleaseChannel, number> = {
-    unreleased: 0,
-    prerelease: 0,
-    stable: 0,
+/** The tag a track's bucket is measured against; unreleased work has none. */
+function bucketTag(track: PullRequestReleaseTrack, channel: PullRequestReleaseChannel) {
+  return channel === "unreleased"
+    ? undefined
+    : channel === "prerelease"
+      ? track.prereleases[0]
+      : track.latestStable;
+}
+
+/** One tooltip line per project: its tag where the bucket has one, and its commits. */
+function bucketDetail(
+  item: PullRequestReleaseSummaryTrack,
+  channel: PullRequestReleaseChannel,
+): PullRequestReleaseBucketDetail {
+  const tag = bucketTag(item.track, channel)?.tag;
+  const count = pullRequestReleaseBucketRange(item.track, channel)?.commitCount;
+  const commits = count === undefined ? undefined : plural(count, "commit");
+  return {
+    key: pullRequestProjectKey(item.track),
+    ...(item.projectLabel === undefined ? {} : { label: item.projectLabel }),
+    ...(tag === undefined
+      ? { text: `${commits} on ${item.track.defaultBranch}` }
+      : { text: tag, mono: true, ...(commits === undefined ? {} : { trailing: commits }) }),
   };
-  for (const entry of projectEntries) {
-    if (entry.release) counts[entry.release.channel] += 1;
-  }
-  const projectLabel = options?.projectLabel;
-  const trackKey = pullRequestProjectKey(track);
-  const unreleasedText =
-    track.unreleasedCommitCount <= 0
-      ? `Nothing new on ${track.defaultBranch}`
-      : `${plural(track.unreleasedCommitCount, "commit")} on ${track.defaultBranch}`;
-  const buckets: PullRequestReleaseBucket[] = [
-    {
-      channel: "unreleased",
-      label: RELEASE_BUCKET_LABELS.unreleased,
-      count: counts.unreleased,
-      commitCount: track.unreleasedCommitCount,
-      defaultBranch: track.defaultBranch,
-      ...(projectLabel === undefined
-        ? {}
-        : {
-            projectLabel,
-            tooltipLines: [{ key: trackKey, label: projectLabel, text: unreleasedText }],
-          }),
-      warn: counts.unreleased >= PULL_REQUEST_UNRELEASED_WARN_COUNT,
-    },
-  ];
-  const newestPrerelease = track.prereleases[0];
-  if (newestPrerelease) {
-    buckets.push({
-      channel: "prerelease",
-      label: RELEASE_BUCKET_LABELS.prerelease,
-      count: counts.prerelease,
-      tag: newestPrerelease.tag,
-      taggedAt: newestPrerelease.taggedAt,
-      ...(projectLabel === undefined
-        ? {}
-        : {
-            projectLabel,
-            tooltipLines: [
-              { key: trackKey, label: projectLabel, text: newestPrerelease.tag, mono: true },
-            ],
-          }),
-      warn: false,
-    });
-  }
-  if (track.latestStable) {
-    buckets.push({
-      channel: "stable",
-      label: RELEASE_BUCKET_LABELS.stable,
-      count: counts.stable,
-      tag: track.latestStable.tag,
-      taggedAt: track.latestStable.taggedAt,
-      ...(projectLabel === undefined
-        ? {}
-        : {
-            projectLabel,
-            tooltipLines: [
-              { key: trackKey, label: projectLabel, text: track.latestStable.tag, mono: true },
-            ],
-          }),
-      warn: false,
-    });
-  }
-  return buckets;
 }
 
 /**
- * Summary buckets for either a single tagged project or an aggregate All
- * projects summary across several tagged repositories.
+ * The summary's cells, newest first, for one tagged project or an All projects
+ * view over several. Unreleased always; In prerelease only while a prerelease
+ * sits ahead of the latest stable; Latest stable only once there is one.
  */
 export function pullRequestReleaseSummaryBuckets(
   scope: PullRequestReleaseSummaryScope,
 ): readonly PullRequestReleaseBucket[] {
-  if (scope.mode === "single") {
-    return pullRequestReleaseBuckets(
-      scope.track,
-      scope.entries,
-      scope.projectLabel === undefined ? undefined : { projectLabel: scope.projectLabel },
+  const items: readonly PullRequestReleaseSummaryTrack[] =
+    scope.mode === "aggregate"
+      ? scope.tracks
+      : [
+          {
+            track: scope.track,
+            ...(scope.projectLabel === undefined ? {} : { projectLabel: scope.projectLabel }),
+          },
+        ];
+  return (["unreleased", "prerelease", "stable"] as const).flatMap((channel) => {
+    const tagged =
+      channel === "unreleased"
+        ? items
+        : items.filter((item) => bucketTag(item.track, channel) !== undefined);
+    if (tagged.length === 0) return [];
+    const only = tagged.length === 1 ? tagged[0]! : null;
+    const tag = only === null ? undefined : bucketTag(only.track, channel);
+    const tracks = tagged.map((item) => item.track);
+    const counts = tracks.flatMap(
+      (track) => pullRequestReleaseBucketRange(track, channel)?.commitCount ?? [],
     );
-  }
-
-  const counts: Record<PullRequestReleaseChannel, number> = {
-    unreleased: 0,
-    prerelease: 0,
-    stable: 0,
-  };
-  for (const entry of scope.entries) {
-    if (entry.release) counts[entry.release.channel] += 1;
-  }
-
-  let totalUnreleasedCommits = 0;
-  const unreleasedLines: PullRequestReleaseBucketDetail[] = [];
-  for (const item of scope.tracks) {
-    totalUnreleasedCommits += item.track.unreleasedCommitCount;
-    const trackEntries = workspaceEntriesForTrack(scope.entries, item.track, item.repositoryScope);
-    const unreleasedPrs = trackEntries.filter(
-      (entry) => entry.release?.channel === "unreleased",
+    const loadedCount = scope.entries.filter((entry) =>
+      isInPullRequestReleaseBucket(entry, channel),
     ).length;
-    const commitsText = plural(item.track.unreleasedCommitCount, "commit");
-    unreleasedLines.push({
-      key: pullRequestProjectKey(item.track),
-      ...(item.projectLabel === undefined ? {} : { label: item.projectLabel }),
-      text: `${plural(unreleasedPrs, "PR")} · ${commitsText}`,
-    });
-  }
+    return [
+      {
+        channel,
+        label: RELEASE_BUCKET_LABELS[channel],
+        id: pullRequestReleaseBucketId(tracks, channel),
+        // A total that leaves a project out would read as the whole.
+        ...(counts.length < tracks.length
+          ? {}
+          : { count: counts.reduce((sum, count) => sum + count, 0) }),
+        loadedCount,
+        ...(only === null
+          ? { projectCount: tagged.length }
+          : {
+              ...(channel === "unreleased" ? { defaultBranch: only.track.defaultBranch } : {}),
+              ...(only.projectLabel === undefined ? {} : { projectLabel: only.projectLabel }),
+            }),
+        ...(tag === undefined ? {} : { tag: tag.tag, taggedAt: tag.taggedAt }),
+        tooltipLines: tagged.map((item) => bucketDetail(item, channel)),
+        warn: channel === "unreleased" && loadedCount >= PULL_REQUEST_UNRELEASED_WARN_COUNT,
+      },
+    ];
+  });
+}
 
-  const buckets: PullRequestReleaseBucket[] = [
-    {
-      channel: "unreleased",
-      label: RELEASE_BUCKET_LABELS.unreleased,
-      count: counts.unreleased,
-      commitCount: totalUnreleasedCommits,
-      projectCount: scope.tracks.length,
-      tooltipLines: unreleasedLines,
-      warn: counts.unreleased >= PULL_REQUEST_UNRELEASED_WARN_COUNT,
-    },
-  ];
-
-  const prereleaseTracks = scope.tracks.filter((item) => item.track.prereleases[0] !== undefined);
-  if (prereleaseTracks.length === 1) {
-    const only = prereleaseTracks[0]!;
-    const newest = only.track.prereleases[0]!;
-    buckets.push({
-      channel: "prerelease",
-      label: RELEASE_BUCKET_LABELS.prerelease,
-      count: counts.prerelease,
-      tag: newest.tag,
-      taggedAt: newest.taggedAt,
-      ...(only.projectLabel === undefined ? {} : { projectLabel: only.projectLabel }),
-      tooltipLines: [
-        {
-          key: pullRequestProjectKey(only.track),
-          ...(only.projectLabel === undefined ? {} : { label: only.projectLabel }),
-          text: newest.tag,
-          mono: true,
-        },
-      ],
-      warn: false,
-    });
-  } else if (prereleaseTracks.length > 1) {
-    buckets.push({
-      channel: "prerelease",
-      label: RELEASE_BUCKET_LABELS.prerelease,
-      count: counts.prerelease,
-      projectCount: prereleaseTracks.length,
-      tooltipLines: prereleaseTracks.map((item) => {
-        const trackPrereleaseCount = workspaceEntriesForTrack(
-          scope.entries,
-          item.track,
-          item.repositoryScope,
-        ).filter((entry) => entry.release?.channel === "prerelease").length;
-        return {
-          key: pullRequestProjectKey(item.track),
-          ...(item.projectLabel === undefined ? {} : { label: item.projectLabel }),
-          text: item.track.prereleases[0]!.tag,
-          trailing: plural(trackPrereleaseCount, "PR"),
-          mono: true,
-        };
-      }),
-      warn: false,
-    });
-  }
-
-  const stableTracks = scope.tracks.filter((item) => item.track.latestStable !== undefined);
-  if (stableTracks.length === 1) {
-    const only = stableTracks[0]!;
-    const stable = only.track.latestStable!;
-    buckets.push({
-      channel: "stable",
-      label: RELEASE_BUCKET_LABELS.stable,
-      count: counts.stable,
-      tag: stable.tag,
-      taggedAt: stable.taggedAt,
-      ...(only.projectLabel === undefined ? {} : { projectLabel: only.projectLabel }),
-      tooltipLines: [
-        {
-          key: pullRequestProjectKey(only.track),
-          ...(only.projectLabel === undefined ? {} : { label: only.projectLabel }),
-          text: stable.tag,
-          mono: true,
-        },
-      ],
-      warn: false,
-    });
-  } else if (stableTracks.length > 1) {
-    buckets.push({
-      channel: "stable",
-      label: RELEASE_BUCKET_LABELS.stable,
-      count: counts.stable,
-      projectCount: stableTracks.length,
-      tooltipLines: stableTracks.map((item) => {
-        const trackStableCount = workspaceEntriesForTrack(
-          scope.entries,
-          item.track,
-          item.repositoryScope,
-        ).filter((entry) => entry.release?.channel === "stable").length;
-        return {
-          key: pullRequestProjectKey(item.track),
-          ...(item.projectLabel === undefined ? {} : { label: item.projectLabel }),
-          text: item.track.latestStable!.tag,
-          trailing: plural(trackStableCount, "PR"),
-          mono: true,
-        };
-      }),
-      warn: false,
-    });
-  }
-
-  return buckets;
+/**
+ * Whether the listing may be missing rows of a bucket: it holds fewer of them
+ * than Git counts commits, or Git could not say.
+ */
+export function isPullRequestReleaseBucketIncomplete(bucket: PullRequestReleaseBucket): boolean {
+  return bucket.count === undefined || bucket.loadedCount < bucket.count;
 }
 
 /**
@@ -527,6 +404,8 @@ export type PullRequestReleaseHeading =
       readonly channel: "prerelease" | "stable";
       readonly tag: string;
       readonly taggedAt: string | null;
+      /** A stable release before the latest one. */
+      readonly superseded?: boolean;
     }
   | { readonly kind: "group"; readonly label: string };
 
@@ -617,6 +496,7 @@ export function buildPullRequestReleaseSections(input: {
   const prereleaseByTag = new Map<string, PullRequestEntry[]>();
   const untaggedPrerelease: PullRequestEntry[] = [];
   const stable: PullRequestEntry[] = [];
+  const earlierStableByTag = new Map<string | undefined, PullRequestEntry[]>();
   const otherBranches: PullRequestEntry[] = [];
   const unplaced: PullRequestEntry[] = [];
 
@@ -632,6 +512,10 @@ export function buildPullRequestReleaseSections(input: {
     }
     if (release.channel === "unreleased") {
       unreleased.push(entry);
+    } else if (release.channel === "stable" && release.superseded === true) {
+      const rows = earlierStableByTag.get(release.tag);
+      if (rows) rows.push(entry);
+      else earlierStableByTag.set(release.tag, [entry]);
     } else if (release.channel === "stable") {
       stable.push(entry);
     } else if (release.tag === undefined) {
@@ -656,7 +540,7 @@ export function buildPullRequestReleaseSections(input: {
   } else if (
     showsEverything &&
     track.unreleasedCommitCount > 0 &&
-    !input.projectEntries.some((entry) => entry.release?.channel === "unreleased")
+    !input.projectEntries.some((entry) => isInPullRequestReleaseBucket(entry, "unreleased"))
   ) {
     // Work landed without a pull request (or before the listing reaches), so
     // the summary's commits would otherwise have nothing in the list to match.
@@ -728,7 +612,7 @@ export function buildPullRequestReleaseSections(input: {
   } else if (
     latestStable &&
     showsEverything &&
-    !input.projectEntries.some((entry) => entry.release?.channel === "stable")
+    !input.projectEntries.some((entry) => isInPullRequestReleaseBucket(entry, "stable"))
   ) {
     // The latest stable tag is older than every row the listing carries, so
     // the divider stands alone with the count Git knows.
@@ -745,6 +629,22 @@ export function buildPullRequestReleaseSections(input: {
         loadedCount: input.projectEntries.length,
       }),
       entries: [],
+    });
+  }
+
+  // Releases before the latest, newest first, then rows whose tag Git could not name.
+  const earlierStable = [...earlierStableByTag]
+    .map(([tag, rows]) => ({ tag, rows: rows.toSorted(byLandingOrder) }))
+    .toSorted((left, right) => byLandingOrder(left.rows[0]!, right.rows[0]!));
+  for (const { tag, rows } of earlierStable) {
+    sections.push({
+      id: `stable:${tag ?? "unknown"}`,
+      heading:
+        tag === undefined
+          ? { kind: "group", label: "Earlier releases" }
+          : { kind: "tag", channel: "stable", tag, taggedAt: null, superseded: true },
+      note: null,
+      entries: rows,
     });
   }
 
@@ -778,7 +678,7 @@ export function describeEmptyPullRequestReleaseBucket(input: {
   readonly projectEntries: readonly PullRequestEntry[];
 }): string {
   const { track } = input;
-  if (input.projectEntries.some((entry) => entry.release?.channel === input.release)) {
+  if (input.projectEntries.some((entry) => isInPullRequestReleaseBucket(entry, input.release))) {
     return "No pull requests match.";
   }
   if (input.release === "unreleased") {
@@ -795,6 +695,10 @@ export function describeEmptyPullRequestReleaseBucket(input: {
   }
   const stable = track.latestStable;
   if (!stable) return "No pull requests match.";
+  if (stable.commitCount !== undefined) {
+    const commits = stable.commitCount === 1 ? "commit" : `${stable.commitCount} commits`;
+    return `No pull requests found for the ${commits} in ${stable.tag}.`;
+  }
   const loaded = input.projectEntries.length;
   const reach =
     loaded >= PULL_REQUEST_SETTLED_LIST_LIMIT
@@ -816,7 +720,7 @@ export function describeEmptyPullRequestReleaseSummaryBucket(input: {
     if (
       input.release === "unreleased" &&
       scope.projectLabel !== undefined &&
-      !scope.entries.some((entry) => entry.release?.channel === "unreleased") &&
+      !scope.entries.some((entry) => isInPullRequestReleaseBucket(entry, "unreleased")) &&
       scope.track.unreleasedCommitCount <= 0
     ) {
       return `Everything merged on ${scope.track.defaultBranch} in ${scope.projectLabel} is in a release.`;
@@ -827,7 +731,7 @@ export function describeEmptyPullRequestReleaseSummaryBucket(input: {
       projectEntries: scope.entries,
     });
   }
-  if (scope.entries.some((entry) => entry.release?.channel === input.release)) {
+  if (scope.entries.some((entry) => isInPullRequestReleaseBucket(entry, input.release))) {
     return "No pull requests match.";
   }
   if (input.release === "unreleased") {
@@ -888,6 +792,12 @@ export function pullRequestReleaseWord(release: PullRequestEntryRelease): {
       : { word: shortPrereleaseTag(release.tag), description: `In ${release.tag}` };
   }
   return release.tag === undefined
-    ? { word: "released", description: "In the latest stable release" }
+    ? {
+        word: "released",
+        description:
+          release.superseded === true
+            ? "In an earlier stable release"
+            : "In the latest stable release",
+      }
     : { word: release.tag, description: `In ${release.tag}` };
 }

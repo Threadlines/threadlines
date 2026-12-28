@@ -17,8 +17,11 @@ const RELEASE_TAG_TONE: Readonly<Record<PullRequestReleaseChannel, string>> = {
 };
 
 function bucketAriaLabel(bucket: PullRequestReleaseBucket): string {
-  const countLabel = `${bucket.count} pull request${bucket.count === 1 ? "" : "s"}`;
-  const parts = [`${bucket.label}: ${countLabel}`];
+  const parts = [
+    bucket.count === undefined
+      ? bucket.label
+      : `${bucket.label}: ${bucket.count} commit${bucket.count === 1 ? "" : "s"}`,
+  ];
   if (bucket.tag) {
     parts.push(bucket.tag);
   } else if (bucket.projectCount !== undefined && bucket.projectCount > 1) {
@@ -83,15 +86,13 @@ export function PullRequestReleaseSummary({
         // several projects, so the tooltip names each project and full tag.
         const tooltip = bucketTooltip(bucket);
         const branch = bucket.defaultBranch ?? defaultBranch;
-        const unreleasedWideSuffix =
-          bucket.projectCount !== undefined && bucket.projectCount > 1 ? (
-            <span className="@max-lg:hidden"> across {bucket.projectCount} projects</span>
-          ) : branch || bucket.projectLabel ? (
-            <span className="@max-lg:hidden">
-              {branch ? ` on ${branch}` : ""}
-              {bucket.projectLabel ? ` · ${bucket.projectLabel}` : ""}
-            </span>
-          ) : null;
+        const commitsWord = bucket.count === 1 ? "commit" : "commits";
+        const unreleasedWhere =
+          bucket.projectCount !== undefined && bucket.projectCount > 1
+            ? `across ${bucket.projectCount} projects`
+            : [branch ? `on ${branch}` : null, bucket.projectLabel ?? null]
+                .filter((part) => part !== null)
+                .join(" · ");
         const cell = (
           <button
             key={bucket.channel}
@@ -112,19 +113,27 @@ export function PullRequestReleaseSummary({
                 bucket.warn ? "text-warning-foreground" : "text-foreground",
               )}
             >
-              {bucket.count}
+              {bucket.count === undefined ? (
+                <span className="text-sm font-normal text-muted-foreground">No count</span>
+              ) : (
+                <>
+                  {bucket.count.toLocaleString()}
+                  {/* A narrow column has room for the number alone. */}
+                  <span className="text-xs font-normal text-muted-foreground @max-lg:hidden">
+                    {" "}
+                    {commitsWord}
+                  </span>
+                </>
+              )}
             </span>
             <span className="flex w-full min-w-0 items-center gap-1 text-xs text-muted-foreground">
               {bucket.channel === "unreleased" ? (
                 <span className="truncate">
-                  {bucket.commitCount === undefined || bucket.commitCount === 0 ? (
-                    <>Nothing new{unreleasedWideSuffix}</>
-                  ) : (
-                    <>
-                      {bucket.commitCount} commit{bucket.commitCount === 1 ? "" : "s"}
-                      {unreleasedWideSuffix}
-                    </>
-                  )}
+                  {/* The one place a narrow column says what the numbers count. */}
+                  <span className="@lg:hidden">{commitsWord}</span>
+                  <span className="@max-lg:hidden">
+                    {bucket.count ? unreleasedWhere : `Nothing new ${unreleasedWhere}`}
+                  </span>
                 </span>
               ) : bucket.tag ? (
                 <>
@@ -200,7 +209,11 @@ export function PullRequestReleaseDivider({
             {heading.tag}
           </span>
           <span className="shrink-0">
-            {heading.channel === "stable" ? "Latest stable" : "Prerelease"}
+            {heading.channel === "prerelease"
+              ? "Prerelease"
+              : heading.superseded === true
+                ? "Stable"
+                : "Latest stable"}
             {heading.taggedAt ? (
               <>
                 {" · "}

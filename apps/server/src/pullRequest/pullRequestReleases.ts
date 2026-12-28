@@ -7,14 +7,17 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import type {
-  ProjectId,
-  PullRequestEntryRelease,
-  PullRequestProjectReleaseTrack,
+import {
+  type ProjectId,
+  type PullRequestEntryRelease,
+  type PullRequestProjectReleaseTrack,
+  PullRequestReleaseChannel,
 } from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
+import { pullRequestReleaseBucketRange } from "@threadlines/shared/pullRequestReleases";
 import { resolveCommandPath } from "@threadlines/shared/shell";
 
 const RELEASE_REFRESH_TTL_MS = Duration.toMillis(Duration.minutes(5));
@@ -23,6 +26,15 @@ const MISSING_SHA_REFETCH_COOLDOWN_MS = Duration.toMillis(Duration.seconds(10));
 const REMOTE_COMMAND_TIMEOUT_MS = 5_000;
 const LOCAL_COMMAND_TIMEOUT_MS = 5_000;
 const FIRST_PARENT_WALK_LIMIT = 500;
+/** Earlier stable tags off the default branch that Git measures, newest version first. */
+const RELEASE_BRANCH_TAG_READS = 5;
+/**
+ * A pull request merges when its commit reaches the branch, which can be after
+ * the commit was made (a merge queue tests it first). The window a host is
+ * asked about is widened by these, and the commits decide what stays.
+ */
+const BUCKET_WINDOW_BEFORE_SEC = 60 * 60;
+const BUCKET_WINDOW_AFTER_SEC = 24 * 60 * 60;
 const GIT_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const DEFAULT_BASE_BRANCH_CANDIDATES = ["main", "master"] as const;
 
@@ -74,8 +86,31 @@ export interface PullRequestReleaseEntryInput {
   readonly mergeCommitShas?: ReadonlyArray<string>;
 }
 
+/** Git knows how many commits a bucket has but could not list them. */
+export class PullRequestReleaseReadError extends Schema.TaggedError<PullRequestReleaseReadError>()(
+  "PullRequestReleaseReadError",
+  { channel: PullRequestReleaseChannel },
+) {}
+
+/** The commits in one release bucket, and when a host should be asked about them. */
+export interface PullRequestReleaseBucketCommits {
+  readonly commitCount: number;
+  /** ISO times around when the bucket's pull requests merged. */
+  readonly mergedSince: string;
+  readonly mergedUntil: string;
+  /** Where a pull request sits in the bucket, or null when none of its commits are in it. */
+  readonly place: (mergeCommitShas: ReadonlyArray<string>) => {
+    readonly mergeCommitSha: string;
+    readonly release: PullRequestEntryRelease;
+  } | null;
+}
+
 export interface ResolvedProjectReleaseState {
   readonly track: PullRequestProjectReleaseTrack;
+  /** Null for a bucket with no commits, or one Git could not count. */
+  readonly readBucket: (
+    channel: PullRequestReleaseChannel,
+  ) => Effect.Effect<PullRequestReleaseBucketCommits | null, PullRequestReleaseReadError>;
   readonly classify: (entry: PullRequestReleaseEntryInput) => Effect.Effect<{
     readonly mergeCommitSha?: string;
     readonly release?: PullRequestEntryRelease;
@@ -295,6 +330,38 @@ function releaseRefreshKey(gitCommonDir: string, remoteName: string): string {
   return `${releaseCommonDirKey(gitCommonDir)}\0${remoteName}`;
 }
 
+/** The first candidate found among `commits`, by full SHA or an unambiguous short one. */
+function findCommit<C extends { readonly sha: string }>(
+  candidates: ReadonlyArray<string>,
+  commits: ReadonlyArray<C>,
+  bySha: ReadonlyMap<string, C>,
+): C | null {
+  for (const rawCandidate of candidates) {
+    const candidate = rawCandidate.trim().toLowerCase();
+    if (candidate.length === 0) continue;
+    const exact = bySha.get(candidate);
+    if (exact !== undefined) return exact;
+    if (candidate.length >= 7 && candidate.length < 40 && /^[0-9a-f]+$/u.test(candidate)) {
+      const matches = commits.filter((commit) => commit.sha.startsWith(candidate));
+      if (matches.length === 1) return matches[0]!;
+    }
+  }
+  return null;
+}
+
+function parseWalk(stdout: string, startIndex = 0): ReadonlyArray<WalkCommit> {
+  const commits: WalkCommit[] = [];
+  for (const line of stdout.split(/\r?\n/u)) {
+    if (line.length === 0) continue;
+    const [shaRaw, timeRaw] = line.split("\0");
+    const sha = shaRaw?.trim().toLowerCase() ?? "";
+    const committedAtSec = Number(timeRaw ?? "");
+    if (!/^[0-9a-f]{40}$/u.test(sha) || !Number.isFinite(committedAtSec)) continue;
+    commits.push({ sha, committedAtSec, index: startIndex + commits.length });
+  }
+  return commits;
+}
+
 export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleaseTrackerShape> {
   return Effect.sync(() => {
     const refreshCache = new Map<string, RefreshCacheEntry>();
@@ -362,10 +429,33 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
     ): Effect.Effect<number | null> =>
       runGitStdout(cwd, ["rev-list", "--first-parent", "--count", rangeSpec]).pipe(
         Effect.map((raw) => {
-          const parsed = Number(raw?.trim() ?? "");
+          // A failed read is not a count of zero, which is what Number("") says.
+          const parsed = Number.parseInt(raw?.trim() ?? "", 10);
           return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
         }),
       );
+
+    /**
+     * Brings in the commit of a tag this clone does not hold, without writing
+     * the tag itself: the default branch is fetched without its tags, so one
+     * made on a release branch elsewhere is missing here.
+     */
+    const fetchTagCommit = (cwd: string, remoteName: string, tag: string): Effect.Effect<boolean> =>
+      runGit(
+        cwd,
+        [
+          "-c",
+          "gc.auto=0",
+          "fetch",
+          "--quiet",
+          "--no-write-fetch-head",
+          "--no-tags",
+          "--no-prune",
+          remoteName,
+          `refs/tags/${tag}`,
+        ],
+        { timeoutMs: REMOTE_COMMAND_TIMEOUT_MS },
+      ).pipe(Effect.map((result) => result.exitCode === 0));
 
     const readCommitTimestampSec = (cwd: string, sha: string): Effect.Effect<number | null> =>
       runGitStdout(cwd, ["show", "-s", "--format=%ct", sha]).pipe(
@@ -649,28 +739,15 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
         }
 
         const isShallow = shallowRaw?.trim() === "true";
-        const commits: WalkCommit[] = [];
-        const commitIndexBySha = new Map<string, number>();
-        const commitTimeBySha = new Map<string, number>();
-
-        for (const line of logStdout.split(/\r?\n/u)) {
-          if (line.length === 0) continue;
-          const [shaRaw, timeRaw] = line.split("\0");
-          const sha = shaRaw?.trim().toLowerCase() ?? "";
-          const committedAtSec = Number(timeRaw ?? "");
-          if (!/^[0-9a-f]{40}$/u.test(sha) || !Number.isFinite(committedAtSec)) continue;
-          const index = commits.length;
-          commits.push({ sha, committedAtSec, index });
-          commitIndexBySha.set(sha, index);
-          commitTimeBySha.set(sha, committedAtSec);
-        }
+        const commits = parseWalk(logStdout);
+        const commitBySha = new Map(commits.map((commit) => [commit.sha, commit]));
 
         if (commits.length === 0) {
           return null;
         }
 
         const resolveTagTimeSec = (tag: RemoteTagRef): Effect.Effect<number> => {
-          const fromWalk = commitTimeBySha.get(tag.commitSha);
+          const fromWalk = commitBySha.get(tag.commitSha)?.committedAtSec;
           const fromLocal = tag.creatorTimeSec ?? localTagTimes.get(tag.tag);
           if (fromLocal !== undefined) {
             return Effect.succeed(fromLocal);
@@ -689,7 +766,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
         const outOfWalkPrerelease: Array<RemoteTagRef> = [];
 
         for (const tagRef of candidateTags) {
-          const index = commitIndexBySha.get(tagRef.commitSha);
+          const index = commitBySha.get(tagRef.commitSha)?.index;
           if (tagRef.parsed.kind === "stable") {
             if (index !== undefined) {
               inWalkStable.push({ ref: tagRef, index });
@@ -741,7 +818,9 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
           readonly sha: string;
           readonly taggedAt: string;
           readonly commitIndex: number;
+          readonly commitCount?: number;
         } | null = null;
+        let latestStableRef: ParsedSemverTag | null = null;
 
         if (inWalkStable.length > 0) {
           inWalkStable.sort(
@@ -750,6 +829,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
           );
           const winner = inWalkStable[0]!;
           const timeSec = yield* resolveTagTimeSec(winner.ref);
+          latestStableRef = winner.ref.parsed;
           latestStable = {
             tag: winner.ref.tag,
             sha: winner.ref.commitSha,
@@ -770,6 +850,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
           const winner = matchedOutOfWalk[0];
           if (winner) {
             const timeSec = yield* resolveTagTimeSec(winner.ref);
+            latestStableRef = winner.ref.parsed;
             latestStable = {
               tag: winner.ref.tag,
               sha: winner.ref.commitSha,
@@ -778,6 +859,70 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
             };
           }
         }
+
+        // Where each earlier stable release ends on the default branch, newest
+        // version first. The first one is where the latest release began. A tag
+        // can sit on a release branch, so Git measures how much of the latest
+        // release it is missing rather than looking the tag up on the branch.
+        const earlierStable: Array<{ readonly ref: RemoteTagRef; readonly index: number }> = [];
+        /** Set when a release older than the ones above could not be measured. */
+        let earlierStableUnknown = false;
+        if (latestStable !== null && latestStableRef !== null) {
+          const latest = latestStable;
+          const latestParsed = latestStableRef;
+          const older = candidateTags
+            .filter(
+              (tag) => tag.parsed.kind === "stable" && compareSemver(tag.parsed, latestParsed) < 0,
+            )
+            .toSorted((left, right) => compareSemver(right.parsed, left.parsed));
+          let branchTagReads = 0;
+          for (const ref of older) {
+            const inWalk = commitBySha.get(ref.commitSha);
+            let count: number | null;
+            if (inWalk !== undefined) {
+              count = inWalk.index - latest.commitIndex;
+            } else if (isShallow || branchTagReads >= RELEASE_BRANCH_TAG_READS) {
+              // A shallow clone ends early, so it would count too few or too many.
+              count = null;
+            } else {
+              branchTagReads += 1;
+              const range = `${ref.commitSha}..${latest.sha}`;
+              count = yield* countFirstParentCommits(project.workspaceRoot, range);
+              if (count === null && earlierStable.length === 0 && remoteSnapshot !== null) {
+                const fetched = yield* fetchTagCommit(
+                  project.workspaceRoot,
+                  project.remoteName,
+                  ref.tag,
+                );
+                if (fetched) count = yield* countFirstParentCommits(project.workspaceRoot, range);
+              }
+            }
+            if (count === null) {
+              earlierStableUnknown = true;
+              break;
+            }
+            // Two tags on one commit are the same release.
+            if (count <= 0) continue;
+            const index = latest.commitIndex + count;
+            earlierStable.push({ ref, index });
+            // Everything the walk reaches is placed by now.
+            if (index >= commits.length) break;
+          }
+          const previous = earlierStable[0];
+          const commitCount =
+            previous !== undefined
+              ? previous.index - latest.commitIndex
+              : earlierStableUnknown || isShallow
+                ? null
+                : // A first release holds everything before it.
+                  yield* countFirstParentCommits(project.workspaceRoot, latest.sha);
+          if (commitCount !== null) latestStable = { ...latest, commitCount };
+        }
+        const previousStableSha = earlierStable[0]?.ref.commitSha ?? null;
+        // Stable, so tags that end on one commit stay newest version first.
+        const earlierStableByIndex = earlierStable.toSorted(
+          (left, right) => left.index - right.index,
+        );
 
         // Keep prereleases strictly ahead of latestStable; deduplicate ties on the same commit.
         // Also inspect out-of-walk prereleases whenever latestStable is beyond the 500-commit
@@ -906,35 +1051,79 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
           }),
         );
 
-        const resolveInWalkIndex = (
-          candidates: ReadonlyArray<string>,
-        ): { readonly sha: string; readonly index: number } | null => {
-          for (const rawCandidate of candidates) {
-            const candidate = rawCandidate.trim().toLowerCase();
-            if (candidate.length === 0) continue;
-            const exact = commitIndexBySha.get(candidate);
-            if (exact !== undefined) {
-              return { sha: candidate, index: exact };
-            }
-            if (candidate.length >= 7 && candidate.length < 40 && /^[0-9a-f]+$/u.test(candidate)) {
-              let matched: WalkCommit | null = null;
-              let ambiguous = false;
-              for (const commit of commits) {
-                if (commit.sha.startsWith(candidate)) {
-                  if (matched !== null) {
-                    ambiguous = true;
-                    break;
-                  }
-                  matched = commit;
-                }
-              }
-              if (matched !== null && !ambiguous) {
-                return { sha: matched.sha, index: matched.index };
-              }
-            }
+        /** The bucket a commit falls in, by its distance from the branch tip. */
+        const releaseAt = (index: number): PullRequestEntryRelease => {
+          if (index < newestTagIndex) {
+            return { channel: "unreleased", commitIndex: index };
           }
-          return null;
+          if (latestStable === null || index < latestStable.commitIndex) {
+            // The oldest prerelease that includes this commit (largest commitIndex <= index).
+            const shipping = prereleases.findLast((pre) => pre.commitIndex <= index);
+            return {
+              channel: "prerelease",
+              ...(shipping === undefined ? {} : { tag: shipping.tag }),
+              commitIndex: index,
+            };
+          }
+          const { commitCount, commitIndex, tag } = latestStable;
+          if (commitCount === undefined || index < commitIndex + commitCount) {
+            return { channel: "stable", tag, commitIndex: index };
+          }
+          // Older than the latest release: the oldest stable tag that includes
+          // it. Past the last tag Git measured, an older one may have it too.
+          const shipping = earlierStableByIndex.findLast((stable) => stable.index <= index);
+          const isCertain = !earlierStableUnknown || shipping !== earlierStableByIndex.at(-1);
+          return {
+            channel: "stable",
+            ...(shipping !== undefined && isCertain ? { tag: shipping.ref.tag } : {}),
+            commitIndex: index,
+            superseded: true,
+          };
         };
+
+        const readBucket: ResolvedProjectReleaseState["readBucket"] = (channel) =>
+          Effect.gen(function* () {
+            const range = pullRequestReleaseBucketRange(track, channel);
+            if (!range?.commitCount) return null;
+            const stdout = yield* runGitStdout(project.workspaceRoot, [
+              "log",
+              "--first-parent",
+              "--format=%H%x00%ct",
+              "-n",
+              String(range.commitCount),
+              range.sha,
+            ]);
+            const bucket = parseWalk(stdout ?? "", range.commitIndex);
+            if (bucket.length === 0) return yield* new PullRequestReleaseReadError({ channel });
+            // A fast-forward merge keeps its commit's older date, so a tag's own
+            // date, or now for work without a tag, can be the later end.
+            const taggedAt =
+              channel === "unreleased"
+                ? undefined
+                : channel === "prerelease"
+                  ? track.prereleases[0]?.taggedAt
+                  : track.latestStable?.taggedAt;
+            let newestSec =
+              (taggedAt === undefined ? yield* Clock.currentTimeMillis : Date.parse(taggedAt)) /
+              1000;
+            let oldestSec = Number.POSITIVE_INFINITY;
+            for (const { committedAtSec } of bucket) {
+              oldestSec = Math.min(oldestSec, committedAtSec);
+              newestSec = Math.max(newestSec, committedAtSec);
+            }
+            const bySha = new Map(bucket.map((commit) => [commit.sha, commit]));
+            return {
+              commitCount: range.commitCount,
+              mergedSince: unixSecondsToIso(oldestSec - BUCKET_WINDOW_BEFORE_SEC),
+              mergedUntil: unixSecondsToIso(newestSec + BUCKET_WINDOW_AFTER_SEC),
+              place: (mergeCommitShas) => {
+                const commit = findCommit(mergeCommitShas, bucket, bySha);
+                return commit === null
+                  ? null
+                  : { mergeCommitSha: commit.sha, release: releaseAt(commit.index) };
+              },
+            };
+          });
 
         const classify: ResolvedProjectReleaseState["classify"] = (entry) =>
           Effect.gen(function* () {
@@ -944,42 +1133,9 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
               return fallbackSha === undefined ? {} : { mergeCommitSha: fallbackSha };
             }
 
-            const inWalk = resolveInWalkIndex(candidates);
+            const inWalk = findCommit(candidates, commits, commitBySha);
             if (inWalk !== null) {
-              if (inWalk.index < newestTagIndex) {
-                return {
-                  mergeCommitSha: inWalk.sha,
-                  release: {
-                    channel: "unreleased",
-                    commitIndex: inWalk.index,
-                  },
-                };
-              }
-              if (latestStable === null || inWalk.index < latestStable.commitIndex) {
-                // Find the oldest prerelease tag that includes this commit (largest commitIndex <= inWalk.index).
-                let shippingTag: string | undefined;
-                for (const pre of prereleases) {
-                  if (pre.commitIndex <= inWalk.index) {
-                    shippingTag = pre.tag;
-                  }
-                }
-                return {
-                  mergeCommitSha: inWalk.sha,
-                  release: {
-                    channel: "prerelease",
-                    ...(shippingTag === undefined ? {} : { tag: shippingTag }),
-                    commitIndex: inWalk.index,
-                  },
-                };
-              }
-              return {
-                mergeCommitSha: inWalk.sha,
-                release: {
-                  channel: "stable",
-                  tag: latestStable.tag,
-                  commitIndex: inWalk.index,
-                },
-              };
+              return { mergeCommitSha: inWalk.sha, release: releaseAt(inWalk.index) };
             }
 
             // Out-of-window fallback: verify local commit existence and check ancestry cleanly.
@@ -994,12 +1150,14 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
                   latestStable.sha,
                 );
                 if (inStable) {
+                  const superseded =
+                    previousStableSha !== null &&
+                    (yield* isAncestor(project.workspaceRoot, resolvedSha, previousStableSha));
                   return {
                     mergeCommitSha: resolvedSha,
-                    release: {
-                      channel: "stable",
-                      tag: latestStable.tag,
-                    },
+                    release: superseded
+                      ? { channel: "stable", superseded }
+                      : { channel: "stable", tag: latestStable.tag },
                   };
                 }
               }
@@ -1051,7 +1209,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
             return fallbackSha === undefined ? {} : { mergeCommitSha: fallbackSha };
           });
 
-        return { track, classify };
+        return { track, classify, readBucket };
       });
 
     const resolveForProject: PullRequestReleaseTrackerShape["resolveForProject"] = (

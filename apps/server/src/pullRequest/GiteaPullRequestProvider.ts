@@ -71,6 +71,7 @@ import {
 const PROVIDER_KIND = "gitea" as const;
 const MAX_PAGE_SIZE = 50;
 const MAX_LIST_PAGES = 10;
+const MAX_MERGED_LIST_PAGES = 20;
 const MAX_LOOKUP_PAGES = 10;
 const MAX_STATUS_PAGES = 10;
 const MAX_RUN_IDS = 500;
@@ -172,6 +173,7 @@ function toChangeRequest(row: GiteaPullRequestRow): ProviderChangeRequest {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     ...(row.settledAt === undefined ? {} : { settledAt: row.settledAt }),
+    ...(row.mergeCommitShas === undefined ? {} : { mergeCommitShas: row.mergeCommitShas }),
     reviewRequestedLogins: row.reviewRequestedLogins,
     labels: row.labels,
     mergeability: row.mergeability,
@@ -672,6 +674,47 @@ export const make = Effect.fn("makeGiteaPullRequestProvider")(function* () {
             });
           }
           return matched;
+        }),
+      ),
+
+    // Gitea cannot filter by time or base, so this reads back from the latest
+    // update until one from before the span: nothing further back merged in it.
+    listMergedChangeRequests: (input) =>
+      withRepository("list", input, ({ host, repoPath }) =>
+        Effect.gen(function* () {
+          const sinceMs = Date.parse(input.mergedSince);
+          const rows: ProviderChangeRequest[] = [];
+          let nextPath: string | null =
+            `${repoPath}/pulls?state=closed&sort=recentupdate&limit=${MAX_PAGE_SIZE}&page=1`;
+          let totalSeen = 0;
+          for (let pagesRead = 1; nextPath !== null; pagesRead += 1) {
+            if (rows.length >= input.limit || pagesRead > MAX_MERGED_LIST_PAGES) {
+              return { rows, capped: true };
+            }
+            const currentPath: string = nextPath;
+            const page = yield* readJson({
+              operation: "list",
+              subject: "pull request list",
+              host,
+              path: currentPath,
+              decode: decodeGiteaPullRequestListJson,
+            });
+            totalSeen += page.data.length;
+            for (const row of page.data) {
+              if (Date.parse(row.updatedAt) < sinceMs) return { rows, capped: false };
+              if (row.state === "merged" && row.baseBranch === input.baseBranch) {
+                rows.push(toChangeRequest(row));
+              }
+            }
+            nextPath = resolveNextPagePath({
+              currentPath,
+              currentPage: pagesRead,
+              headers: page.headers,
+              pageItemCount: page.data.length,
+              totalCollected: totalSeen,
+            });
+          }
+          return { rows, capped: false };
         }),
       ),
 

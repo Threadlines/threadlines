@@ -588,6 +588,16 @@ export function decodeGitHubPullRequestListRow(entry: unknown): GitHubPullReques
 export function decodeGitHubPullRequestListJson(
   raw: string,
 ): Result.Result<ReadonlyArray<GitHubPullRequestListRow>, Cause.Cause<Schema.SchemaError>> {
+  return Result.map(decodeGitHubPullRequestPageJson(raw), (page) => page.rows);
+}
+
+/** The same rows, with how many the host sent before any were dropped. */
+export function decodeGitHubPullRequestPageJson(
+  raw: string,
+): Result.Result<
+  { readonly rows: ReadonlyArray<GitHubPullRequestListRow>; readonly rawCount: number },
+  Cause.Cause<Schema.SchemaError>
+> {
   const payload = decodePayload(raw);
   if (!Result.isSuccess(payload)) {
     return Result.fail(payload.failure);
@@ -600,5 +610,5 @@ export function decodeGitHubPullRequestListJson(
       rows.push(row);
     }
   }
-  return Result.succeed(rows);
+  return Result.succeed({ rows, rawCount: payload.success.length });
 }
