@@ -6203,6 +6203,130 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
+  it.effect(
+    "follows a chat's snapshot with only the events after the sequence it was read at",
+    () =>
+      Effect.gen(function* () {
+        let sequenceReads = 0;
+        const events = yield* PubSub.unbounded<OrchestrationEvent>();
+        const makeStreamingMessageEvent = (sequence: number) => {
+          const event = makeThreadMessageEvent(sequence);
+          return {
+            ...event,
+            payload: { ...event.payload, messageId: MessageId.make("reply"), streaming: true },
+          };
+        };
+        const first = makeStreamingMessageEvent(12);
+        const duringRead = [
+          makeThreadMessageEvent(11),
+          first,
+          makeStreamingMessageEvent(13),
+          makeThreadActivityEvent(14),
+          makeStreamingMessageEvent(15),
+          {
+            ...makeThreadActivityEvent(16),
+            type: "thread.workflow-run-recorded" as const,
+            payload: {
+              threadId: defaultThreadId,
+              patch: { taskId: "task-1", status: "running" as const },
+              createdAt: first.occurredAt,
+            },
+          },
+          {
+            ...makeThreadActivityEvent(17),
+            type: "thread.turn-diff-summary-updated" as const,
+            payload: {
+              threadId: defaultThreadId,
+              turnId: TurnId.make("turn-1"),
+              files: [],
+              updatedAt: first.occurredAt,
+            },
+          },
+        ];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              subscribeDomainEvents: Effect.map(PubSub.subscribe(events), (subscription) =>
+                Stream.fromSubscription(subscription).pipe(Stream.take(duringRead.length)),
+              ),
+            },
+            projectionSnapshotQuery: {
+              getSnapshotSequence: () =>
+                Effect.sync(() => {
+                  sequenceReads += 1;
+                  return { snapshotSequence: 10 };
+                }),
+              getThreadDetailSnapshot: () =>
+                Effect.gen(function* () {
+                  // The subscription must already be listening. Only the first
+                  // part of this reply is visible to the snapshot transaction.
+                  yield* PubSub.publishAll(events, duringRead);
+                  return Option.some({
+                    snapshotSequence: first.sequence,
+                    thread: {
+                      ...makeDefaultOrchestrationReadModel().threads[0]!,
+                      messages: [{ ...first.payload, id: first.payload.messageId }],
+                    },
+                  });
+                }),
+            },
+          },
+        });
+
+        const items = yield* Effect.scoped(
+          withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
+            client[ORCHESTRATION_WS_METHODS.subscribeThread]({ threadId: defaultThreadId }).pipe(
+              Stream.runCollect,
+            ),
+          ),
+        );
+
+        assert.deepEqual(
+          Array.from(items, (item) =>
+            item.kind === "snapshot"
+              ? [item.snapshot.snapshotSequence, item.snapshot.thread.messages[0]?.text]
+              : item.event.sequence,
+          ),
+          [[12, "message 12"], 13, 14, 15, 16, 17],
+        );
+        assert.equal(sequenceReads, 0, "opening without a cursor needs no separate sequence read");
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
+  );
+
+  it.effect("answers a turn's steps with the read that may leave the server's thread", () =>
+    Effect.gen(function* () {
+      const { activity } = makeThreadActivityEvent(1).payload;
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            // The step it answers with says which read the handler asked for.
+            getTurnActivities: (_input, options) =>
+              Effect.succeed([
+                {
+                  ...activity,
+                  summary: options?.offThread === true ? "off the thread" : "on the thread",
+                },
+              ]),
+          },
+        },
+      });
+
+      const reply = yield* Effect.scoped(
+        withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
+          client[ORCHESTRATION_WS_METHODS.getTurnActivities]({
+            threadId: defaultThreadId,
+            turnId: TurnId.make("turn-1"),
+          }),
+        ),
+      );
+
+      assert.deepEqual(
+        reply.activities.map((step) => step.summary),
+        ["off the thread"],
+      );
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
+  );
+
   it.effect("enriches replayed project events with repository identity metadata", () =>
     Effect.gen(function* () {
       const repositoryIdentity = {

@@ -1835,9 +1835,12 @@ const make = Effect.gen(function* () {
   });
 
   /** With its activities, plans and recent messages. Costs more the longer the chat. */
-  const resolveThreadWithHistory = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const resolveThreadWithHistory = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    options?: { readonly offThread: true },
+  ) {
     return yield* projectionSnapshotQuery
-      .getThreadDetailById(threadId, { messages: "recent" })
+      .getThreadDetailById(threadId, { messages: "recent", ...options })
       .pipe(Effect.map(Option.getOrUndefined));
   });
 
@@ -6908,7 +6911,7 @@ const make = Effect.gen(function* () {
   const processFollowUpSubmitted = Effect.fn("processFollowUpSubmitted")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.follow-up-submitted" }>,
   ) {
-    const thread = yield* resolveThreadWithHistory(event.payload.threadId);
+    const thread = yield* resolveThreadWithHistory(event.payload.threadId, { offThread: true });
     if (!thread) {
       return;
     }
@@ -7008,7 +7011,9 @@ const make = Effect.gen(function* () {
     // the send again instead of claiming the agent got it. The decider drops
     // the take-back if the output was sent again in the meantime.
     const takeBackCommandOutput = Effect.gen(function* () {
-      const latestThread = yield* resolveThreadWithHistory(event.payload.threadId);
+      const latestThread = yield* resolveThreadWithHistory(event.payload.threadId, {
+        offThread: true,
+      });
       const run = latestThread?.commandRuns?.find(
         (entry) => entry.outputMessageId === event.payload.messageId,
       );
@@ -9312,7 +9317,10 @@ const make = Effect.gen(function* () {
       return;
     }
     const agentId = queued.participantId ?? null;
-    const history = yield* resolveThreadWithAllMessages(threadId);
+    // A reply can refer to a request outside the recent window. Recheck the queue below.
+    const history = yield* projectionSnapshotQuery
+      .getThreadDetailById(threadId, { offThread: true })
+      .pipe(Effect.map(Option.getOrUndefined));
     if (history === undefined) {
       return;
     }

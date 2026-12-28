@@ -58,6 +58,11 @@ export interface ProjectionSnapshotSequence {
   readonly snapshotSequence: number;
 }
 
+/** A thread's detail with the sequence it was read at. */
+export interface ProjectionThreadDetailSnapshot extends ProjectionSnapshotSequence {
+  readonly thread: OrchestrationThread;
+}
+
 export interface ProjectionThreadCheckpointContext {
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
@@ -579,8 +584,27 @@ export interface ProjectionSnapshotQueryShape {
       readonly includeArchived?: boolean;
       readonly requireGoal?: boolean;
       readonly messages?: "recent";
+      /** Active chats outside a transaction may use the worker's committed snapshot. */
+      readonly offThread?: boolean;
     },
   ) => Effect.Effect<Option.Option<OrchestrationThread>, ProjectionRepositoryError>;
+
+  /**
+   * Read a single active thread's detail with the sequence its history was
+   * read at, off the server's thread while the read worker can answer: a read
+   * that waits for the drive then does not hold the server. It sees committed
+   * data only: never call it inside a transaction. Call it through
+   * `readThreadDetailSnapshot`, which covers services without it.
+   *
+   * Subscribe before reading. All fields and the cursor come from one
+   * transaction. The live stream supplies later messages, activities,
+   * workflow progress and file summaries. For other changes, retry once before
+   * falling back to the main connection. Callers without a live stream use
+   * getThreadDetailById and skip that retry.
+   */
+  readonly getThreadDetailSnapshot?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<Option.Option<ProjectionThreadDetailSnapshot>, ProjectionRepositoryError>;
 
   /**
    * Read a thread without its history. Its cost doesn't grow with the chat,
@@ -619,12 +643,15 @@ export interface ProjectionSnapshotQueryShape {
   /**
    * Read every activity of one turn, in thread order. Thread detail keeps only
    * the newest `MAX_THREAD_ACTIVITIES` rows; this is how a client reads the
-   * steps of an older turn that fell out of that window.
+   * steps of an older turn that fell out of that window. `offThread` reads on
+   * the read worker's connection while that can answer, so a read that waits
+   * for the drive does not hold the server's thread. It sees committed data
+   * only: never pass it inside a transaction.
    */
-  readonly getTurnActivities: (input: {
-    readonly threadId: ThreadId;
-    readonly turnId: TurnId;
-  }) => Effect.Effect<ReadonlyArray<OrchestrationThreadActivity>, ProjectionRepositoryError>;
+  readonly getTurnActivities: (
+    input: { readonly threadId: ThreadId; readonly turnId: TurnId },
+    options?: { readonly offThread?: boolean },
+  ) => Effect.Effect<ReadonlyArray<OrchestrationThreadActivity>, ProjectionRepositoryError>;
 
   /**
    * Read one message of a thread, without the rest of its history: for work

@@ -46,8 +46,9 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
+import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
@@ -425,6 +426,7 @@ describe("ProviderRuntimeIngestion", () => {
 
     return {
       engine,
+      snapshotQuery,
       workspaceRoot,
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
       emit: provider.emit,
@@ -2623,6 +2625,243 @@ describe("ProviderRuntimeIngestion", () => {
       unprompted,
     );
     expect(unpromptedFell.activities.at(-1)?.payload).toEqual({ reason: "turn_failed" });
+  });
+
+  it("requests recent history off-thread while the turn is active and saves its buffered reply", async () => {
+    const harness = await createHarness({
+      git: false,
+      serverSettings: { enableAssistantStreaming: false },
+    });
+    const turn = {
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-buffered-end"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    harness.emit({ ...turn, type: "turn.started", eventId: asEventId("evt-buffered-start") });
+    harness.emit({
+      ...turn,
+      type: "content.delta",
+      eventId: asEventId("evt-buffered-text"),
+      itemId: asItemId("item-buffered-end"),
+      payload: { streamKind: "assistant_text", delta: "Final words." },
+    });
+    await harness.drain();
+
+    // A ready session can release a queued follow-up while the history read waits.
+    let sessionAtRead: ProviderRuntimeTestThread["session"] | undefined;
+    const readDetail = harness.snapshotQuery.getThreadDetailById;
+    const history = vi
+      .spyOn(harness.snapshotQuery, "getThreadDetailById")
+      .mockImplementation((...args) =>
+        readDetail(...args).pipe(
+          Effect.tap((detail) =>
+            Effect.sync(() => {
+              sessionAtRead = Option.getOrUndefined(detail)?.session;
+            }),
+          ),
+        ),
+      );
+    onTestFinished(() => {
+      history.mockRestore();
+    });
+
+    // No item.completed arrived, so turn.completed must save the reply.
+    harness.emit({
+      ...turn,
+      type: "turn.completed",
+      eventId: asEventId("evt-buffered-end"),
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+
+    expect(history).toHaveBeenCalledExactlyOnceWith(turn.threadId, {
+      messages: "recent",
+      offThread: true,
+    });
+    expect(sessionAtRead).toMatchObject({ status: "running", activeTurnId: turn.turnId });
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === turn.threadId);
+    expect(thread?.messages).toMatchObject([
+      { role: "assistant", text: "Final words.", streaming: false, turnId: turn.turnId },
+    ]);
+    expect(thread?.session).toMatchObject({ status: "ready", activeTurnId: null });
+  });
+
+  it("leaves running state even if the final history read fails", async () => {
+    const harness = await createHarness({ git: false });
+    const turn = {
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-read-failure"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    harness.emit({ ...turn, type: "turn.started", eventId: asEventId("evt-read-start") });
+    await harness.drain();
+    const history = vi
+      .spyOn(harness.snapshotQuery, "getThreadDetailById")
+      .mockReturnValue(
+        Effect.fail(toPersistenceSqlError("getThreadDetailById")(new Error("read failed"))),
+      );
+
+    try {
+      harness.emit({
+        ...turn,
+        type: "turn.completed",
+        eventId: asEventId("evt-read-end"),
+        payload: { state: "completed" },
+      });
+      await harness.drain();
+      expect(history).toHaveBeenCalledTimes(1);
+    } finally {
+      history.mockRestore();
+    }
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === turn.threadId);
+    expect(thread?.session).toMatchObject({ status: "ready", activeTurnId: null });
+  });
+
+  it.each([
+    {
+      change: "a newer turn",
+      status: "running",
+      activeTurnId: asTurnId("turn-new"),
+      expected: "running",
+      turnState: "running",
+    },
+    {
+      change: "a pending start",
+      status: "starting",
+      activeTurnId: null,
+      expected: "starting",
+      turnState: "error",
+    },
+    {
+      change: "a pending start after a rejected steer",
+      beforeRead: "ready",
+      status: "starting",
+      activeTurnId: null,
+      expected: "starting",
+      turnState: "error",
+    },
+    {
+      change: "a pending start after Stop",
+      beforeRead: "interrupted",
+      status: "starting",
+      activeTurnId: null,
+      expected: "starting",
+      turnState: "interrupted",
+    },
+    {
+      change: "Stop followed by a new turn during the read",
+      stopDuringRead: true,
+      status: "running",
+      activeTurnId: asTurnId("turn-new"),
+      expected: "running",
+      turnState: "running",
+    },
+    {
+      change: "a pending start during a provider abort in a git checkout",
+      aborted: true,
+      status: "starting",
+      activeTurnId: null,
+      expected: "starting",
+      turnState: "interrupted",
+    },
+    {
+      change: "a cleared turn",
+      status: "ready",
+      activeTurnId: null,
+      expected: "error",
+      turnState: "error",
+    },
+  ] as const)("keeps the right session when a history read races $change", async (race) => {
+    const { status, activeTurnId, expected, turnState } = race;
+    const aborted = "aborted" in race;
+    const harness = await createHarness({ git: aborted });
+    const turn = {
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-old"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    harness.emit({ ...turn, type: "turn.started", eventId: asEventId("evt-old-start") });
+    harness.emit({
+      ...turn,
+      type: "subagent.metadata.updated",
+      eventId: asEventId("evt-old-foreground"),
+      payload: { callId: "old-helper", status: "running", isBackgrounded: false },
+    });
+    await harness.drain();
+    const setSession = (
+      next: "ready" | "interrupted" | "starting" | "running",
+      nextId: TurnId | null,
+    ) =>
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make(`cmd-session-${next}`),
+        threadId: turn.threadId,
+        session: {
+          threadId: turn.threadId,
+          status: next,
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: nextId,
+          updatedAt: turn.createdAt,
+          lastError: null,
+        },
+        createdAt: turn.createdAt,
+      });
+    if ("beforeRead" in race) {
+      await Effect.runPromise(setSession(race.beforeRead, null));
+    }
+    const read = harness.snapshotQuery.getThreadDetailById;
+    const history = vi
+      .spyOn(harness.snapshotQuery, "getThreadDetailById")
+      .mockImplementationOnce((...args) =>
+        read(...args).pipe(
+          Effect.tap(() =>
+            Effect.gen(function* () {
+              if ("stopDuringRead" in race) yield* setSession("interrupted", null);
+              yield* setSession(status, activeTurnId);
+            }).pipe(Effect.orDie),
+          ),
+        ),
+      );
+    const stopped =
+      "stopDuringRead" in race || ("beforeRead" in race && race.beforeRead === "interrupted");
+    try {
+      const end = { ...turn, eventId: asEventId("evt-old-end") };
+      harness.emit(
+        aborted
+          ? { ...end, type: "turn.aborted", payload: { reason: "Session stopped" } }
+          : {
+              ...end,
+              type: "turn.completed",
+              payload: stopped
+                ? { state: "interrupted" }
+                : { state: "failed", errorMessage: "Turn failed" },
+            },
+      );
+      await harness.drain();
+    } finally {
+      history.mockRestore();
+    }
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === turn.threadId);
+    expect(thread?.session).toMatchObject({ status: expected, activeTurnId });
+    expect(thread?.latestTurn).toMatchObject({
+      turnId: activeTurnId ?? turn.turnId,
+      state: turnState,
+    });
+    const helper = thread?.subagents?.find((agent) => agent.spawnCallId === "old-helper");
+    expect(helper?.status).toBe("interrupted");
+    const events = await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0)));
+    const endings = Array.from(events).flatMap((event) =>
+      event.type === "thread.turn-completed" && event.payload.turnId === turn.turnId
+        ? [event.payload.state]
+        : [],
+    );
+    expect(endings).toEqual(stopped ? [] : [aborted ? "interrupted" : "error"]);
   });
 
   it("ends the turns of a checkout without git, each the way it ended", async () => {

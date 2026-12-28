@@ -6,11 +6,13 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { assertOwnMigrationHistory } from "../MigrationHistory.ts";
 import { DEFAULT_SQLITE_CACHE_SIZE_KIB, runMigrations } from "../Migrations.ts";
 import { readDatabaseFileAhead, type DatabaseReadAheadResult } from "../readDatabaseFileAhead.ts";
+import { SqliteReadWorker, makeReadWorker } from "../readWorker.ts";
 import {
   DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
   DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
@@ -220,6 +222,33 @@ const setup = (options: {
     }),
   );
 
+/**
+ * The read worker for a file database. Built on top of `setup`, so it reads
+ * the migrated file and is closed before the main connection.
+ */
+const readWorker = (options: {
+  readonly dbPath: string;
+  readonly spanAttributes: Record<string, unknown>;
+}) =>
+  Layer.effect(
+    SqliteReadWorker,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const version = yield* sql<{ readonly version: string }>`
+        SELECT sqlite_version() AS "version"
+      `.pipe(
+        Effect.map((rows) => rows[0]?.version ?? ""),
+        Effect.orElseSucceed(() => ""),
+      );
+      return yield* makeReadWorker({
+        dbPath: options.dbPath,
+        sqliteVersion: version,
+        cacheSizeKib: DEFAULT_SQLITE_CACHE_SIZE_KIB,
+        spanAttributes: options.spanAttributes,
+      });
+    }),
+  ).pipe(Layer.provide(Reactivity.layer));
+
 export interface SqlitePersistenceLiveOptions {
   readonly backgroundWalCheckpoint?: boolean;
 }
@@ -249,20 +278,24 @@ export const makeSqlitePersistenceLive = Effect.fn("makeSqlitePersistenceLive")(
           defaultMmapBytes,
         });
 
+  const spanAttributes = {
+    "db.name": path.basename(dbPath),
+    "service.name": "threadlines-server",
+  };
   return Layer.provideMerge(
-    setup({
-      filename: dbPath,
-      readAhead: readDatabaseFileAhead(fs, dbPath),
-      ...(walCheckpointer ? { walCheckpointer } : {}),
-    }),
-    makeRuntimeSqliteLayer({
-      filename: dbPath,
-      ...(walCheckpointer ? { onWrite: walCheckpointer.notifyWrite } : {}),
-      spanAttributes: {
-        "db.name": path.basename(dbPath),
-        "service.name": "threadlines-server",
-      },
-    }),
+    readWorker({ dbPath, spanAttributes }),
+    Layer.provideMerge(
+      setup({
+        filename: dbPath,
+        readAhead: readDatabaseFileAhead(fs, dbPath),
+        ...(walCheckpointer ? { walCheckpointer } : {}),
+      }),
+      makeRuntimeSqliteLayer({
+        filename: dbPath,
+        ...(walCheckpointer ? { onWrite: walCheckpointer.notifyWrite } : {}),
+        spanAttributes,
+      }),
+    ),
   );
 }, Layer.unwrap);
 

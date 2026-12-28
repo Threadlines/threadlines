@@ -1283,7 +1283,7 @@ const make = Effect.gen(function* () {
 
   const resolveThreadDetail = Effect.fn("resolveThreadDetail")(function* (threadId: ThreadId) {
     return yield* projectionSnapshotQuery
-      .getThreadDetailById(threadId, { messages: "recent" })
+      .getThreadDetailById(threadId, { messages: "recent", offThread: true })
       .pipe(Effect.map(Option.getOrUndefined));
   });
 
@@ -4856,7 +4856,32 @@ const make = Effect.gen(function* () {
         activeTurnId !== null && eventTurnId !== undefined && !sameId(activeTurnId, eventTurnId);
       const missingTurnForActiveTurn = activeTurnId !== null && eventTurnId === undefined;
 
+      // Publishing ready can release a queued turn. Read the history needed
+      // to finish the previous reply first, but report a read failure only
+      // after updating the session, as when the read ran after that update.
+      const endingTurn = event.type === "turn.completed" || event.type === "turn.aborted";
+      const historyError = endingTurn
+        ? yield* getLoadedThreadDetail().pipe(
+            Effect.match({ onFailure: (error) => error, onSuccess: () => undefined }),
+          )
+        : undefined;
+      // A rejected steer can release the queue while the worker reads. The
+      // previous turn must not mark a replacement turn ready.
+      const current = endingTurn ? yield* resolveThreadState(thread.id) : thread;
+      const currentTurnId = current?.session?.activeTurnId ?? null;
       const shouldApplyThreadLifecycle = (() => {
+        // Stop and rejected steering can clear the turn without replacing it.
+        // Still settle its subagents, activities and failure in that case.
+        if (
+          endingTurn &&
+          (current === undefined ||
+            (currentTurnId !== null &&
+              currentTurnId !== activeTurnId &&
+              !sameId(currentTurnId, eventTurnId)) ||
+            (current.session?.status === "starting" && thread.session?.status !== "starting"))
+        ) {
+          return false;
+        }
         if (!STRICT_PROVIDER_LIFECYCLE_GUARD) {
           return true;
         }
@@ -4884,16 +4909,21 @@ const make = Effect.gen(function* () {
         }
       })();
 
+      // A replacement owns the session. Stop or a rejected steer may already
+      // have cleared the old id, so identify its buffers and agents from
+      // the latest turn at the start of the read. Stop also records the end.
+      const ownsPreviousTurn =
+        endingTurn &&
+        current !== undefined &&
+        sameId(activeTurnId ?? thread.latestTurn?.turnId, eventTurnId);
+      const shouldCleanUpTurn = shouldApplyThreadLifecycle || ownsPreviousTurn;
       const completedTurnState =
         event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
       const turnWasInterrupted =
         event.type === "turn.aborted" ||
         completedTurnState === "interrupted" ||
         completedTurnState === "cancelled";
-      if (
-        (event.type === "turn.completed" || event.type === "turn.aborted") &&
-        shouldApplyThreadLifecycle
-      ) {
+      if (endingTurn && shouldCleanUpTurn) {
         yield* flushPendingActivityStreams(
           (_key, pending) =>
             pending.threadId === thread.id &&
@@ -4901,11 +4931,7 @@ const make = Effect.gen(function* () {
             (eventTurnId === undefined || sameId(pending.event.turnId, eventTurnId)),
         );
       }
-      if (
-        (event.type === "turn.completed" || event.type === "turn.aborted") &&
-        shouldApplyThreadLifecycle &&
-        eventTurnId !== undefined
-      ) {
+      if (endingTurn && shouldCleanUpTurn && eventTurnId !== undefined) {
         yield* flushPendingSubagentResultActivities(
           (_key, pending) =>
             pending.threadId === thread.id && sameId(pending.event.turnId, eventTurnId),
@@ -4947,10 +4973,7 @@ const make = Effect.gen(function* () {
         const runtimeSessionKey = participantSessionKey(thread.id, eventParticipantId);
         if (event.type === "session.exited") {
           agentGitGuardLookup.clearSessionState(runtimeSessionKey);
-        } else if (
-          shouldApplyThreadLifecycle &&
-          (event.type === "turn.completed" || event.type === "turn.aborted")
-        ) {
+        } else if (endingTurn && shouldCleanUpTurn) {
           const hasLiveBackgroundSubagents =
             !turnWasInterrupted &&
             eventTurnId !== undefined &&
@@ -5487,20 +5510,36 @@ const make = Effect.gen(function* () {
       }
 
       if (event.type === "turn.completed" || event.type === "turn.aborted") {
+        if (historyError !== undefined) return yield* Effect.fail(historyError);
         const detailedThread = yield* getLoadedThreadDetail();
         const messages = detailedThread?.messages ?? [];
         const proposedPlans = detailedThread?.proposedPlans ?? [];
         const turnId = toTurnId(event.turnId);
         if (turnId) {
+          // Stop may have ended the previous turn even if a new one is now
+          // the latest. Only in that race, check the previous row by id.
+          const replaced = !shouldApplyThreadLifecycle && ownsPreviousTurn;
+          const previousTurn = replaced
+            ? yield* projectionTurnRepository.getByTurnId({ threadId: thread.id, turnId })
+            : Option.none();
+          const previousStillRunning =
+            Option.isSome(previousTurn) && previousTurn.value.state === "running";
+          const shouldRecordTurnEnd = shouldApplyThreadLifecycle || previousStillRunning;
+          // An abort normally ends through the session update. A replacement
+          // rules that out, and an abort gets no final checkpoint either.
           const endState =
-            event.type === "turn.completed" ? turnEndStateFromRuntime(event.payload.state) : null;
+            event.type === "turn.completed"
+              ? turnEndStateFromRuntime(event.payload.state)
+              : previousStillRunning
+                ? "interrupted"
+                : null;
           // A turn ends with its final checkpoint, but a checkout without git
           // gets none, and a stopped turn's can't say it was stopped. Those end
           // here, below, once everything the turn said has been recorded: no
           // other reactor can promise that order.
           const endsWithoutCheckpoint =
             event.type === "turn.completed" &&
-            shouldApplyThreadLifecycle &&
+            shouldRecordTurnEnd &&
             !checkoutEndsTurnsWithCheckpoints(
               yield* projectionSnapshotQuery
                 .getThreadCheckpointContext(thread.id)
@@ -5509,7 +5548,7 @@ const make = Effect.gen(function* () {
           const assistantMessageIds = yield* getAssistantMessageIdsForTurn(thread.id, turnId);
           const stopped =
             endState === "interrupted" &&
-            (shouldApplyThreadLifecycle || assistantMessageIds.size > 0);
+            (shouldRecordTurnEnd || (!replaced && assistantMessageIds.size > 0));
           yield* Effect.forEach(
             assistantMessageIds,
             (assistantMessageId) =>
@@ -5615,7 +5654,7 @@ const make = Effect.gen(function* () {
             turnId,
             updatedAt: now,
           });
-          if (shouldApplyThreadLifecycle) {
+          if (shouldCleanUpTurn) {
             yield* sealSubagentResultState(thread.id, `${thread.id}:${turnId}:`);
           }
           if (endState !== null && (endsWithoutCheckpoint || stopped)) {
@@ -5906,7 +5945,7 @@ const make = Effect.gen(function* () {
           createdAt: activity.createdAt,
         }),
       ).pipe(Effect.asVoid);
-    });
+    }).pipe(Effect.asVoid);
 
   const processDomainEvent = (event: TurnStartRequestedDomainEvent) =>
     orchestrationEngine.dispatch({
