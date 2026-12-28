@@ -1800,8 +1800,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           openCodeRuleEffect(rules, action, resource) === "allow";
         if (!permission.resources.every((resource) => allows("shell", resource))) return false;
         if (!command.searches.every((text) => allows("grep", text))) return false;
-        // The user's own ripgrep options could reach hidden files or run a program.
-        if (command.usesRipgrep && process.env.RIPGREP_CONFIG_PATH) return false;
+        // The user's own options for ripgrep or grep could reach other files or run a program.
+        const environment = options.environment ?? process.env;
+        if (command.optionVariables.some((name) => environment[name])) return false;
 
         // An agent that may change git's config could have git run anything. In a
         // worktree, .git is a file that says where that config is. A session
