@@ -15,6 +15,7 @@ import {
   type StretchPart,
 } from "./activitySteps";
 import { activityStepIcon } from "./activityStepIcon";
+import { countWord } from "./activityWording";
 import { ChatWebLink } from "./ChatWebLink";
 import { DiffStatLabel } from "./DiffStatLabel";
 import { detailEntranceRef } from "./timelineEntrance";
@@ -572,6 +573,12 @@ function LiveStretch({
   );
 }
 
+export interface StepsBehind {
+  readonly steps: ReadonlyArray<ActivityStep>;
+  readonly open: boolean;
+  readonly onToggle: () => void;
+}
+
 export interface ActivityGroupProps {
   /** Every step between two things the agent said, in order. Running steps
    *  are skipped: the live line names them. */
@@ -588,6 +595,8 @@ export interface ActivityGroupProps {
   live?: boolean | undefined;
   /** Every step takes a line, in the order they landed, and nothing folds. */
   listed?: boolean | undefined;
+  /** Steps after `steps` that wait behind one line, which opens them. */
+  behind?: StepsBehind | undefined;
   /** How long the stretch took, shown on its folded line. */
   durationMs?: number | null | undefined;
   className?: string | undefined;
@@ -599,6 +608,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   folded = false,
   live = false,
   listed = false,
+  behind,
   durationMs = null,
   className,
 }: ActivityGroupProps) {
@@ -652,6 +662,38 @@ export const ActivityGroup = memo(function ActivityGroup({
           durationMs={durationMs}
         />
       )}
+      {behind !== undefined && behind.steps.length > 0 ? (
+        <div data-activity-behind="true" data-open-fold={behind.open ? "header" : undefined}>
+          <div className="tabular-nums">
+            <FoldedLine
+              parts={[
+                {
+                  id: "behind",
+                  text: countWord(behind.steps.length, "more step"),
+                  tone: "neutral",
+                  diff: null,
+                },
+              ]}
+              durationMs={null}
+              open={behind.open}
+              onToggle={behind.onToggle}
+            />
+          </div>
+          {behind.open ? (
+            <div className="ml-[19px]">
+              {behind.steps.map((step) => (
+                <StepLine
+                  key={step.id}
+                  step={step}
+                  open={openIds.has(step.id)}
+                  onToggle={toggle}
+                  extras={renderExtras?.(step) ?? null}
+                />
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 });

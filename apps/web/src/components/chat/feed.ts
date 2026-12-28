@@ -39,6 +39,9 @@ import { isAgentError, type ModelChanges } from "./turnAttempts";
 const SHORT_UPDATES = 2;
 /** How many of its newest steps the update the agent is on lists. */
 const TAIL_STEPS = 3;
+/** How many steps each update adds under a reader who holds the chat. The rest
+ *  wait behind one line. */
+const HELD_STEPS = 3;
 
 /** The group of bars an update or another agent's review draws. */
 export interface FeedGroup {
@@ -103,10 +106,12 @@ export interface FeedUpdateRowData {
   readonly under: "update" | "words" | "note";
 }
 
-/** On a `work` row: only the update's newest steps, from `from` on while the
- *  reader holds the chat. */
+/** On a `work` row: only some of the update's steps (feedTailSteps). */
 export interface FeedTail {
-  readonly from: string | null;
+  /** When the reader took hold of the chat (FeedView.heldAt). */
+  readonly heldAt: string | null;
+  /** The reader opened the line the steps past those wait behind. */
+  readonly open: boolean;
 }
 
 type MessageRow = Extract<MessagesTimelineRow, { kind: "message" }>;
@@ -654,15 +659,16 @@ function placeFeed(
             groupedEntries: row.groupedEntries.filter((entry) => !under.includes(entry)),
           });
     if (above !== null) placed.push(above);
+    const stepsId = `feed-steps:${id}/${update.id}`;
     placed.push({
       ...row,
-      id: `feed-steps:${id}/${update.id}`,
+      id: stepsId,
       groupedEntries: entries,
       agentAnchorEntries: [],
       trackerTurnIds: [],
       trackerAgentSpawnIds: [],
       folded: false,
-      feedTail: { from: view.heldAt === null ? null : tailStart(entries, before) },
+      feedTail: { heldAt: view.heldAt, open: view.opened.has(stepsId) },
     });
     if (under.length > 0) {
       placed.push({
@@ -740,24 +746,39 @@ function firstStamp(updates: ReadonlyArray<Update>): MessageAgentModel | null {
   return null;
 }
 
-/** The steps the update the agent is on lists, newest last. */
-export function feedTailEntries(
+/**
+ * The steps the update the agent is on lists. While the reader holds the chat,
+ * the ones they saw stay, and the ones to land since go under them in that
+ * order: the first few listed, the rest `behind` one line. A slow step that
+ * started earlier must not move what they read, or get lost.
+ */
+export function feedTailSteps(
   entries: ReadonlyArray<WorkLogEntry>,
-  tail: FeedTail,
-): ReadonlyArray<WorkLogEntry> {
+  { heldAt }: Pick<FeedTail, "heldAt">,
+): {
+  readonly listed: ReadonlyArray<WorkLogEntry>;
+  readonly behind: ReadonlyArray<WorkLogEntry>;
+  /** Whose pictures stand above the steps. Any other step has its own under
+   *  its line, since a picture above would move the lines. */
+  readonly pictured: ReadonlyArray<WorkLogEntry>;
+} {
   const ended = entries.filter(hasEnded);
-  const from = tail.from === null ? -1 : ended.findIndex((entry) => entry.id === tail.from);
-  return ended.slice(from >= 0 ? from : -TAIL_STEPS);
+  if (heldAt === null) return { listed: ended.slice(-TAIL_STEPS), behind: [], pictured: entries };
+  const seen = (entry: WorkLogEntry) => drawnAt(entry) <= heldAt;
+  const since = ended
+    .filter((entry) => !seen(entry))
+    .toSorted((a, b) => (drawnAt(a) < drawnAt(b) ? -1 : drawnAt(a) > drawnAt(b) ? 1 : 0));
+  return {
+    listed: [...ended.filter(seen).slice(-TAIL_STEPS), ...since.slice(0, HELD_STEPS)],
+    behind: since.slice(HELD_STEPS),
+    pictured: entries.filter(seen),
+  };
 }
 
-/** Where the listed steps started when the reader took hold of the chat. */
-function tailStart(
-  entries: ReadonlyArray<WorkLogEntry>,
-  before: (at: string) => boolean,
-): string | null {
-  const ended = entries.filter(hasEnded);
-  const seen = ended.filter((entry) => before(stepLandedAt(entry)));
-  return (seen.at(-TAIL_STEPS) ?? seen[0] ?? ended[0])?.id ?? null;
+/** When a step got its line. A command that goes on in the background has one
+ *  long before it ends. */
+function drawnAt(entry: WorkLogEntry): string {
+  return entry.backgroundedAt ?? stepLandedAt(entry);
 }
 
 function hasEnded(entry: WorkLogEntry): boolean {

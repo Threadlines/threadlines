@@ -77,6 +77,13 @@ function failedCommand(id: string, command: string, second: number): TimelineEnt
   };
 }
 
+const PICTURE = {
+  id: "picture",
+  name: "picture.png",
+  previewUrl:
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+};
+
 const FILLER = "Enough words to wrap onto a second line in a narrow list, so the chat scrolls. ";
 
 /** Your message, then notes with two steps each. */
@@ -296,6 +303,48 @@ describe("the Feed in the chat", () => {
     expect(short("note-3")).not.toBeNull();
     expect(short("note-4")).not.toBeNull();
     expect(note("note-5")).not.toBeNull();
+  });
+
+  it("holds back the steps that pile up while the reader is scrolled up, until they ask", async () => {
+    const working = (steps: number) => [
+      ...turn(2),
+      message("note-3", "assistant", "Note number 3.", 30),
+      ...Array.from({ length: steps }, (_, index) => {
+        const late = step(`late-${index}`, `src/late-${index}.ts`, 31 + index);
+        // The first picture is on a step that is held back.
+        return index === 6 && late.kind === "work"
+          ? { ...late, entry: { ...late.entry, images: [PICTURE] } }
+          : late;
+      }),
+    ];
+    const memory = { scrollMemory: { threadKey, hasNews: false } };
+    const behind = () => document.querySelector<HTMLElement>("[data-activity-behind]");
+    const screen = await render(chat(turn(2), memory));
+    await settle();
+    await scrollBy(-60);
+    const readingAt = top(note("note-2"));
+    await screen.rerender(chat(working(5), memory));
+    await settle();
+    expect(behind()?.textContent).toBe("2 more steps");
+    const height = list().scrollHeight;
+    await screen.rerender(chat(working(12), memory));
+    await settle();
+    expect(behind()?.textContent).toBe("9 more steps");
+    expect(list().scrollHeight).toBe(height);
+    expect(Math.abs(top(note("note-2")) - readingAt)).toBeLessThanOrEqual(1);
+
+    await userEvent.click(page.getByRole("button", { name: "9 more steps" }));
+    await settle();
+    expect(behind()!.querySelectorAll("[data-activity-line]")).toHaveLength(9);
+    // Left and opened again, it goes on listing them, at the end of the chat too.
+    await screen.unmount();
+    const again = await render(chat(working(12), memory));
+    await settle();
+    await scrollBy(4_000);
+    expect(fromEnd()).toBeLessThanOrEqual(1);
+    await again.rerender(chat(working(14), memory));
+    await settle();
+    expect(behind()!.querySelectorAll("[data-activity-line]")).toHaveLength(11);
   });
 
   it("holds a plan the reader is on still as the turn ends, while the steps after it move above it", async () => {

@@ -15,12 +15,13 @@ import { userWrote } from "./timelineRowKinds";
 export interface FeedView {
   /**
    * When the reader took hold of the chat (scrolled up, selected text, opened
-   * a step). What they see stays as it was then: only what lands after it is
-   * added. Null while they follow the end.
+   * a step). What they see stays as it was then: what lands after it is added
+   * under it, a few steps of each update and one line for the rest. Null while
+   * they follow the end.
    */
   readonly heldAt: string | null;
-  /** What the reader opened: a Feed's whole list by its row id, or one part
-   *  of it (feedPartId). */
+  /** What the reader opened: a Feed's whole list by its row id, one part of
+   *  it (feedPartId), or the steps an update holds back, by their row's id. */
   readonly opened: ReadonlySet<string>;
 }
 
@@ -127,12 +128,14 @@ const OPENED_STEPS = '[data-activity-group] [aria-expanded="true"]';
  * Whether the reader has text selected in `containerRef`, the keyboard on
  * something in it, or steps opened: folding then would take it away. A control
  * clicked with the mouse keeps focus long after, so only a visible focus
- * counts. Looks again as each step lands (`newestId`), since opened steps
- * scroll out of the chat without an event.
+ * counts. Looks again as each step lands (`newestId`) and as the reader comes
+ * back to the end, since opened steps scroll out of the chat and back into it
+ * without an event.
  */
 export function useReaderHoldsChat(
   containerRef: RefObject<HTMLElement | null>,
   newestId: string | null,
+  atEnd: boolean,
 ): boolean {
   const [holds, setHolds] = useState(false);
   useEffect(() => {
@@ -166,7 +169,7 @@ export function useReaderHoldsChat(
       document.removeEventListener("focusout", checkSoon);
       document.removeEventListener("click", checkSoon);
     };
-  }, [containerRef, newestId]);
+  }, [atEnd, containerRef, newestId]);
   return holds;
 }
 
