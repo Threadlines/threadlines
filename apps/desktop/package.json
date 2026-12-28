@@ -27,7 +27,7 @@
     "effect": "catalog:",
     "electron": "45.8.0",
     "electron-updater": "^6.8.11",
-    "tldts": "7.6.9"
+    "tldts": "7.6.10"
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
