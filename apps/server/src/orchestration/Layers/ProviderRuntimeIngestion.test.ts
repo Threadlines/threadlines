@@ -2796,6 +2796,17 @@ describe("ProviderRuntimeIngestion", () => {
         turnState: "running",
       },
       {
+        // Retry sends the stopped turn's own message again.
+        change: `a retry already pending, once ${beforeRead},`,
+        beforeRead,
+        replacedFirst: true,
+        retried: true,
+        status: "starting" as const,
+        activeTurnId: null,
+        expected: "starting",
+        turnState: beforeRead === "ready" ? "error" : "interrupted",
+      },
+      {
         change: `a turn already running, once ${beforeRead},`,
         beforeRead,
         replacedFirst: true,
@@ -2831,7 +2842,7 @@ describe("ProviderRuntimeIngestion", () => {
         type: "thread.session.set",
         commandId: CommandId.make(`cmd-session-${next}`),
         threadId: turn.threadId,
-        ...("acceptedMeanwhile" in race && nextId !== null
+        ...(("acceptedMeanwhile" in race || "retried" in race) && nextId !== null
           ? { turnStartedBy: { messageId: asMessageId("message-new"), turnId: nextId } }
           : {}),
         session: {
@@ -2845,6 +2856,9 @@ describe("ProviderRuntimeIngestion", () => {
         },
         createdAt: turn.createdAt,
       });
+    if ("retried" in race) {
+      await Effect.runPromise(setSession("running", turn.turnId));
+    }
     if ("beforeRead" in race) {
       await Effect.runPromise(setSession(race.beforeRead, null));
     }

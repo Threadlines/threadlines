@@ -4967,15 +4967,13 @@ const make = Effect.gen(function* () {
       // start accepted since the pending one was read shows as running.
       const current = endingTurn ? yield* resolveThreadState(thread.id) : thread;
       const currentTurnId = current?.session?.activeTurnId ?? null;
-      // The turn of the pending start is stored without its message until the provider's answer to
-      // it arrives. One with another message, or that the provider started, came before.
+      // A start is pending until its turn gets its message. So a stored turn that has one, a retry's
+      // same one too, or that the provider started, came before it.
       const endsBeforePendingStart =
         current?.session?.status === "starting" &&
         pendingStart !== undefined &&
         storedTurn !== undefined &&
-        (storedTurn.pendingMessageId === null
-          ? storedTurn.providerInitiated === true
-          : storedTurn.pendingMessageId !== pendingStart.messageId);
+        (storedTurn.pendingMessageId !== null || storedTurn.providerInitiated === true);
       const shouldApplyThreadLifecycle = (() => {
         // Stop and rejected steering can clear the turn without replacing it.
         // Still settle its subagents, activities and failure in that case.
