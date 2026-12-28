@@ -6,6 +6,7 @@ import {
   issueBody,
   issueMarker,
   newestStable,
+  newMajorOnly,
   planIssueActions,
 } from "./check-upstream-drift.ts";
 
@@ -31,6 +32,18 @@ it("flags a pin only when a newer stable release is published", () => {
   assert.equal(status("0.12.0-beta.1"), "drift");
   assert.equal(status("not a version"), "unchecked");
   assert.equal(evaluateDrift(pin, { ok: false, reason: "timed out" }).status, "unchecked");
+
+  // Chrome's four-part versions, reported only from the next major on.
+  const chrome = item("Upstream drift: chrome", "159.0.8154.112");
+  const chromeStatus = (latest: string) =>
+    evaluateDrift(chrome, { ok: true, published: newMajorOnly(chrome.pinned, latest) }).status;
+  assert.equal(chromeStatus("159.0.8154.130"), "current");
+  assert.equal(chromeStatus("160.0.8190.20"), "drift");
+  assert.equal(chromeStatus("158.0.8110.90"), "current");
+  assert.equal(
+    evaluateDrift(chrome, { ok: true, published: { version: "159.0.8154.130" } }).status,
+    "drift",
+  );
 
   // Numeric order, not text order; prereleases never count as newest.
   assert.equal(newestStable(["v24.9.0", "v24.10.0", "v24.11.0-rc.1", "junk"]), "v24.10.0");

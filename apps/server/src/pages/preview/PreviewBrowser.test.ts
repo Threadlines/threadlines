@@ -293,8 +293,8 @@ describe("previewBrowserRelease", () => {
       undefined,
     ]);
     expect(previewBrowserRelease("darwin", "arm64")).toMatchObject({
-      url: "https://storage.googleapis.com/chrome-for-testing-public/154.0.8037.92/mac-arm64/chrome-headless-shell-mac-arm64.zip",
-      bytes: 99_221_129,
+      url: "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/mac-arm64/chrome-headless-shell-mac-arm64.zip",
+      bytes: 105_866_992,
     });
   });
 

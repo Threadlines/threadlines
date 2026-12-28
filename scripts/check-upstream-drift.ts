@@ -3,8 +3,9 @@
 /**
  * Warns when a version we typed into the code by hand has fallen behind what
  * its vendor publishes. Dependabot covers package.json; this covers the pins
- * it can't see (Antigravity, managed Node.js, the ACP and Codex protocol
- * schemas). `.github/workflows/upstream-drift.yml` runs it weekly.
+ * it can't see (Antigravity, managed Node.js, the page preview browser, the
+ * ACP and Codex protocol schemas). `.github/workflows/upstream-drift.yml`
+ * runs it weekly.
  *
  *   node scripts/check-upstream-drift.ts           # dry run: prints results and the issue plan
  *   node scripts/check-upstream-drift.ts --apply   # also opens, updates and closes issues with `gh`
@@ -84,20 +85,24 @@ export type IssueAction =
 // ── Versions ─────────────────────────────────────────────────────────
 
 interface ParsedVersion {
-  readonly core: readonly [number, number, number];
+  /** Major, minor, patch, then Chrome's fourth number (0 for everything else). */
+  readonly core: readonly [number, number, number, number];
   readonly prerelease: ReadonlyArray<string>;
 }
 
 const VERSION_PATTERN =
-  /^(?:schema-|rust-)?v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+  /^(?:schema-|rust-)?v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
-/** Parses `1.2.3`, `v1.2.3`, `schema-v1.2.3` or `rust-v1.2.3`, with an optional prerelease. */
+/**
+ * Parses `1.2.3`, `v1.2.3`, `schema-v1.2.3` or `rust-v1.2.3`, with an optional
+ * prerelease, and Chrome's four-part `159.0.8154.112`.
+ */
 export function parseVersion(text: string): ParsedVersion | undefined {
   const match = VERSION_PATTERN.exec(text.trim());
   if (!match) return undefined;
   return {
-    core: [Number(match[1]), Number(match[2]), Number(match[3])],
-    prerelease: match[4] ? match[4].split(".") : [],
+    core: [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4] ?? 0)],
+    prerelease: match[5] ? match[5].split(".") : [],
   };
 }
 
@@ -114,7 +119,7 @@ export function compareVersions(a: string, b: string): number {
   const left = parseVersion(a);
   const right = parseVersion(b);
   if (!left || !right) throw new Error(`Not a version: ${left ? b : a}`);
-  for (let index = 0; index < 3; index += 1) {
+  for (let index = 0; index < left.core.length; index += 1) {
     const delta = left.core[index]! - right.core[index]!;
     if (delta !== 0) return delta;
   }
@@ -142,6 +147,15 @@ export function newestStable(versions: ReadonlyArray<string>): string | undefine
     if (newest === undefined || compareVersions(version, newest) > 0) newest = version;
   }
   return newest;
+}
+
+/**
+ * `latest` as a release that counts as newer than `pinned` only from its next
+ * major version on. It is still shown as `latest`.
+ */
+export function newMajorOnly(pinned: string, latest: string): PublishedRelease {
+  const sameMajor = parseVersion(latest)?.core[0] === parseVersion(pinned)?.core[0];
+  return { version: sameMajor ? pinned : latest, ref: latest };
 }
 
 // ── Pure decisions ───────────────────────────────────────────────────
@@ -221,10 +235,13 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const ANTIGRAVITY_FILE = "apps/server/src/provider/antigravity/AntigravityRelease.ts";
 const MANAGED_NODE_FILE = "apps/server/src/provider/managedRuntime/ManagedNode.ts";
+const PREVIEW_BROWSER_FILE = "apps/server/src/pages/preview/PreviewBrowser.ts";
 const ACP_GENERATE_FILE = "packages/effect-acp/scripts/generate.ts";
 const CODEX_GENERATE_FILE = "packages/effect-codex-app-server/scripts/generate.ts";
 
 const NODE_INDEX_URL = "https://nodejs.org/dist/index.json";
+const CHROME_FOR_TESTING_URL =
+  "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json";
 const ACP_RELEASES_URL =
   "https://api.github.com/repos/agentclientprotocol/agent-client-protocol/releases?per_page=100";
 const CODEX_NPM_URL = "https://registry.npmjs.org/@openai%2fcodex";
@@ -254,13 +271,14 @@ interface PinnedLookup {
 }
 
 export async function loadPins(): Promise<ReadonlyArray<PinnedLookup>> {
-  const [antigravity, node, acpSchema, codexProtocol] = await Promise.all([
+  const [antigravity, node, previewBrowser, acpSchema, codexProtocol] = await Promise.all([
     importedString(ANTIGRAVITY_FILE, (module) =>
       field(field(module, "ANTIGRAVITY_RELEASE"), "version"),
     ),
     importedString(MANAGED_NODE_FILE, (module) =>
       field(field(module, "MANAGED_NODE_RELEASE"), "version"),
     ),
+    importedString(PREVIEW_BROWSER_FILE, (module) => field(module, "PREVIEW_BROWSER_VERSION")),
     constantFromSource(ACP_GENERATE_FILE, "CURRENT_SCHEMA_RELEASE"),
     constantFromSource(CODEX_GENERATE_FILE, "CODEX_PROTOCOL_VERSION"),
   ]);
@@ -355,6 +373,27 @@ export async function loadPins(): Promise<ReadonlyArray<PinnedLookup>> {
         const newest = newestStable(versions);
         if (!newest) throw new Error(`no ${nodeMajor}.x release in index.json`);
         return { version: newest.replace(/^v/, "") };
+      },
+    },
+    {
+      item: {
+        id: "preview-browser",
+        title: "Upstream drift: page preview browser",
+        name: "Chrome for Testing at",
+        source: "Chrome's Stable channel",
+        pinned: previewBrowser,
+        file: PREVIEW_BROWSER_FILE,
+        howToUpdate: (published) => [
+          `Set \`PREVIEW_BROWSER_VERSION\` to \`${display(published)}\`, and replace each platform's size, sha256 and unpacked size as the comment at the top of the file describes.`,
+          "Preview a page and a theme with moving art on the new build before merging, since CI never runs the real browser. Chrome 159 dropped software WebGL by default, which broke every theme preview until `headlessChrome.ts` asked for it.",
+          "Only a new major version is reported. Chrome patches Stable about every week, and each update is a download of over 100 MB for users.",
+        ],
+      },
+      lookup: async () => {
+        const channels = field(await fetchJson(CHROME_FOR_TESTING_URL), "channels");
+        const stable = field(field(channels, "Stable"), "version");
+        if (typeof stable !== "string") throw new Error("no Stable version");
+        return newMajorOnly(previewBrowser, stable);
       },
     },
     {
