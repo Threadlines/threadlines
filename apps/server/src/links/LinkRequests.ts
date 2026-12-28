@@ -30,7 +30,7 @@ import {
   type ComputerLinkPendingRequest,
   DEFAULT_NEW_THREAD_RUNTIME_MODE,
   type LinksRespondRequestInput,
-  type MessageId,
+  MessageId,
   type ModelSelection,
   type OrchestrationProjectCatalogEntry,
   type OrchestrationCommand,
@@ -90,6 +90,7 @@ import {
 } from "../orchestration/childThreadAgents.ts";
 import { clampLaunchToCeiling, movingChildRefusal } from "../orchestration/childThreadDecisions.ts";
 import { turnBeingStopped } from "../orchestration/decider.ts";
+import { newestTurnStart } from "../orchestration/continueTurns.ts";
 import { NOT_THE_LINKS_THREAD } from "../orchestration/linkFence.ts";
 import {
   type ChildDelivery,
@@ -1418,10 +1419,11 @@ const make = Effect.gen(function* () {
    * is still running and still the newest started there (read from the
    * thread's turn starts: the ledger has no turn id while it runs). A message
    * that went into a running turn started none: that turn, and a retry of it
-   * the row follows since, are someone else's. The stop
-   * names that turn (`expectedTurnId`), so should the turn end and another
-   * (the user's) begin before it lands, the decider refuses it, and this
-   * looks again. Fails when it can't tell or the stop isn't recorded.
+   * the row follows since, are someone else's. A turn still starting has no
+   * id yet, so only the message it starts with tells whose it is. The stop
+   * names that turn and the newest start, so should another (the user's)
+   * begin before it lands, the decider refuses it, and this looks again.
+   * Fails when it can't tell or the stop isn't recorded.
    */
   const stopRequestTurn = (deviceId: string, threadId: ThreadId, row: LinkRequestRow) =>
     Effect.gen(function* () {
@@ -1434,10 +1436,19 @@ const make = Effect.gen(function* () {
           (last, entry) => (last === null || entry[1] > last[1] ? entry : last),
           null,
         );
+        const newestMessageId = newest === null ? null : MessageId.make(newest[0]);
+        // The retry of its turn's failed check, before the row follows it.
+        const retriedTurnId =
+          newestMessageId === null
+            ? undefined
+            : verificationRunForRetryMessage(current.verification, newestMessageId)?.turnId;
         const ownTurn =
           starts.has(linkMessageId(deviceId, row.requestId)) &&
-          ((row.turnId !== null && current.latestTurn?.turnId === row.turnId) ||
-            (row.messageId !== null && newest?.[0] === row.messageId));
+          newestMessageId !== null &&
+          (newestMessageId === row.messageId ||
+            // A turn's end is recorded as the row's turn, then as its answer's.
+            (retriedTurnId != null &&
+              (retriedTurnId === row.turnId || retriedTurnId === row.candidateTurnId)));
         if (!ownTurn) return;
         const expectedTurnId = turnBeingStopped(current) ?? null;
         const stopped = yield* dispatchUnlessRefused(
@@ -1447,10 +1458,11 @@ const make = Effect.gen(function* () {
             commandId: linkCommandId(
               deviceId,
               row.requestId,
-              `release-stop:${expectedTurnId ?? "none"}:${attempt}`,
+              `release-stop:${newestMessageId}:${expectedTurnId ?? "none"}:${attempt}`,
             ),
             threadId,
             expectedTurnId,
+            expectedStartMessageId: newestTurnStart(current)?.id ?? null,
             createdAt: yield* nowIso,
           },
           "stop the turn the request started",
@@ -2093,6 +2105,47 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  /**
+   * Whether nothing more comes for an answer waiting on background work: the
+   * thread has gone quiet, on the turn that gave the answer or on one another
+   * message started since. A child here settles as that other turn starts
+   * (childReports.ts settleWaitingAnswer) and reports its later work apart;
+   * nothing else brings a linked child's later work back, so this waits until
+   * the work is over.
+   */
+  const isQuiet = (
+    thread: Pick<
+      OrchestrationThread,
+      "id" | "session" | "latestTurn" | "verification" | "queuedFollowUps"
+    >,
+    row: LinkRequestRow,
+  ) =>
+    Effect.gen(function* () {
+      const request = deliveryRequest(row);
+      const latestTurnId = thread.latestTurn?.turnId;
+      if (
+        latestTurnId === undefined ||
+        request.candidateTurnId === undefined ||
+        latestTurnId === request.candidateTurnId
+      ) {
+        return isQuietCandidate(thread, request);
+      }
+      if (!isQuietCandidate(thread, { ...request, candidateTurnId: latestTurnId })) return false;
+      // A turn the work itself started, or its failed check's retry, answers
+      // it as that turn ends (onTurnEnd).
+      const startedBy = yield* turns
+        .getByTurnId({ threadId: thread.id, turnId: latestTurnId })
+        .pipe(
+          Effect.map((turn) => Option.getOrUndefined(turn)?.pendingMessageId ?? null),
+          Effect.orElseSucceed(() => null),
+        );
+      return (
+        startedBy !== null &&
+        verificationRunForRetryMessage(thread.verification, startedBy)?.turnId !==
+          request.candidateTurnId
+      );
+    });
+
   const settleIfStillQuiet = (threadId: ThreadId, row: LinkRequestRow) =>
     Effect.gen(function* () {
       const thread = yield* readThread(threadId);
@@ -2102,10 +2155,15 @@ const make = Effect.gen(function* () {
       if (thread === undefined || Option.isNone(current)) return;
       if (recovering.has(requestKey(row.linkDeviceId, row.requestId))) return;
       const request = deliveryRequest(current.value);
-      if (current.value.status !== "awaiting_background" || !isQuietCandidate(thread, request)) {
+      if (
+        current.value.status !== "awaiting_background" ||
+        !(yield* isQuiet(thread, current.value))
+      ) {
         return;
       }
       if (
+        // Once another turn ran, that one's own check is what counts.
+        thread.latestTurn?.turnId === request.candidateTurnId &&
         request.candidateTurnId !== undefined &&
         Option.isSome(verificationReactorOption) &&
         thread.verification?.paused !== true &&
@@ -2126,6 +2184,37 @@ const make = Effect.gen(function* () {
       }
       const delivery = childDeliveryForQuietCandidate(thread, request);
       if (delivery !== null) yield* settleDelivery(current.value, delivery);
+    });
+
+  /**
+   * settleIfStillQuiet for each answer waiting here, once follow-up work has
+   * had time to start. Called whenever something it waits for may be over: the
+   * session, a turn, its check, the queue. A turn that ran meanwhile may have
+   * been what kept the thread from being quiet, so the time starts over.
+   */
+  const settleOnceQuiet = (threadId: ThreadId): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const waiting = (yield* openRowsForThread({ id: threadId })).filter(
+        (row) => row.status === "awaiting_background",
+      );
+      if (waiting.length === 0) return;
+      const thread = yield* readThreadWithoutHistory(threadId);
+      if (thread === undefined) return;
+      for (const row of waiting) {
+        const key = requestKey(row.linkDeviceId, row.requestId);
+        if (!(yield* isQuiet(thread, row)) || quietChecks.has(key)) continue;
+        quietChecks.add(key);
+        yield* Effect.sleep(QUIET_GRACE).pipe(
+          Effect.andThen(readThreadWithoutHistory(threadId)),
+          Effect.ensuring(Effect.sync(() => quietChecks.delete(key))),
+          Effect.flatMap((now) =>
+            now?.latestTurn?.turnId === thread.latestTurn?.turnId
+              ? settleIfStillQuiet(threadId, row)
+              : settleOnceQuiet(threadId),
+          ),
+          Effect.forkDetach,
+        );
+      }
     });
 
   const settleStopped = (threadId: ThreadId) =>
@@ -2156,21 +2245,7 @@ const make = Effect.gen(function* () {
       const thread = yield* readThreadWithoutHistory(threadId);
       if (thread === undefined || (thread.remoteOrigin ?? null) === null) return;
       yield* publishThreadStatus(thread.id);
-      for (const row of yield* openRowsForThread(thread)) {
-        const key = requestKey(row.linkDeviceId, row.requestId);
-        if (
-          row.status === "awaiting_background" &&
-          isQuietCandidate(thread, deliveryRequest(row)) &&
-          !quietChecks.has(key)
-        ) {
-          quietChecks.add(key);
-          yield* Effect.sleep(QUIET_GRACE).pipe(
-            Effect.andThen(settleIfStillQuiet(thread.id, row)),
-            Effect.ensuring(Effect.sync(() => quietChecks.delete(key))),
-            Effect.forkDetach,
-          );
-        }
-      }
+      yield* settleOnceQuiet(thread.id);
       const status = thread.session?.status;
       if ((status === "stopped" || status === "error") && !stopChecks.has(thread.id)) {
         stopChecks.add(thread.id);
@@ -2337,10 +2412,14 @@ const make = Effect.gen(function* () {
           const thread = yield* readThreadWithoutHistory(event.payload.threadId);
           if (thread === undefined || (thread.remoteOrigin ?? null) === null) return;
           for (const row of yield* openRowsForThread(thread)) {
-            if (row.status === "awaiting_background") {
+            if (
+              row.status === "awaiting_background" &&
+              row.candidateTurnId === thread.latestTurn?.turnId
+            ) {
               yield* settleIfStillQuiet(thread.id, row);
             }
           }
+          yield* settleOnceQuiet(thread.id);
           return;
         }
         case "thread.verification-started":
@@ -2350,6 +2429,10 @@ const make = Effect.gen(function* () {
         // `thread.turn-completed`, or on its checkpoint when it has one.
         case "thread.turn-completed":
         case "thread.turn-diff-completed":
+          yield* publishThreadStatus(event.payload.threadId);
+          // The session can be idle before its turn is recorded as over.
+          yield* settleOnceQuiet(event.payload.threadId);
+          return;
         case "thread.activity-appended":
         case "thread.done-override-set":
         case "thread.handed-back":
@@ -2392,6 +2475,7 @@ const make = Effect.gen(function* () {
               );
             }
           }
+          yield* settleOnceQuiet(thread.id);
           return;
         }
         case "thread.archived":

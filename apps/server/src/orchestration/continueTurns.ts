@@ -178,6 +178,14 @@ export function latestTurnStartFor(
   );
 }
 
+/** The message the newest turn was asked for with, for any agent. One still queued asked for none yet. */
+export function newestTurnStart(thread: OrchestrationThread): OrchestrationMessage | undefined {
+  const queued = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
+  return thread.messages.findLast(
+    (message) => message.role === "user" && !isTurnAside(message) && !queued.has(message.id),
+  );
+}
+
 /**
  * Why Threadlines sent the message by itself, when it did so on this computer.
  * One a move brought (`imported`) says it for history only: the reset, account
