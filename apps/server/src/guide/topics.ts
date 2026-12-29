@@ -176,6 +176,30 @@ Quiet notes stay in the recipient's Quiet messages list. If an inbox read is int
 A project's lead chat is a thread set up to coordinate the project; see the lead chat topic.`,
   },
   {
+    id: "reading-chats",
+    title: "Agents reading your other chats",
+    keywords: [
+      "thread_search",
+      "thread_read",
+      "read other chats",
+      "search chats",
+      "find a chat",
+      "chat history",
+      "past conversation",
+      "another project",
+      "another computer",
+    ],
+    body: `An agent can find and read your other chats: name one, describe what you remember, or ask about all of them. It reaches every project, General Chats and archived chats, on this computer and on linked ones. Its answer links the chats it used and says what it couldn't check, such as a computer that is offline or on an older version.
+
+{place:threads.agentChatReading} decides whether agents on this computer can read your other chats here: Off, Ask first or Allowed. While {place:threads.agentThreads} isn't Off, an agent reads chats in its own project without asking. For agents on a linked computer, Read chats in {place:fleet.worksWith} decides, on the computer that has the chats.
+
+With Ask first, a card in the asking chat lists the chats it wants, by computer and project, and names the AI provider that would get their text. Tick the ones to allow. In the meantime the agent reads the chats it already can, and gets a message once you allow more. A permission covers those exact chats, new messages in them included, for that one asking chat and AI provider, for 24 hours. The agent isn't told anything about a chat you didn't allow, and doesn't ask for it again until you write in the asking chat. The settings row lists the agents that can read chats now, each with Remove.
+
+You can allow chats, or loosen either setting, from the Threadlines desktop app or a paired phone or tablet. A browser can only decline or tighten, since an agent could be using it. To allow chats on a linked computer, use that computer or an app connected to it.
+
+Reading never wakes the other agent, restores an archived chat, or lets the asking agent send messages, run commands or approve anything in it. Chats started by another computer's agent, or moved here and not written in since, can't read other chats. An agent working for an outside app reads only in the projects you gave that app.`,
+  },
+  {
     id: "lead-chat",
     title: "Lead chat",
     keywords: [

@@ -26,6 +26,7 @@ export const THREAD_TOOL_NAMES = [
   "thread_agents",
   "thread_start",
   "thread_list",
+  "thread_search",
   "thread_read",
   "thread_send",
   "thread_peer_send",
@@ -35,6 +36,13 @@ export const THREAD_TOOL_NAMES = [
   ...THREAD_ACTION_TOOL_NAMES,
   "thread_move",
 ] as const;
+
+/**
+ * The thread tools that only find and read chats. They keep working with
+ * agent-started threads off, by the user's choice for reading chats
+ * (docs/design/reading-chats.md).
+ */
+export const CHAT_READ_TOOL_NAMES = ["thread_search", "thread_read"] as const;
 
 /** Tools for listing, creating and editing this computer's scheduled tasks. */
 export const SCHEDULE_TOOL_NAMES = ["schedule_list", "schedule_create", "schedule_update"] as const;
@@ -96,6 +104,9 @@ export const ROOM_TOOL_NAMES = [
 ] as const;
 export type RoomToolName = (typeof ROOM_TOOL_NAMES)[number] | typeof SCHEDULED_RUN_TOOL_NAME;
 
+/** What a main runtime keeps with rooms, invites and agent-started threads all off. */
+const GUIDE_ONLY_TOOL_NAMES = [...APP_TOOL_NAMES, ...CHAT_READ_TOOL_NAMES] as const;
+
 /** Scheduled runs may report completion but cannot ask for thread actions. */
 const SCHEDULED_ROOM_TOOL_NAMES = [
   ...ROOM_TOOL_NAMES.filter(
@@ -112,7 +123,8 @@ export type RoomSideKind = "ask" | "review";
  * or scheduled set (the decider still decides who may make a request).
  * With `guideOnly` (rooms, invites and agent-started threads all off)
  * it gets only the app's own tools, so it
- * can still explain why and still ask to change a setting. An answerer reads
+ * can still explain why and still ask to change a setting, and those that
+ * read chats. An answerer reads
  * the room, the checkout and the guide, and changes nothing; an independent
  * reviewer reads only the checkout, never the conversation.
  */
@@ -127,8 +139,8 @@ export function roomToolsFor(
     case undefined:
       return options?.guideOnly === true
         ? options.scheduledRun
-          ? APP_TOOL_NAMES.filter((name) => name !== "pr_watch")
-          : APP_TOOL_NAMES
+          ? GUIDE_ONLY_TOOL_NAMES.filter((name) => name !== "pr_watch")
+          : GUIDE_ONLY_TOOL_NAMES
         : options?.scheduledRun === true
           ? SCHEDULED_ROOM_TOOL_NAMES
           : ROOM_TOOL_NAMES;

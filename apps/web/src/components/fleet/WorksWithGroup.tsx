@@ -1,11 +1,12 @@
 import {
+  type ChatReadAccess,
   type ComputerLinkAccess,
   type InboundComputerLink,
   RUNTIME_MODES,
   type RuntimeMode,
 } from "@threadlines/contracts";
 import { TriangleAlertIcon } from "lucide-react";
-import { placeById } from "@threadlines/shared/appPlaces";
+import { CHAT_READ_ACCESS_LABELS, placeById } from "@threadlines/shared/appPlaces";
 import { type ReactNode, useState } from "react";
 
 import {
@@ -33,6 +34,7 @@ import { LinkRequestRows } from "./LinkRequestRow";
 import { UnlinkDialog } from "./UnlinkDialog";
 
 const ACCESS_ORDER: readonly ComputerLinkAccess[] = ["allowed", "ask", "off"];
+const READ_ACCESS_ORDER: readonly ChatReadAccess[] = ["allowed", "ask", "off"];
 
 function targetOf(reach: {
   readonly environmentId: ComputerLinkTarget["environmentId"];
@@ -46,9 +48,10 @@ function directionText(direction: FleetDirection): string {
 }
 
 /**
- * An inbound link's two settings, on the computer they belong to: what the
- * other computer's agents may do (Allowed, Ask first, Off), and the most
- * access a thread they start there gets. Disabled with the reason when that
+ * An inbound link's settings, on the computer they belong to: what the other
+ * computer's agents may do (Allowed, Ask first, Off), the most access a thread
+ * they start there gets, and whether they may read its chats (a server that
+ * can't let them has no such setting). Disabled with the reason when that
  * computer can't be reached; the last known values stay.
  */
 export function LinkSettingsControls({
@@ -65,12 +68,15 @@ export function LinkSettingsControls({
   const [optimistic, setOptimistic] = useState<{
     readonly access?: ComputerLinkAccess;
     readonly maxRuntimeMode?: RuntimeMode;
+    readonly readAccess?: ChatReadAccess;
   }>({});
   const access = optimistic.access ?? inbound.access;
   const maxRuntimeMode = optimistic.maxRuntimeMode ?? inbound.maxRuntimeMode;
+  const readAccess = optimistic.readAccess ?? inbound.readAccess;
   const save = async (change: {
     readonly access?: ComputerLinkAccess;
     readonly maxRuntimeMode?: RuntimeMode;
+    readonly readAccess?: ChatReadAccess;
   }) => {
     setOptimistic((current) => ({ ...current, ...change }));
     try {
@@ -87,12 +93,13 @@ export function LinkSettingsControls({
         const next = { ...current };
         if (change.access !== undefined) delete next.access;
         if (change.maxRuntimeMode !== undefined) delete next.maxRuntimeMode;
+        if (change.readAccess !== undefined) delete next.readAccess;
         return next;
       });
     }
   };
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-2">
+    <div className="flex shrink-0 flex-wrap items-center gap-2 sm:max-w-72 sm:justify-end">
       <Select
         value={access}
         disabled={!editable}
@@ -135,6 +142,29 @@ export function LinkSettingsControls({
           ))}
         </SelectPopup>
       </Select>
+      {readAccess !== undefined ? (
+        <Select
+          value={readAccess}
+          disabled={!editable}
+          onValueChange={(value) => void save({ readAccess: value as ChatReadAccess })}
+        >
+          <SelectTrigger
+            size="xs"
+            className="w-44 min-w-0"
+            aria-label="Read chats"
+            data-testid={`${testId}-read-chats`}
+          >
+            <SelectValue>Read chats: {CHAT_READ_ACCESS_LABELS[readAccess]}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {READ_ACCESS_ORDER.map((value) => (
+              <SelectItem key={value} value={value}>
+                {CHAT_READ_ACCESS_LABELS[value]}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      ) : null}
     </div>
   );
 }
@@ -408,7 +438,7 @@ export function WorksWithGroup({
           {placeById("fleet.worksWith").title}
         </h2>
         <p className="text-[12.5px] leading-[18px] text-muted-foreground">
-          Whether agents on one computer may start threads on another.
+          Whether agents on one computer may start threads or read chats on another.
         </p>
       </div>
       {pairs.length === 0 && !children ? (

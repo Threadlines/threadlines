@@ -49,6 +49,7 @@ export const THREADLINES_MCP_TOOL_INVENTORY = {
     "thread_agents",
     "thread_start",
     "thread_list",
+    "thread_search",
     "thread_read",
     "thread_send",
     "thread_peer_send",

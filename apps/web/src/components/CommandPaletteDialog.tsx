@@ -46,7 +46,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 
-import { useCommandPaletteStore } from "../commandPaletteStore";
+import { type ArchivedThreadTarget, useCommandPaletteStore } from "../commandPaletteStore";
 import { useOfferedCommands, type OfferedCommand } from "../commands/commandHandlers";
 import { COMMAND_ICONS } from "../commands/commandIcons";
 import { suggestCommands, useCommandUsageStore } from "../commands/commandUsageStore";
@@ -77,7 +77,6 @@ import { isFilesystemBrowseQuery } from "../lib/projectPaths";
 import {
   canSearchThreadContent,
   canSearchThreads,
-  type EnvironmentArchivedThread,
   threadSearchQueryOptions,
   type ThreadSearchTarget,
 } from "../lib/threadSearchReactQuery";
@@ -494,7 +493,9 @@ export function OpenCommandPaletteDialog() {
       ? threadContentSearchQuery.data
       : undefined;
   const threadContentMatches = searchData?.matches ?? EMPTY_THREAD_CONTENT_MATCHES;
-  const [reading, setReading] = useState<EnvironmentArchivedThread | null>(null);
+  const [reading, setReading] = useState<ArchivedThreadTarget | null>(null);
+  // Opened from a chat link: there are no results to go back to.
+  const [openedToRead, setOpenedToRead] = useState(false);
   // Archive rows have no live threadRef. Highlighting or selecting one must
   // never prewarm a live subscription or route to a checkout.
   const archivedItems = useMemo(
@@ -747,6 +748,14 @@ export function OpenCommandPaletteDialog() {
     setFilter(next);
     setHighlight(NO_HIGHLIGHT);
   }
+
+  // A chat link to an archived chat hands off here.
+  useLayoutEffect(() => {
+    if (openIntent?.kind !== "read-archived") return;
+    clearOpenIntent();
+    setReading(openIntent.thread);
+    setOpenedToRead(true);
+  }, [clearOpenIntent, openIntent]);
 
   // Sidebar "Search all N threads" hands off here: a submenu view scoped to
   // one logical project's threads, searchable with the usual palette ranking.
@@ -1167,7 +1176,7 @@ export function OpenCommandPaletteDialog() {
       <ArchivedThreadReader
         thread={reading}
         query={deferredQuery}
-        onBack={() => setReading(null)}
+        onBack={openedToRead ? null : () => setReading(null)}
         onClose={() => setOpen(false)}
       />
     );

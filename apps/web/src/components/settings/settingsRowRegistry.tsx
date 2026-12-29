@@ -87,6 +87,7 @@ import {
   WriterModelRow,
   WritingStyleRow,
 } from "./SourceControlSettings";
+import { AgentChatReadingRow } from "./AgentChatReadingRow";
 import { ProviderSuggestionsRow } from "./ProviderSuggestionsSection";
 import { SidebarLayoutRow } from "./SidebarLayoutRow";
 import {
@@ -192,6 +193,7 @@ export const SETTINGS_ROWS = {
   "threads.worktreesFrom": live(NewWorktreeBaseRow),
   "threads.agentThreads": live(AgentThreadsRow),
   "threads.agentThreadsShareWorktrees": live(AgentThreadsShareWorktreesRow),
+  "threads.agentChatReading": live(AgentChatReadingRow),
   "threads.agentPages": live(AgentPagesRow),
   "threads.claudeArtifacts": live(ClaudeArtifactsRow),
   "threads.claudeWorkflowSize": live(ClaudeWorkflowSizeRow),

@@ -537,6 +537,19 @@ export const makeSessionCredentialService = Effect.gen(function* () {
       Effect.mapError(toSessionCredentialError("Failed to rename session.")),
     );
 
+  const describeClient: SessionCredentialServiceShape["describeClient"] = (sessionId, client) =>
+    client.userAgent === undefined
+      ? Effect.void
+      : authSessions
+          .describeClient({
+            sessionId,
+            userAgent: client.userAgent,
+            deviceType: client.deviceType,
+            os: client.os ?? null,
+            browser: client.browser ?? null,
+          })
+          .pipe(Effect.mapError(toSessionCredentialError("Failed to record a session's app.")));
+
   const clientOf: SessionCredentialServiceShape["clientOf"] = (sessionId) =>
     authSessions.getById({ sessionId }).pipe(
       Effect.map((row) =>
@@ -568,6 +581,7 @@ export const makeSessionCredentialService = Effect.gen(function* () {
     awaitRevoked,
     revoke,
     rename,
+    describeClient,
     clientOf,
     extendExpiry,
     markConnected,

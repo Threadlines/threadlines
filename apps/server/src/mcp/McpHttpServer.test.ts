@@ -168,7 +168,7 @@ describe("McpSessionRegistry", () => {
     expect([...(reviewer?.roomTools ?? [])]).toEqual(["room_diff"]);
   });
 
-  it("gives a thread with rooms and agent-started threads off the app's own tools alone, never to a side runtime", async () => {
+  it("gives a thread with rooms and agent-started threads off the app's own tools and those that read chats, never to a side runtime", async () => {
     const registry = makeMcpSessionRegistry();
     const main = await Effect.runPromise(
       registry.credentialFor({ sessionKey: THREAD, browser: true, room: true, guideOnly: true }),
@@ -184,6 +184,8 @@ describe("McpSessionRegistry", () => {
         "project_note_read",
         "project_note_write",
         "pr_watch",
+        "thread_search",
+        "thread_read",
       ],
     );
     const side = await Effect.runPromise(
@@ -921,8 +923,12 @@ describe("MCP endpoints", () => {
               agent: "Reviewer",
               question: "Is sk_test_51Hq9xYz the live key?",
             }),
+            // Linked computers get the words, and the user's card shows them.
+            search: await callTool(`${base}/mcp/room`, agent.token, "thread_search", {
+              query: "sk_test_51Hq9xYz",
+            }),
           }));
-          for (const call of [result.send, result.ask]) {
+          for (const call of [result.send, result.ask, result.search]) {
             expect(call.structuredContent).toMatchObject({
               outcome: "refused",
               detail:
@@ -1031,6 +1037,8 @@ describe("MCP endpoints", () => {
             "secret_request",
             "settings_change",
             "setup_status",
+            "thread_read",
+            "thread_search",
           ]);
           for (const listed of [result.browser, result.scheduledRunRoom]) {
             expect("nonObjectInputs" in listed ? listed.nonObjectInputs : ["(not listed)"]).toEqual(
@@ -1069,36 +1077,44 @@ describe("MCP endpoints", () => {
     );
   });
 
-  it("lists no schedule or thread tools while agents may not start threads, but a run keeps its own", async () => {
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const base = yield* serve(
-            McpRoomServer.layer.pipe(
-              Layer.provide(roomServerStubs({ agentThreads: "off", agentInvites: "off" })),
-            ),
-          );
-          const scheduledRun = yield* mcpSessionRegistry.credentialFor({
-            sessionKey: RUN_THREAD,
-            browser: true,
-            room: true,
-            scheduledRun: true,
-          });
-          const listed = yield* Effect.promise(() =>
-            listTools(`${base}/mcp/room`, scheduledRun.token),
-          );
-          const tools = "tools" in listed ? listed.tools : [];
-          expect(tools).toContain("scheduled_run_finish");
-          expect(tools).toContain("room_agents");
-          expect(tools.filter((name) => name.startsWith("schedule_"))).toEqual([]);
-          expect(tools.filter((name) => name.startsWith("thread_"))).toEqual([]);
-          expect(tools).not.toContain("room_invite");
-          expect(tools).not.toContain("room_available_agents");
-          yield* mcpSessionRegistry.revoke(RUN_THREAD, scheduledRun.generation);
-        }),
-      ).pipe(onLoopback),
-    );
-  });
+  it.each([
+    ["those that read chats", "ask", ["thread_read", "thread_search"]],
+    ["none with reading off too", "off", []],
+  ] as const)(
+    "while agents may not start threads, lists no schedule tools and of the thread tools %s, but a run keeps its own",
+    async (_, agentChatReading, threadTools) => {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const base = yield* serve(
+              McpRoomServer.layer.pipe(
+                Layer.provide(
+                  roomServerStubs({ agentThreads: "off", agentInvites: "off", agentChatReading }),
+                ),
+              ),
+            );
+            const scheduledRun = yield* mcpSessionRegistry.credentialFor({
+              sessionKey: RUN_THREAD,
+              browser: true,
+              room: true,
+              scheduledRun: true,
+            });
+            const listed = yield* Effect.promise(() =>
+              listTools(`${base}/mcp/room`, scheduledRun.token),
+            );
+            const tools = "tools" in listed ? listed.tools : [];
+            expect(tools).toContain("scheduled_run_finish");
+            expect(tools).toContain("room_agents");
+            expect(tools.filter((name) => name.startsWith("schedule_"))).toEqual([]);
+            expect(tools.filter((name) => name.startsWith("thread_"))).toEqual(threadTools);
+            expect(tools).not.toContain("room_invite");
+            expect(tools).not.toContain("room_available_agents");
+            yield* mcpSessionRegistry.revoke(RUN_THREAD, scheduledRun.generation);
+          }),
+        ).pipe(onLoopback),
+      );
+    },
+  );
 
   it("hides multi-agent room tools on solo threads while keeping invite, thread, schedule, and app tools", async () => {
     const soloThread = {

@@ -1,4 +1,4 @@
-import { AuthSessionId } from "@threadlines/contracts";
+import { AuthSessionId, ChatReadAccess, DEFAULT_CHAT_READ_ACCESS } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -48,6 +48,8 @@ export const RelayDeviceRow = Schema.Struct({
   grant: RelayDeviceGrant,
   /** Inbound computer links only: see ComputerLinkAccess. Null: the default. */
   linkAccess: Schema.NullOr(Schema.Literals(["off", "ask", "allowed"])),
+  /** Whether its agents may read chats here (ChatReadAccess). Null: see `linkReadAccess`. */
+  linkReadAccess: Schema.NullOr(ChatReadAccess),
   linkMaxRuntimeMode: Schema.NullOr(
     Schema.Literals(["approval-required", "auto-accept-edits", "auto", "full-access"]),
   ),
@@ -63,6 +65,16 @@ export const RelayDeviceRow = Schema.Struct({
   updatedAt: Schema.String,
 });
 export type RelayDeviceRow = typeof RelayDeviceRow.Type;
+
+/**
+ * Whether a linked computer's agents may read chats here. Until the user
+ * chooses, a link they turned off for work is off for reading too, and any
+ * other asks first.
+ */
+export const linkReadAccess = (
+  row: Pick<RelayDeviceRow, "linkAccess" | "linkReadAccess">,
+): ChatReadAccess =>
+  row.linkReadAccess ?? (row.linkAccess === "off" ? "off" : DEFAULT_CHAT_READ_ACCESS);
 
 /** An invite this server made, as it was persisted when made. */
 export const RelayInviteRow = Schema.Struct({
@@ -145,6 +157,7 @@ export interface RelayDeviceRepositoryShape {
   readonly setLinkSettings: (input: {
     readonly deviceId: string;
     readonly access?: NonNullable<RelayDeviceRow["linkAccess"]>;
+    readonly readAccess?: ChatReadAccess;
     readonly maxRuntimeMode?: NonNullable<RelayDeviceRow["linkMaxRuntimeMode"]>;
     readonly now: string;
   }) => Effect.Effect<void, RelayRepositoryError>;
@@ -240,6 +253,7 @@ const make = Effect.gen(function* () {
       device_public_key AS "devicePublicKey",
       access_grant AS "grant",
       link_access AS "linkAccess",
+      link_read_access AS "linkReadAccess",
       link_max_runtime_mode AS "linkMaxRuntimeMode",
       link_environment_id AS "linkEnvironmentId",
       link_environment_pinned AS "linkEnvironmentPinned",
@@ -342,6 +356,7 @@ const make = Effect.gen(function* () {
     sql`
       UPDATE relay_devices SET
         link_access = COALESCE(${input.access ?? null}, link_access),
+        link_read_access = COALESCE(${input.readAccess ?? null}, link_read_access),
         link_max_runtime_mode = COALESCE(${input.maxRuntimeMode ?? null}, link_max_runtime_mode),
         updated_at = ${input.now}
       WHERE device_id = ${input.deviceId}

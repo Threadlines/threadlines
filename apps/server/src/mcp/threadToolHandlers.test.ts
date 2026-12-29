@@ -28,7 +28,9 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
-import type { McpInvocationScope } from "./McpSessionRegistry.ts";
+import type { ChatFinderShape } from "../chatReads/ChatFinder.ts";
+import type { ChatReader } from "../chatReads/ChatReadGate.ts";
+import { type McpInvocationScope, mcpSessionRegistry } from "./McpSessionRegistry.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { roomToolsFor, THREAD_TOOL_NAMES } from "./roomToolAccess.ts";
 import { linkMessageId, linkThreadId } from "../links/linkIds.ts";
@@ -235,6 +237,7 @@ const makeTools = (options: {
   readonly moves?: ThreadToolMoves;
   /** The project's lead chat. */
   readonly leadThreadId?: ThreadId;
+  readonly chats?: ChatFinderShape;
 }) =>
   Effect.gen(function* () {
     let caller = options.caller ?? makeThread();
@@ -327,6 +330,7 @@ const makeTools = (options: {
       requests: makeRoomRequestRegistry(yield* Effect.scope),
       ...(options.links !== undefined ? { links: options.links } : {}),
       ...(options.moves !== undefined ? { moves: options.moves } : {}),
+      ...(options.chats !== undefined ? { chats: options.chats } : {}),
     });
     return {
       handlers,
@@ -1262,6 +1266,155 @@ describe("thread_read", () => {
       expect(result.outcome).toBe("refused");
       expect(result.messages).toEqual([]);
     }),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// The user's other chats (docs/design/reading-chats.md)
+// ---------------------------------------------------------------------------
+
+describe("reading the user's other chats", () => {
+  /** A finder that says who it was asked for, and answers with nothing. */
+  const recordingFinder = () => {
+    const readers: ChatReader[] = [];
+    const reads: string[] = [];
+    const chats: ChatFinderShape = {
+      linkHere: (threadId) => `link:${threadId}`,
+      finalsHere: () => Effect.succeed(new Set()),
+      readableHere: () => Effect.succeed(new Set()),
+      search: (reader) =>
+        Effect.sync(() => {
+          readers.push(reader);
+          return { outcome: "ok" as const, chats: [], computers: [] };
+        }),
+      read: (reader, input) =>
+        Effect.sync(() => {
+          readers.push(reader);
+          reads.push(input.threadId);
+          return { outcome: "ok" as const, messages: [], next: null, more: false };
+        }),
+    };
+    return { chats, readers, reads };
+  };
+
+  it.effect("finds and reads chats with agents' own threads off, and starts none", () =>
+    Effect.gen(function* () {
+      const finder = recordingFinder();
+      const tools = yield* makeTools({ mode: "off", others: [makeChild()], chats: finder.chats });
+
+      expect((yield* tools.handlers.thread_search(mainCaller(), {})).outcome).toBe("ok");
+      // Its own project's chats too: with threads off, none is read without the user's rules.
+      expect((yield* tools.handlers.thread_read(mainCaller(), { threadId: CHILD })).outcome).toBe(
+        "ok",
+      );
+      expect(finder.reads).toEqual([CHILD]);
+      expect(finder.readers.map((reader) => [reader.link, reader.asker.threadId])).toEqual([
+        [null, PARENT],
+        [null, PARENT],
+      ]);
+      expect((yield* tools.handlers.thread_list(mainCaller(), {})).outcome).toBe("off");
+      expect((yield* tools.handlers.thread_start(mainCaller(), oneThread)).outcome).toBe("off");
+    }),
+  );
+
+  it.effect(
+    "sends a chat outside the project, or on a named computer, through the user's rules",
+    () =>
+      Effect.gen(function* () {
+        const finder = recordingFinder();
+        const elsewhere = makeThread({ id: STRANGER, projectId: ProjectId.make("project-2") });
+        const tools = yield* makeTools({ others: [elsewhere, makeChild()], chats: finder.chats });
+
+        yield* tools.handlers.thread_read(mainCaller(), { threadId: STRANGER });
+        yield* tools.handlers.thread_read(mainCaller(), { threadId: CHILD, computer: "Build PC" });
+        expect(finder.reads).toEqual([STRANGER, CHILD]);
+        // One in its own project is read as before, with its link.
+        const own = yield* tools.handlers.thread_read(mainCaller(), { threadId: CHILD });
+        expect(own.thread).toMatchObject({ threadId: CHILD, link: `link:${CHILD}` });
+        expect(finder.reads).toHaveLength(2);
+
+        // A chat elsewhere that wrote to it is named only once that one may be read.
+        const written = makeChild({
+          messages: [
+            {
+              id: MessageId.make("from-elsewhere"),
+              eventSequence: 1,
+              role: "user",
+              text: "Pick this up.",
+              fromThread: { threadId: STRANGER, requestId: "request-1" as never, kind: "request" },
+              turnId: null,
+              streaming: false,
+              createdAt: AT,
+              updatedAt: AT,
+            },
+          ],
+        });
+        const secret = makeThread({
+          id: STRANGER,
+          title: "Salary review",
+          projectId: ProjectId.make("project-2"),
+        });
+        const readWritten = (readable: ReadonlyArray<string>) =>
+          Effect.gen(function* () {
+            const { handlers } = yield* makeTools({
+              others: [secret, written],
+              chats: {
+                ...finder.chats,
+                readableHere: (_, ids) =>
+                  Effect.succeed(new Set(ids.filter((id) => readable.includes(id)))),
+              },
+            });
+            const read = yield* handlers.thread_read(mainCaller(), { threadId: CHILD });
+            return JSON.stringify(read);
+          });
+        expect(yield* readWritten([])).not.toContain("Salary");
+        expect(yield* readWritten([STRANGER])).toContain("Salary");
+      }),
+  );
+
+  it.effect(
+    "a tool connection a whole folder shares reads nothing beside another computer's work, and asks for nobody beside any other chat",
+    () =>
+      Effect.gen(function* () {
+        const directory = "/shared-opencode-folder";
+        const connect = (sessionKey: ThreadId) =>
+          Effect.acquireRelease(
+            mcpSessionRegistry.credentialFor({
+              sessionKey,
+              browser: false,
+              room: true,
+              toolDirectory: directory,
+            }),
+            (credential) => mcpSessionRegistry.revoke(sessionKey, credential.generation),
+          );
+        yield* connect(PARENT);
+        const scope = { ...mainCaller(), toolDirectory: directory };
+        const search = (neighbor: OrchestrationThread | undefined) =>
+          Effect.gen(function* () {
+            const finder = recordingFinder();
+            const tools = yield* makeTools({
+              others: neighbor === undefined ? [] : [neighbor],
+              chats: finder.chats,
+            });
+            const { outcome } = yield* tools.handlers.thread_search(scope, {});
+            const read = yield* tools.handlers.thread_read(scope, { threadId: STRANGER });
+            expect(read.outcome).toBe(outcome);
+            // Its own project's chats are no exception.
+            if (neighbor !== undefined) {
+              const own = yield* tools.handlers.thread_read(scope, { threadId: CHILD });
+              expect(own.outcome).toBe(outcome);
+            }
+            return [outcome, ...finder.readers.map((reader) => reader.asker.shared)];
+          });
+
+        expect(yield* search(undefined)).toEqual(["ok", undefined, undefined]);
+        yield* connect(CHILD);
+        expect(yield* search(makeChild())).toEqual(["ok", true, true]);
+        const fenced = { label: "Elsewhere", fenced: true } as never;
+        expect(yield* search(makeChild({ movedFrom: fenced }))).toEqual(["not_allowed"]);
+        // One the server can't find is no safer.
+        expect(yield* search(undefined)).toEqual(["not_allowed"]);
+      }).pipe(Effect.scoped),
   );
 });
 

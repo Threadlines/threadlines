@@ -35,6 +35,7 @@ const AGENT_ABILITY_PLACES = [
   "threads.startWhileTyping",
   "threads.agentInvites",
   "threads.agentThreads",
+  "threads.agentChatReading",
   "instructions.notesMode",
 ] as const satisfies ReadonlyArray<PlaceId>;
 

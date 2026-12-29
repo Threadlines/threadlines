@@ -13,6 +13,7 @@ import {
   type TimelineEntry,
   type WorkLogEntry,
 } from "../../session-logic";
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { isUserWrittenMessage } from "@threadlines/shared/roomAgentRequests";
 import { compareTranscriptPosition } from "@threadlines/shared/transcriptOrder";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
@@ -3186,7 +3187,10 @@ export type TimelineMessageView =
   | "assistant"
   | "thread-message"
   | "outside-message"
-  /** Threadlines wrote it for the agent after a move or a pull request watch. */
+  /**
+   * Threadlines wrote it for the agent: after a move, for a pull request
+   * watch, or once the user let it read chats.
+   */
   | "threadlines-message"
   /** Threadlines had the agent pick its work back up after a restart. */
   | "restart"
@@ -3198,6 +3202,7 @@ export type TimelineMessageView =
 export function timelineMessageView(
   message: Pick<
     ChatMessage,
+    | "id"
     | "role"
     | "fromThread"
     | "fromOutside"
@@ -3214,7 +3219,9 @@ export function timelineMessageView(
   if (message.role !== "user") return null;
   if (message.fromThread !== undefined) return "thread-message";
   if (message.fromOutside !== undefined) return "outside-message";
-  if (message.afterMove || message.pullRequestWatch) return "threadlines-message";
+  if (message.afterMove || message.pullRequestWatch || isChatReadAnswerMessage(message.id)) {
+    return "threadlines-message";
+  }
   if (message.fromAgent === undefined) {
     return message.trigger === "serverRestart" ? "restart" : "user";
   }
@@ -3414,10 +3421,11 @@ function estimateRowContentHeight(
           row.message.fromThread !== undefined ||
           row.message.fromOutside !== undefined ||
           row.message.pullRequestWatch === true ||
-          row.message.afterMove === true)
+          row.message.afterMove === true ||
+          isChatReadAnswerMessage(row.message.id))
       ) {
-        // An agent's message to another, or Threadlines' to the agent after a
-        // move: a meta line over its text, no bubble, or over its first line
+        // An agent's message to another, or Threadlines' own to the agent:
+        // a meta line over its text, no bubble, or over its first line
         // while it shows folded.
         return foldsAgentMessage(row.message.text)
           ? 28 + TEXT_LINE_PX

@@ -16,6 +16,7 @@
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
 import type {
   AgentThreadAgent,
+  AgentThreadReadGap,
   OutsideAgentConnectionId,
   OrchestrationEvent,
   OrchestrationThread,
@@ -27,7 +28,7 @@ import type {
   ServerProvider,
   ThreadId,
 } from "@threadlines/contracts";
-import { ProviderInstanceId } from "@threadlines/contracts";
+import { CHAT_PLAN_MESSAGE_PREFIX, ProviderInstanceId } from "@threadlines/contracts";
 import { messageAuthor, outsideAgentAuthor } from "@threadlines/shared/messageAuthor";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
@@ -59,6 +60,8 @@ const THREAD_READ_MESSAGE_CHAR_LIMIT = 4_000;
 export const THREAD_READ_PART_CHAR_LIMIT = 20_000;
 const THREAD_READ_DEFAULT_LIMIT = 20;
 const THREAD_READ_MAX_LIMIT = 50;
+/** The text a page holds, in bytes. */
+const THREAD_READ_PAGE_BYTES = 200_000;
 /** How many models an agent list shows per provider before "and N more". */
 const MODELS_LISTED_PER_PROVIDER = 12;
 
@@ -429,17 +432,23 @@ export const agentForCaller = ({
  * clipped (clipMessageText). With `messageId`, the page is that one message,
  * from `offset` (default 0), THREAD_READ_PART_CHAR_LIMIT characters at a
  * time with `nextOffset` while more follows; `missing` when the thread has
- * no such message to read.
+ * no such message to read. A plan reads the same way, by `plan:<planId>`.
  */
 export function readThreadPage(
   target: OrchestrationThread,
   input: {
     readonly providers: ReadonlyArray<ServerProvider>;
     readonly titles: ReadonlyMap<string, string>;
+    /** The first page, from the thread's first message, instead of its newest. */
+    readonly from?: "start" | undefined;
     readonly after?: number | undefined;
     readonly limit?: number | undefined;
     readonly messageId?: string | undefined;
     readonly offset?: number | undefined;
+    /** Says what the page leaves out (`gaps`). */
+    readonly withGaps?: boolean | undefined;
+    /** Messages that ended their turn (ThreadReadResult's `final`). */
+    readonly finals?: ReadonlySet<string> | undefined;
     /**
      * What a reader is shown of each message's text, applied to the whole text
      * before it is clipped or cut into parts (the assistants door scrubs the
@@ -447,7 +456,7 @@ export function readThreadPage(
      */
     readonly shownText?: ((text: string) => string) | undefined;
   },
-): Pick<ThreadReadResult, "messages" | "next" | "more"> & { readonly missing?: true } {
+): Pick<ThreadReadResult, "messages" | "next" | "more" | "gaps"> & { readonly missing?: true } {
   const shown = (text: string) =>
     input.shownText === undefined ? text.trim() : input.shownText(text.trim());
   const entries = roomAgentEntries(target, modelLabel(target.modelSelection, input.providers));
@@ -461,8 +470,6 @@ export function readThreadPage(
         ? remoteOrigin.threadTitle
         : undefined),
   };
-  const sequenceOf = (message: OrchestrationThread["messages"][number]) =>
-    message.eventSequence ?? 0;
   const readable = target.messages
     .filter(
       (message) =>
@@ -470,8 +477,22 @@ export function readThreadPage(
     )
     .toSorted(
       (left, right) =>
-        sequenceOf(left) - sequenceOf(right) || left.createdAt.localeCompare(right.createdAt),
+        (left.eventSequence ?? 0) - (right.eventSequence ?? 0) ||
+        left.createdAt.localeCompare(right.createdAt),
     );
+  // Messages from before sequences were kept all have none, and so would share
+  // one cursor: a page that ended among them would skip the rest. Each gets a
+  // small step of its own past the sequence it shares.
+  const sequences = new Map<string, number>();
+  const shared = new Map<number, number>();
+  for (const message of readable) {
+    const sequence = message.eventSequence ?? 0;
+    const step = shared.get(sequence) ?? 0;
+    shared.set(sequence, step + 1);
+    sequences.set(message.id, step === 0 ? sequence : Number((sequence + step / 1e6).toFixed(6)));
+  }
+  const sequenceOf = (message: OrchestrationThread["messages"][number]) =>
+    sequences.get(message.id) ?? 0;
   const entryOf = (message: (typeof readable)[number], text: ThreadReadMessageText) => {
     const { author, origin } = messageAuthor(message, names);
     return {
@@ -484,9 +505,31 @@ export function readThreadPage(
       ...text,
       ...(message.streaming ? { streaming: true } : {}),
       ...(message.notSent === true ? { notSent: true } : {}),
+      ...(input.finals?.has(message.id) === true ? { final: true } : {}),
     };
   };
   const wanted = input.messageId?.trim();
+  if (wanted?.startsWith(CHAT_PLAN_MESSAGE_PREFIX) === true) {
+    const plan = target.proposedPlans.find(
+      (entry) => `${CHAT_PLAN_MESSAGE_PREFIX}${entry.id}` === wanted,
+    );
+    if (plan === undefined) return { messages: [], next: null, more: false, missing: true };
+    return {
+      messages: [
+        {
+          messageId: wanted,
+          sequence: plan.eventSequence ?? 0,
+          at: plan.createdAt,
+          role: "assistant",
+          author: "A plan its agent wrote",
+          origin: "agent",
+          ...messagePart(shown(plan.planMarkdown), input.offset),
+        },
+      ],
+      next: null,
+      more: false,
+    };
+  }
   if (wanted !== undefined && wanted.length > 0) {
     const index = readable.findIndex((message) => message.id === wanted);
     const message = readable[index];
@@ -509,21 +552,122 @@ export function readThreadPage(
     ),
   );
   const after = input.after !== undefined && Number.isFinite(input.after) ? input.after : undefined;
+  const forward = after !== undefined || input.from === "start";
   const newer =
     after !== undefined ? readable.filter((message) => sequenceOf(message) > after) : readable;
-  const page = after !== undefined ? newer.slice(0, limit) : newer.slice(-limit);
-  const last = page.at(-1);
+  const chosen = forward ? newer.slice(0, limit) : newer.slice(-limit);
+  const entriesOf = chosen.map((message) => {
+    const clipped = clipMessageText(shown(message.text));
+    return entryOf(message, {
+      text: clipped.text,
+      ...(clipped.clipped ? { clipped: true, length: clipped.length } : {}),
+    });
+  });
+  // A page crosses a link as one message, so it stays under a size however
+  // much its text takes in UTF-8 JSON: from its cursor on, else its newest.
+  const kept: Array<(typeof entriesOf)[number]> = [];
+  let bytes = 0;
+  for (const entry of forward ? entriesOf : entriesOf.toReversed()) {
+    bytes += Buffer.byteLength(JSON.stringify(entry.text), "utf8");
+    if (kept.length > 0 && bytes > THREAD_READ_PAGE_BYTES) break;
+    kept.push(entry);
+  }
+  const page = forward ? kept : kept.toReversed();
+  const next = page.at(-1)?.sequence ?? after ?? null;
+  const more = forward && newer.length > page.length;
   return {
-    messages: page.map((message) => {
-      const clipped = clipMessageText(shown(message.text));
-      return entryOf(message, {
-        text: clipped.text,
-        ...(clipped.clipped ? { clipped: true, length: clipped.length } : {}),
-      });
-    }),
-    next: last !== undefined ? sequenceOf(last) : (after ?? null),
-    more: after !== undefined && newer.length > page.length,
+    messages: page,
+    next,
+    more,
+    ...(input.withGaps === true
+      ? {
+          gaps: threadReadGaps(target, {
+            earlier: forward ? 0 : newer.length - page.length,
+            later: forward ? newer.length - page.length : 0,
+          }),
+        }
+      : {}),
   };
+}
+
+/** The messages that ended their turn, of a thread's turns: the answers its chat shows. */
+export const finalMessageIds = (
+  turns: ReadonlyArray<{
+    readonly state: string;
+    readonly assistantMessageId: string | null;
+  }>,
+): ReadonlySet<string> =>
+  new Set(
+    turns.flatMap((turn) =>
+      turn.state === "completed" && turn.assistantMessageId !== null
+        ? [turn.assistantMessageId]
+        : [],
+    ),
+  );
+
+/** The most plans a read lists the ids of, newest first. */
+const PLANS_LISTED = 20;
+
+/** What a page of `thread` leaves out, in words for the agent reading it. */
+function threadReadGaps(
+  thread: OrchestrationThread,
+  left: { readonly earlier: number; readonly later: number },
+): ReadonlyArray<AgentThreadReadGap> {
+  const gaps: Array<AgentThreadReadGap> = [];
+  const messages = (count: number) => `${count} ${count === 1 ? "message" : "messages"}`;
+  if (left.earlier > 0) {
+    gaps.push({
+      kind: "earlier_messages",
+      detail: `${messages(left.earlier)} came before this page. Read from the start with \`from: "start"\`.`,
+    });
+  }
+  if (left.later > 0) {
+    gaps.push({
+      kind: "later_messages",
+      detail: `${messages(left.later)} come after this page. Pass \`next\` as \`after\`.`,
+    });
+  }
+  if (thread.messages.some((message) => message.streaming)) {
+    gaps.push({
+      kind: "still_writing",
+      detail: "Its agent is still writing a reply, so the last part isn't here yet.",
+    });
+  }
+  const plans = thread.proposedPlans.toSorted((left, right) =>
+    right.createdAt.localeCompare(left.createdAt),
+  );
+  if (plans.length > 0) {
+    const listed = plans.slice(0, PLANS_LISTED);
+    gaps.push({
+      kind: "plans",
+      detail: `This chat also has ${plans.length === 1 ? "a plan" : `${plans.length} plans`}. Read one by its messageId${listed.length < plans.length ? `; the newest ${PLANS_LISTED} are listed` : ""}.`,
+      messageIds: listed.map((plan) => `${CHAT_PLAN_MESSAGE_PREFIX}${plan.id}`),
+    });
+  }
+  const forkedFrom = thread.activities.flatMap((activity) => {
+    if (activity.kind !== "thread.fork.context") return [];
+    const payload = activity.payload as { readonly sourceThreadId?: unknown } | null;
+    return typeof payload?.sourceThreadId === "string" ? [payload.sourceThreadId] : [];
+  })[0];
+  if (forkedFrom !== undefined) {
+    gaps.push({
+      kind: "earlier_history",
+      detail: `This chat was forked from chat ${forkedFrom}. What was said before the fork is there.`,
+    });
+  }
+  if (thread.move?.movedAway !== undefined) {
+    gaps.push({
+      kind: "continued_elsewhere",
+      detail: `This chat moved to ${thread.move.target.label} and went on there as chat ${thread.move.movedAway.threadId}. Read that one for what came later.`,
+    });
+  }
+  if (thread.movedFrom) {
+    gaps.push({
+      kind: "earlier_history",
+      detail: `This chat moved here from ${thread.movedFrom.label}. Side answers and all but the newest 100 plans stayed in the copy there (chat ${thread.movedFrom.threadId}).`,
+    });
+  }
+  return gaps;
 }
 
 /** A read message's text and, when that's only part of it, where the part sits. */

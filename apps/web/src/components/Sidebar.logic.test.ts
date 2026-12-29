@@ -2613,6 +2613,24 @@ describe("seen-aware status", () => {
     ).toBeNull();
   });
 
+  it("needs the user while its agent asks to read their chats, seen or not", () => {
+    const thread = {
+      hasActionableProposedPlan: false,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      interactionMode: "default" as const,
+      latestTurn: makeLatestTurn({ completedAt: "2026-10-08T10:00:00.000Z" }),
+      session: null,
+      lastSeenAt: "2026-10-08T10:01:00.000Z",
+    };
+    const sources = { seenThreadOverlays: {}, threadSeedVisitedAtById: {} };
+    const status = (askers: readonly string[]) =>
+      resolveSeenThreadStatus(thread, "key", { ...sources, chatReadAskers: new Set(askers) }).status
+        ?.label ?? null;
+    expect(status(["key"])).toBe("Pending Approval");
+    expect(status(["another"])).toBeNull();
+  });
+
   it("doesn't call a thread working once its computer is out of reach", () => {
     const working = {
       environmentId: "windows",

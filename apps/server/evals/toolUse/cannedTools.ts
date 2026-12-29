@@ -225,6 +225,12 @@ export function makeCannedRoomHandlers(
         startedBy: "you",
       })),
     })),
+    thread_search: answer("thread_search", () => ({
+      outcome: "ok",
+      detail: "No chats match.",
+      chats: [],
+      computers: [{ computer: "This Mac", status: "checked", through: "2026-01-01T00:00:00.000Z" }],
+    })),
     thread_read: answer("thread_read", () => ({
       outcome: "ok",
       messages: [],

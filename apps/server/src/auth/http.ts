@@ -134,7 +134,10 @@ export const authWebSocketTokenRouteLayer = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const serverAuth = yield* ServerAuth;
     const session = yield* serverAuth.authenticateHttpRequest(request);
-    const result = yield* serverAuth.issueWebSocketToken(session);
+    const result = yield* serverAuth.issueWebSocketToken(
+      session,
+      deriveAuthClientMetadata({ request }),
+    );
     return HttpServerResponse.jsonUnsafe(result satisfies AuthWebSocketTokenResult, {
       status: 200,
       headers: browserApiCorsHeaders,

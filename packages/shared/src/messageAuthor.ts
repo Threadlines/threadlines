@@ -6,13 +6,14 @@
  * agent can (a parent's request into its child, a child's report into its
  * parent), and so can an agent running outside Threadlines (an outside
  * agent's start or send), and Threadlines itself (a continue after a restart,
- * its word on a move). An agent that took those for the user would obey
+ * its word on a move or on chats the user let it read). An agent that took those for the user would obey
  * them as the user's instructions. `room_history` and `thread_read` both
  * label through this one function, and transcripts handed to an agent
  * (context seeds, a fork's context) through `transcriptAuthor`, so none of
  * them can call an agent's message the user's.
  */
 import type { OrchestrationMessage, ThreadId, ThreadParticipantId } from "@threadlines/contracts";
+import { isChatReadAnswerMessage } from "./chatReads.ts";
 import { isAgentOrigin } from "./roomAgentRequests.ts";
 
 /**
@@ -43,17 +44,23 @@ export const outsideAgentAuthor = (agent: { readonly name: string }): string =>
 /** How a message Threadlines wrote is named in history. */
 const THREADLINES_AUTHOR = "Threadlines";
 
+/** A message's own id, which says when it is Threadlines' word on a reading request. */
+interface MessageIdentity {
+  readonly id?: string | undefined;
+}
+
 /**
  * "Threadlines" for a user-role message it wrote and sent by itself: about the
- * thread's move, which can quote an agent's own plans, or a continue or a
- * check's retry (`trigger`). Moving the thread to another account by hand is
+ * thread's move, which can quote an agent's own plans, that the user answered
+ * a request to read chats, or a continue or a check's retry (`trigger`). Moving the thread to another account by hand is
  * the user's choice, so its continue stays theirs.
  */
 export function threadlinesAuthor(
   message: Pick<
     OrchestrationMessage,
     "role" | "afterMove" | "pullRequestWatch" | "trigger" | "agentModels"
-  >,
+  > &
+    MessageIdentity,
 ): string | undefined {
   if (message.role !== "user") return undefined;
   const byHand =
@@ -61,6 +68,7 @@ export function threadlinesAuthor(
     message.agentModels?.primary?.automaticSwitchFrom === undefined;
   return message.pullRequestWatch === true ||
     message.afterMove === true ||
+    (message.id !== undefined && isChatReadAnswerMessage(message.id)) ||
     (message.trigger !== undefined && !byHand)
     ? THREADLINES_AUTHOR
     : undefined;
@@ -86,7 +94,8 @@ export function transcriptAuthor(
     | "pullRequestWatch"
     | "trigger"
     | "agentModels"
-  >,
+  > &
+    MessageIdentity,
 ): string | undefined {
   if (message.role !== "user") {
     return undefined;
@@ -137,7 +146,8 @@ export function messageAuthor(
     | "pullRequestWatch"
     | "trigger"
     | "agentModels"
-  >,
+  > &
+    MessageIdentity,
   names: MessageAuthorNames,
 ): { readonly author: string; readonly origin: MessageOrigin } {
   if (message.role !== "user") {

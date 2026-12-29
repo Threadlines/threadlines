@@ -1,6 +1,7 @@
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { ArrowLeftIcon } from "lucide-react";
+import { ArrowLeftIcon, XIcon } from "lucide-react";
 import { useEffect } from "react";
 
 import { readEnvironmentApi } from "../environmentApi";
@@ -10,7 +11,7 @@ import {
   findSearchTextHighlightSpans,
   sliceSearchTextHighlightSegments,
 } from "../lib/searchTextHighlight";
-import type { EnvironmentArchivedThread } from "../lib/threadSearchReactQuery";
+import type { ArchivedThreadTarget } from "../commandPaletteStore";
 import { selectSidebarThreadSummaryByRef, useStore } from "../store";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { Button } from "./ui/button";
@@ -26,9 +27,10 @@ export function ArchivedThreadReader({
   onBack,
   onClose,
 }: {
-  thread: EnvironmentArchivedThread;
+  thread: ArchivedThreadTarget;
   query: string;
-  onBack: () => void;
+  /** Null when no results led here: it only closes. */
+  onBack: (() => void) | null;
   onClose: () => void;
 }) {
   const { environmentId, threadId } = thread;
@@ -74,11 +76,11 @@ export function ArchivedThreadReader({
           autoFocus
           variant="ghost"
           size="icon-sm"
-          aria-label="Back to results"
-          tooltip="Back to results"
-          onClick={onBack}
+          aria-label={onBack ? "Back to results" : "Close"}
+          tooltip={onBack ? "Back to results" : "Close"}
+          onClick={onBack ?? onClose}
         >
-          <ArrowLeftIcon />
+          {onBack ? <ArrowLeftIcon /> : <XIcon />}
         </Button>
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-sm font-medium">{thread.title}</h2>
@@ -121,7 +123,9 @@ export function ArchivedThreadReader({
             return (
               <div key={message.id} ref={selected ? revealMatch : undefined}>
                 <p className="mb-1 text-xs font-medium text-muted-foreground">
-                  {{ user: "You", assistant: "Assistant", system: "System" }[message.role]}
+                  {isChatReadAnswerMessage(message.id)
+                    ? "Threadlines"
+                    : { user: "You", assistant: "Assistant", system: "System" }[message.role]}
                 </p>
                 <div className="whitespace-pre-wrap wrap-anywhere select-text">
                   <LinkifiedText

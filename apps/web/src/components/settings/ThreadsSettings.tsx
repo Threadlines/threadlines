@@ -63,6 +63,7 @@ import {
   SettingsSection,
 } from "./settingsLayout";
 import { NewWorktreeBranchPicker } from "./NewWorktreeBranchPicker";
+import { AgentChatReadingRow } from "./AgentChatReadingRow";
 import { ProjectNotesModeRow } from "./ProjectNotesSection";
 import { SidebarLayoutRow } from "./SidebarLayoutRow";
 import { UsageSwitchAccountsRow } from "./UsageSwitchAccountsRow";
@@ -141,6 +142,9 @@ export function AgentAbilitiesPanel({ surface = "full" }: { surface?: "full" | "
         <SettingsSection place="abilities.agents" description={computerNote}>
           <AgentThreadsRow />
           <AgentThreadsShareWorktreesRow nested />
+          <ShownPlace place="threads.agentChatReading">
+            <AgentChatReadingRow />
+          </ShownPlace>
           <AgentPagesRow />
           <ClaudeArtifactsRow nested />
           <CommandRequestsRow />

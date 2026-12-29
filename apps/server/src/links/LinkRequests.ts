@@ -20,6 +20,7 @@
  */
 import {
   type AgentThreadReadResult,
+  type ChatReadAccess,
   type ChildRequestId,
   type ChildRequestOutcome,
   type ChildThreadLaunch,
@@ -120,10 +121,15 @@ import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurn
 import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
 import { findProjectByPlace } from "../project/projectPlace.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
-import { RelayDeviceRepository, type RelayDeviceRow } from "../relay/RelayDeviceRepository.ts";
+import {
+  linkReadAccess,
+  RelayDeviceRepository,
+  type RelayDeviceRow,
+} from "../relay/RelayDeviceRepository.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import {
+  finalMessageIds,
   READ_MESSAGE_NOT_FOUND,
   readThreadPage,
   summarizeThread,
@@ -146,6 +152,8 @@ export interface PeerLink {
   /** `environmentId` was fixed by the invite this computer made for it. */
   readonly environmentPinned: boolean;
   readonly access: ComputerLinkAccess;
+  /** Whether its agents may read chats here. */
+  readonly readAccess: ChatReadAccess;
   readonly maxRuntimeMode: RuntimeMode;
 }
 
@@ -342,6 +350,7 @@ export const peerLinkOf = (row: RelayDeviceRow): PeerLink => ({
   environmentId: row.linkEnvironmentId,
   environmentPinned: row.linkEnvironmentPinned,
   access: row.linkAccess ?? "ask",
+  readAccess: linkReadAccess(row),
   maxRuntimeMode: row.linkMaxRuntimeMode ?? DEFAULT_LINK_MAX_RUNTIME_MODE,
 });
 
@@ -1644,6 +1653,10 @@ const make = Effect.gen(function* () {
         limit: input.limit,
         messageId: input.messageId,
         offset: input.offset,
+        withGaps: true,
+        finals: finalMessageIds(
+          yield* turns.listByThreadId({ threadId: target.id }).pipe(Effect.orElseSucceed(() => [])),
+        ),
       });
       if (missing) {
         return { outcome: "refused", detail: READ_MESSAGE_NOT_FOUND, ...none } as const;

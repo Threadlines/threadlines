@@ -91,6 +91,8 @@ export interface PlaceSignals {
   readonly remotelyReachable: boolean;
   /** This computer keeps project briefs and notes. */
   readonly projectContext: boolean;
+  /** This computer's server lets agents ask to read other chats (capability `chatReads`). */
+  readonly chatReads: boolean;
   /** This computer's server supports configuring a custom worktrees directory. */
   readonly customWorktreesDirectory: boolean;
   /** This computer's server supports opt-in automatic cleanup of safe unused worktrees. */
@@ -128,6 +130,7 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.alertsQuietAtComputer": (s) => s.alertKindsShown,
   // On a phone the panel covers the conversation, so it never opens itself.
   "general.agentsPanel": (s) => !s.phone,
+  "threads.agentChatReading": (s) => s.chatReads,
   // A phone's keyboard has no Shift+Enter.
   "general.numberedLists": (s) => !s.phone,
   "sourceControl.panel": (s) => !s.phone,
@@ -249,6 +252,7 @@ export const STATIC_SIGNALS: PlaceSignals = {
   outsideAgents: true,
   remotelyReachable: true,
   projectContext: true,
+  chatReads: true,
   customWorktreesDirectory: true,
   worktreeStorage: true,
   automaticWorktreeCleanup: true,
@@ -364,6 +368,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const capabilities = effectiveDescriptor?.capabilities;
   const outsideAgents = capabilities?.outsideAgents === true;
   const projectContext = capabilities?.projectContext === true;
+  const chatReads = capabilities?.chatReads === true;
   const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
   const worktreeStorage = capabilities?.worktreeStorage === true;
   const automaticWorktreeCleanup = capabilities?.automaticWorktreeCleanup === true;
@@ -406,6 +411,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       outsideAgents,
       remotelyReachable: isElectron ? desktopReach : authPolicy === "remote-reachable",
       projectContext,
+      chatReads,
       customWorktreesDirectory,
       worktreeStorage,
       automaticWorktreeCleanup,
@@ -448,6 +454,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       outsideAgents,
       phone,
       projectContext,
+      chatReads,
       role,
       sourceControlAgentGitRules,
       vcsJujutsu,

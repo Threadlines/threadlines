@@ -603,6 +603,8 @@ export interface ThreadSeenSources {
   readonly threadSeedVisitedAtById: Readonly<Record<string, string>>;
   /** Computers this app has lost (`useUnreachableComputers`). */
   readonly unreachableComputers?: ReadonlySet<string> | undefined;
+  /** Chats whose agent waits for the user to let it read other chats (chatReads.ts). */
+  readonly chatReadAskers?: ReadonlySet<string> | undefined;
 }
 
 type SeenThreadInput = ThreadStatusInput & {
@@ -635,6 +637,10 @@ export function resolveSeenThreadStatus(
     seedAt: sources.threadSeedVisitedAtById[threadKey],
   });
   const status = resolveThreadStatusPill({ thread, lastVisitedAt });
+  // Kept by the computers that hold the chats, so the thread itself doesn't say it.
+  if (sources.chatReadAskers?.has(threadKey) === true && !isWaitingOnUserStatus(status)) {
+    return { lastVisitedAt, status: PENDING_APPROVAL_PILL };
+  }
   if (status !== null && IN_FLIGHT.has(status.label) && isOutOfReach(thread, sources)) {
     return { lastVisitedAt, status: thread.hasPendingUserInput ? AWAITING_INPUT_PILL : null };
   }
@@ -669,6 +675,7 @@ const seenThreads = new WeakMap<
   {
     visit: string | undefined;
     seed: string | undefined;
+    asksToRead: boolean;
     entry: SeenInboxThread;
   }
 >();
@@ -683,17 +690,19 @@ export function seenInboxThread(
   const visit = sources.seenThreadOverlays[threadKey]?.at;
   const seed = sources.threadSeedVisitedAtById[threadKey];
   const outOfReach = isOutOfReach(thread, sources);
+  const asksToRead = sources.chatReadAskers?.has(threadKey) === true;
   const cached = seenThreads.get(thread);
   if (
     cached &&
     cached.visit === visit &&
     cached.seed === seed &&
+    cached.asksToRead === asksToRead &&
     cached.entry.outOfReach === outOfReach
   )
     return cached.entry;
   const { lastVisitedAt, status } = resolveInboxThreadStatus(thread, threadKey, sources);
   const entry = { thread, threadKey, lastVisitedAt, status, outOfReach };
-  seenThreads.set(thread, { visit, seed, entry });
+  seenThreads.set(thread, { visit, seed, asksToRead, entry });
   return entry;
 }
 
@@ -1296,14 +1305,17 @@ export function fileInboxThreads(input: {
       thread.lastSeenAt,
     );
     const override = mergeThreadDoneOverride(overlay, thread.doneOverride);
-    const isDone = isThreadDone(thread, override, {
-      now,
-      lastVisitedAt,
-      lead,
-      autoDoneAfterDays: idle ? INBOX_AUTO_DONE_AFTER_DAYS : null,
-      pullRequestSettledAt: settled,
-      childWrapUp: parentDone === null ? null : { parentDone },
-    });
+    const isDone =
+      // A request to read chats is on the computers that hold them, not on the thread.
+      input.seenSources.chatReadAskers?.has(threadKey) !== true &&
+      isThreadDone(thread, override, {
+        now,
+        lastVisitedAt,
+        lead,
+        autoDoneAfterDays: idle ? INBOX_AUTO_DONE_AFTER_DAYS : null,
+        pullRequestSettledAt: settled,
+        childWrapUp: parentDone === null ? null : { parentDone },
+      });
     const filed = {
       thread,
       threadKey,

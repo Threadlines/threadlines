@@ -11,6 +11,7 @@ import remarkMath from "remark-math";
 
 import { type PlaceId, placePathLabel } from "@threadlines/shared/appPlaces";
 
+import { isChatLinkHref } from "@threadlines/shared/chatReads";
 import { isPlaceLinkHref } from "@threadlines/shared/placeHref";
 import { parseChatFileReference } from "../fileViewerStore";
 import {
@@ -323,6 +324,11 @@ export function placeLinkLabel(linkText: string, placeId: PlaceId): string {
   return linkText.trim() || placePathLabel(placeId);
 }
 
+/** The words a chat chip wears: the link's own text, or "Chat" when it has none. */
+export function chatLinkLabel(linkText: string): string {
+  return linkText.trim() || "Chat";
+}
+
 export function browserClipId(source: string) {
   return source.match(
     /^\/attachments\/([a-z0-9_-]+-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.(mp4|webm)$/i,
@@ -331,13 +337,13 @@ export function browserClipId(source: string) {
 
 /**
  * Where a link or image in a chat document points once the renderer has read
- * it: place links kept as written (the anchor decides what an id is worth),
+ * it: place and chat links kept as written (the anchor decides what an id is worth),
  * file URIs and dev-server addresses rewritten, file references resolved
  * against the working directory, everything else through react-markdown's own
- * safety filter, which would drop the place scheme.
+ * safety filter, which would drop their schemes.
  */
 export function chatMarkdownUrlTransform(href: string, cwd: string | undefined): string {
-  if (browserClipId(href) || isPlaceLinkHref(href)) return href;
+  if (browserClipId(href) || isPlaceLinkHref(href) || isChatLinkHref(href)) return href;
 
   const rewrittenFileHref = rewriteMarkdownFileUriHref(href);
   if (rewrittenFileHref) return rewrittenFileHref;

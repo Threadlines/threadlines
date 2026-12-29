@@ -43,6 +43,7 @@ import {
   PROVIDER_ACCOUNT_DRIVER_KINDS,
   supportsProviderAccounts,
 } from "@threadlines/shared/providerAccounts";
+import { agentChatReadingMode } from "@threadlines/shared/serverSettings";
 import { placeIdFromArrivalHash } from "../../appPlaceLinks";
 import { APP_VERSION } from "../../branding";
 import { getDesktopUpdateButtonTooltip } from "../../components/desktopUpdate.logic";
@@ -58,7 +59,12 @@ import {
   useSystemPair,
   useThemeChoice,
 } from "../../theme/themeStore";
-import { updateSettingsAndPersist, useSettings, useUpdateSettings } from "../../hooks/useSettings";
+import {
+  type UnifiedSettingsPatch,
+  updateSettingsAndPersist,
+  useSettings,
+  useUpdateSettings,
+} from "../../hooks/useSettings";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { readEnvironmentApi } from "../../environmentApi";
 import { setDesktopUpdateStateQueryData } from "../../lib/desktopUpdateReactQuery";
@@ -228,6 +234,7 @@ import {
 } from "./settingsLayout";
 import { useServerProviders } from "../../rpc/serverState";
 import { newCommandId } from "../../lib/utils";
+import { saveAgentChatReading } from "./agentChatReadingSave";
 import { settingsRestoreEntriesForPage } from "./settingsRestoreRegistry";
 
 const INACTIVE_THREAD_ARCHIVE_COMMAND_DELAY_MS = 25;
@@ -481,8 +488,16 @@ export function useSettingsRestore(pageId: PlaceId, onRestored?: () => void) {
       rememberSystemPair(null);
       chooseTheme({ kind: "builtin", id: "system" });
     }
-    updateSettings(Object.assign({}, ...entries.map((entry) => entry.patch)));
+    // Saved by itself: the server can refuse it, and the rest with it.
+    const { agentChatReading, ...patch }: UnifiedSettingsPatch = Object.assign(
+      {},
+      ...entries.map((entry) => entry.patch),
+    );
+    updateSettings(patch);
     onRestored?.();
+    if (agentChatReading !== undefined && agentChatReadingMode(settings) !== agentChatReading) {
+      await saveAgentChatReading(agentChatReading);
+    }
   }, [changedSettingLabels, entries, onRestored, settings, updateSettings]);
 
   return {

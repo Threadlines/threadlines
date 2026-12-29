@@ -402,6 +402,7 @@ const link = (access: PeerLink["access"]): PeerLink => ({
   environmentId: null,
   environmentPinned: false,
   access,
+  readAccess: "off",
   maxRuntimeMode: "auto-accept-edits",
 });
 

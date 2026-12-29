@@ -53,7 +53,13 @@ import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import { SessionCredentialService } from "../auth/Services/SessionCredentialService.ts";
 import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
 import { directRouteAt } from "../relay/directRoutes.ts";
-import { RelayDeviceRepository, type RelayDeviceRow } from "../relay/RelayDeviceRepository.ts";
+import { ChatReadGate } from "../chatReads/ChatReadGate.ts";
+import { ALLOW_FROM_ANOTHER_APP, loosensChatReads } from "../chatReads/trustedReadClient.ts";
+import {
+  linkReadAccess,
+  RelayDeviceRepository,
+  type RelayDeviceRow,
+} from "../relay/RelayDeviceRepository.ts";
 import { RelayHost } from "../relay/RelayHost.ts";
 import {
   ComputerLinkClient,
@@ -118,8 +124,10 @@ export interface ComputerLinksShape {
   readonly snapshot: Effect.Effect<ComputerLinksSnapshot, ComputerLinkError>;
   /** The snapshot now, then again whenever something in it changes. */
   readonly changes: Stream.Stream<ComputerLinksSnapshot, ComputerLinkError>;
+  /** `mayLoosenReading`: the app that asks may let agents read more (mayAllowChatReads). */
   readonly setAccess: (
     input: LinksSetAccessInput,
+    options: { readonly mayLoosenReading: boolean },
   ) => Effect.Effect<InboundComputerLink, ComputerLinkError>;
   /** See LinksRemoveResult: a half the other computer didn't confirm is never reported done. */
   readonly remove: (input: LinksRemoveInput) => Effect.Effect<LinksRemoveResult, ComputerLinkError>;
@@ -179,6 +187,8 @@ const make = Effect.gen(function* () {
   const environment = yield* ServerEnvironment;
   const linkRequests = yield* LinkRequests;
   const linkMoves = yield* LinkMoves;
+  // What linked computers' agents may read of the chats here.
+  const chatReads = yield* Effect.serviceOption(ChatReadGate);
   // Outside agents from linked computers, when this server takes them.
   const outsideAgentLinks = yield* Effect.serviceOption(OutsideAgentLinks);
   const analytics = yield* Effect.serviceOption(AnalyticsService);
@@ -229,6 +239,7 @@ const make = Effect.gen(function* () {
       sessionId: row.sessionId,
       environmentPinned: row.linkEnvironmentPinned,
       access: link.access,
+      readAccess: link.readAccess,
       maxRuntimeMode: link.maxRuntimeMode,
       createdAt: row.createdAt,
       lastUsedAt: row.linkLastUsedAt,
@@ -511,10 +522,27 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const setAccess: ComputerLinksShape["setAccess"] = (input) =>
+  /** Ends what a link's agents were allowed to read here, and what they still ask for. */
+  const dropChatReads = (deviceId: string) =>
+    Option.isSome(chatReads) ? chatReads.value.dropLink(deviceId) : Effect.void;
+
+  const setAccess: ComputerLinksShape["setAccess"] = (input, options) =>
     inboundLock(input.deviceId)(
       Effect.gen(function* () {
-        yield* inboundRow(input.deviceId);
+        const before = yield* inboundRow(input.deviceId);
+        const reading = linkReadAccess(before);
+        if (!options.mayLoosenReading && loosensChatReads(reading, input.readAccess)) {
+          return yield* linkError(ALLOW_FROM_ANOTHER_APP);
+        }
+        // Reading that follows the link's work setting would open up with it.
+        const follows =
+          input.readAccess === undefined &&
+          !options.mayLoosenReading &&
+          loosensChatReads(
+            reading,
+            linkReadAccess({ ...before, linkAccess: input.access ?? before.linkAccess }),
+          );
+        const readAccess = follows ? reading : input.readAccess;
         // An unlink under way finishes; nothing turns its link back on.
         const unlinking = (yield* linkRequests.drainsOwed).some(
           (owed) => owed.linkDeviceId === input.deviceId,
@@ -525,11 +553,14 @@ const make = Effect.gen(function* () {
             deviceId: input.deviceId,
             ...(input.access !== undefined ? { access: input.access as ComputerLinkAccess } : {}),
             ...(input.maxRuntimeMode !== undefined ? { maxRuntimeMode: input.maxRuntimeMode } : {}),
+            ...(readAccess !== undefined ? { readAccess } : {}),
             now: yield* nowIso,
           })
           .pipe(Effect.mapError(() => linkError("The link's settings couldn't be saved.")));
+        const row = yield* inboundRow(input.deviceId);
+        if (linkReadAccess(row) === "off") yield* dropChatReads(input.deviceId);
         yield* notify;
-        return inboundOf(yield* inboundRow(input.deviceId));
+        return inboundOf(row);
       }),
     );
 
@@ -632,7 +663,12 @@ const make = Effect.gen(function* () {
       const owed = link.stopRunning
         ? yield* Effect.gen(function* () {
             yield* devices
-              .setLinkSettings({ deviceId: link.deviceId, access: "off", now: yield* nowIso })
+              .setLinkSettings({
+                deviceId: link.deviceId,
+                access: "off",
+                readAccess: "off",
+                now: yield* nowIso,
+              })
               .pipe(Effect.mapError(() => linkError("The link couldn't be turned off.")));
             return yield* linkRequests.oweDrain(link.deviceId);
           }).pipe(
@@ -644,6 +680,7 @@ const make = Effect.gen(function* () {
             ),
           )
         : null;
+      yield* dropChatReads(link.deviceId);
       const turnsBefore = owed === null ? {} : { turnsBefore: owed.since };
       yield* linkRequests.dropLink(link.deviceId, {
         stopRunning: link.stopRunning,
@@ -883,6 +920,7 @@ const make = Effect.gen(function* () {
         ? Effect.gen(function* () {
             const row = yield* devices.getDeviceBySession(change.sessionId);
             if (Option.isSome(row) && row.value.grant === "peer") {
+              yield* dropChatReads(row.value.deviceId);
               yield* linkRequests.dropLink(row.value.deviceId);
               yield* linkMoves.dropLink(row.value.deviceId);
               yield* notify;

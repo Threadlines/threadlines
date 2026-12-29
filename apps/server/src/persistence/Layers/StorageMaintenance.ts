@@ -578,6 +578,9 @@ const makeStorageMaintenance = Effect.gen(function* () {
               `;
             }
             yield* sql`
+              DELETE FROM chat_message_changes WHERE ${sql.in("item_id", batchIds)}
+            `;
+            yield* sql`
               DELETE FROM projection_thread_messages
               WHERE ${sql.in("message_id", batchIds)}
             `;
@@ -786,6 +789,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
           if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasPlans) {
+          yield* sql`
+            DELETE FROM chat_message_changes
+            WHERE item_id IN (
+              SELECT 'plan:' || plan_id FROM projection_thread_proposed_plans
+              WHERE thread_id = ${thread.threadId}
+            )
+          `;
           const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`

@@ -121,6 +121,11 @@ export interface SessionCredentialServiceShape {
     sessionId: AuthSessionId,
     name: string | null,
   ) => Effect.Effect<boolean, SessionCredentialError>;
+  /** Records what app a session is, when it said nothing about itself at sign-in. */
+  readonly describeClient: (
+    sessionId: AuthSessionId,
+    client: AuthClientMetadata,
+  ) => Effect.Effect<void, SessionCredentialError>;
   /** The session's device as stored now, a rename included; none once it is revoked. */
   readonly clientOf: (
     sessionId: AuthSessionId,

@@ -145,6 +145,7 @@ import {
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
+import { startChatReadsSync } from "../environments/chatReads/chatReads";
 import { startComputerLinksSync } from "../environments/links/computerLinks";
 import { startProjectSetupsSync } from "../environments/projectSetups/projectSetups";
 import { startComputerStallsSync } from "../environments/stalls/computerStalls";
@@ -914,6 +915,9 @@ function EnvironmentConnectionManagerBootstrap() {
     // Each connected computer's links, for Fleet, the inbox's link requests
     // and Settings' linked computers.
     const stopComputerLinks = startComputerLinksSync();
+    // What agents ask to read of each connected computer's chats, for the
+    // card in the chat that asks, the inbox and Settings.
+    const stopChatReads = startChatReadsSync();
     // Each connected computer's project setups, for the setup dialog, its
     // toasts and Fleet.
     const stopProjectSetups = startProjectSetupsSync();
@@ -953,6 +957,7 @@ function EnvironmentConnectionManagerBootstrap() {
       stopCiAlerts?.();
       stopComputerStalls();
       stopProjectSetups();
+      stopChatReads();
       stopComputerLinks();
       stopRelayJoins();
       stopConnections();

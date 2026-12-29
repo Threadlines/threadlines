@@ -2,6 +2,7 @@ import { THEME_GLASS_LEVEL_DEFAULT, type UnifiedSettings } from "@threadlines/co
 import { DEFAULT_UNIFIED_SETTINGS } from "@threadlines/contracts/settings";
 import { placeById, placePage, type PlaceId } from "@threadlines/shared/appPlaces";
 import {
+  agentChatReadingMode,
   agentInvitesChoice,
   agentThreadsMode,
   agentThreadsShareWorktrees,
@@ -204,6 +205,12 @@ export const SETTINGS_RESTORE_ENTRIES: ReadonlyArray<SettingsRestoreEntry> = [
     label: placeById("threads.agentThreadsShareWorktrees").title,
     changed: ({ settings }) => agentThreadsShareWorktrees(settings),
     patch: { agentThreadsShareWorktrees: false },
+  },
+  {
+    home: "threads.agentChatReading",
+    label: placeById("threads.agentChatReading").title,
+    changed: ({ settings }) => agentChatReadingMode(settings) !== "ask",
+    patch: { agentChatReading: "ask" },
   },
   {
     home: "threads.agentPages",

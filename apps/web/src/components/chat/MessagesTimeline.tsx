@@ -106,6 +106,7 @@ import { agentPageHookMiddlePx } from "./agentPageRow.logic";
 import { MCP_APP_TITLE_MIDDLE_PX } from "./mcpAppClient";
 import { LazyAgentPageRow, LazyMcpAppCard } from "./chatLazyParts";
 import { isSecretAnswerMessage, SecretAnswerRow } from "./SecretAnswerRow";
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { QuestionReplyItems } from "./QuestionReply";
 import { questionReplyOpens, questionReplyText } from "../../questionReply";
 import {
@@ -4666,9 +4667,9 @@ function MessageNotSentNote() {
 }
 
 /**
- * What Threadlines wrote for the agent about a move or a pull request. Folded like the
- * messages agents send each other, under Threadlines' name, never read as
- * the user's.
+ * What Threadlines wrote for the agent about a move, a pull request or chats
+ * it may read. Folded like the messages agents send each other, under
+ * Threadlines' name, never read as the user's.
  */
 function ThreadlinesMessageTimelineRow({
   row,
@@ -4684,13 +4685,18 @@ function ThreadlinesMessageTimelineRow({
       className="group min-w-0 px-1 py-0.5"
       data-after-move-message={message.afterMove ? message.id : undefined}
       data-pull-request-watch={message.pullRequestWatch ? message.id : undefined}
+      data-chat-read-answer={isChatReadAnswerMessage(message.id) ? message.id : undefined}
       title={ctx.formatTimestamp(message.createdAt)}
     >
       <ChatCaption>
         <CaptionName className="min-w-0 truncate">Threadlines</CaptionName>
         <CaptionSeparator />
         <span className="min-w-0 truncate">
-          {message.pullRequestWatch ? "pull request update" : "to the agent, about the move"}
+          {message.pullRequestWatch
+            ? "pull request update"
+            : isChatReadAnswerMessage(message.id)
+              ? "to the agent, about chats you allowed"
+              : "to the agent, about the move"}
         </span>
         {message.text.length > 0 && !fold.folded ? (
           <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
