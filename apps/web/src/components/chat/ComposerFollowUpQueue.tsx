@@ -1,5 +1,6 @@
 import { renderPeerDestinations } from "./PeerDestination";
 import type { OrchestrationQueuedFollowUp } from "@threadlines/contracts";
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { ArrowUpIcon, CornerDownRightIcon, ListEndIcon, PencilIcon, XIcon } from "lucide-react";
 import { memo, type ReactNode } from "react";
@@ -255,7 +256,8 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
  * or answer) names who queued it and stays as it is: Stop cancels it. Another
  * thread's can still be sent or steered right away. An outside agent's names it
  * too and can be removed, but not edited: the words are its, not the user's. So
- * is the one Threadlines wrote for the agent after a move (`afterMove`).
+ * is one Threadlines wrote for the agent, after a move (`afterMove`) or once
+ * the user let it read chats.
  */
 function QueuedFollowUpLine({
   followUp,
@@ -295,8 +297,10 @@ function QueuedFollowUpLine({
   const senderProject = fromThread?.crossProject?.senderProjectTitle;
   const byAgent = isAgentOrigin(followUp);
   const afterMove = followUp.afterMove === true;
+  const readsAllowed = isChatReadAnswerMessage(followUp.messageId);
+  const byThreadlines = afterMove || readsAllowed;
   // Words that aren't the user's: removable at most, never edited.
-  const notUsers = byAgent || afterMove;
+  const notUsers = byAgent || byThreadlines;
   const canRemove = !byAgent || fromOutside !== undefined;
   const canSendNow = immediateMode !== null && onSendNow !== undefined;
   // A message to the original agent keeps the model selected at send time.
@@ -320,7 +324,7 @@ function QueuedFollowUpLine({
         .filter(Boolean)
         .join(" · ")
     : nameOf(followUp.participantId);
-  const queuedBy = afterMove
+  const queuedBy = byThreadlines
     ? " from Threadlines"
     : fromAgent
       ? ` from ${nameOf(fromAgent.participantId)} for ${nameOf(followUp.participantId)}`
@@ -340,9 +344,11 @@ function QueuedFollowUpLine({
         ? `${fromOutside.name} sent this from outside Threadlines. It sends when the current work finishes; Stop or Remove cancels it.`
         : afterMove
           ? "Threadlines wrote this for the agent about the move. It sends when the current work finishes; Remove cancels it."
-          : byAgent
-            ? "An agent queued this. It sends when the current work finishes; Stop cancels it."
-            : "Sends when the current work finishes.";
+          : readsAllowed
+            ? "Threadlines wrote this to tell the agent it can read the chats you allowed. It sends when the current work finishes; Remove cancels it."
+            : byAgent
+              ? "An agent queued this. It sends when the current work finishes; Stop cancels it."
+              : "Sends when the current work finishes.";
   return (
     <li
       className="flex min-w-0 items-center gap-2 text-xs"

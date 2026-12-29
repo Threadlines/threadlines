@@ -202,6 +202,16 @@ const makeCheckpointStore = Effect.gen(function* () {
     return yield* checkpoints.hashWorktreePaths(input);
   });
 
+  const unstageRevertedPaths: CheckpointStoreShape["unstageRevertedPaths"] = Effect.fn(
+    "unstageRevertedPaths",
+  )(function* (input) {
+    const checkpoints = yield* resolveCheckpoints(
+      "CheckpointStore.unstageRevertedPaths",
+      input.cwd,
+    );
+    if (checkpoints.unstageRevertedPaths) yield* checkpoints.unstageRevertedPaths(input);
+  });
+
   const restoreCheckpointPaths: CheckpointStoreShape["restoreCheckpointPaths"] = Effect.fn(
     "restoreCheckpointPaths",
   )(function* (input) {
@@ -257,6 +267,7 @@ const makeCheckpointStore = Effect.gen(function* () {
     diffCheckpointEntries,
     listCheckpointRenames,
     hashWorktreePaths,
+    unstageRevertedPaths,
     restoreCheckpointPaths,
     restoreCheckpointFileEdits,
     deleteCheckpointRefs,

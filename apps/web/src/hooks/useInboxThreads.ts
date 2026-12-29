@@ -24,6 +24,7 @@ import {
   fileInboxThreads,
   inboxThreadKey,
   isThreadDone,
+  isWaitingOnUserStatus,
   type FiledInboxThread,
   freshThreadDoneOverride,
   resolveDoneTimestamp,
@@ -421,6 +422,7 @@ function useDerivedInboxThreads(): InboxThreads {
           canMarkDone:
             thread.pinnedAt === null &&
             !leadThreadKeys.has(threadKey) &&
+            !isWaitingOnUserStatus(status) &&
             canMarkThreadDone(thread, { lastVisitedAt, now: nowIso }),
           doneAt: isDone ? resolveDoneTimestamp(thread, override) : null,
           seenAt,

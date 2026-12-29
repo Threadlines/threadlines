@@ -847,6 +847,8 @@ export const ServerResolvedBackgroundRun = Schema.Struct({
   port: Schema.NullOr(PositiveInt),
   pid: PositiveInt,
   command: TrimmedNonEmptyString,
+  /** The asked-for `commandHints` that started it, when it runs another command than theirs. */
+  startedByCommands: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   detail: TrimmedNonEmptyString,
   elapsed: Schema.optional(TrimmedNonEmptyString),
   statusLabel: TrimmedNonEmptyString,

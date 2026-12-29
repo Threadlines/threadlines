@@ -50,6 +50,8 @@ export const baseConfig = defineConfig({
       "apps/marketing/**/*.astro",
       "apps/web/public/mockServiceWorker.js",
       "apps/web/src/lib/vendor/qrcodegen.ts",
+      // The game guide shows these as its prompts made them, so they stay untouched.
+      "apps/marketing/public/games/**",
       // Playwright's own generated code, vendored verbatim. Reformatting it
       // would change 311KB of it and break the hash that proves it is theirs.
       "apps/desktop/src/preview/vendor/**",
@@ -70,6 +72,8 @@ export const baseConfig = defineConfig({
       "**/worker-configuration.d.ts",
       "apps/web/public/mockServiceWorker.js",
       "apps/web/src/lib/vendor/qrcodegen.ts",
+      // The game guide shows these as its prompts made them, so they stay untouched.
+      "apps/marketing/public/games/**",
       // Playwright's own generated code, vendored verbatim. Reformatting it
       // would change 311KB of it and break the hash that proves it is theirs.
       "apps/desktop/src/preview/vendor/**",

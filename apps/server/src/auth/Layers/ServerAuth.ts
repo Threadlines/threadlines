@@ -565,8 +565,16 @@ export const makeServerAuth = Effect.gen(function* () {
         )
       : Effect.void;
 
-  const issueWebSocketToken: ServerAuthShape["issueWebSocketToken"] = (session) =>
+  const issueWebSocketToken: ServerAuthShape["issueWebSocketToken"] = (session, seen) =>
     renewPairedDeviceSession(session).pipe(
+      // The desktop app gave no name over SSH once, and keeps those sign-ins.
+      Effect.andThen(
+        seen !== undefined &&
+          session.client.userAgent === undefined &&
+          isPairedDeviceSession(session)
+          ? sessions.describeClient(session.sessionId, seen)
+          : Effect.void,
+      ),
       Effect.andThen(sessions.issueWebSocketToken(session.sessionId)),
       Effect.mapError(
         (cause) =>

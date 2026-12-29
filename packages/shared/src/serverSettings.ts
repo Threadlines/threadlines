@@ -3,6 +3,8 @@ import {
   type AgentGitScope,
   type AgentInvitesMode,
   type AgentThreadsMode,
+  type ChatReadAccess,
+  DEFAULT_CHAT_READ_ACCESS,
   type ModelSelection,
   type NewWorktreeBaseSettings,
   type ProjectId,
@@ -315,6 +317,16 @@ export const agentInvitesMode = (settings: RoomsSettings): AgentInvitesMode =>
 export const agentThreadsMode = (
   settings: Pick<Partial<ServerSettings>, "agentThreads"> | null | undefined,
 ): AgentThreadsMode => settings?.agentThreads ?? "ask";
+
+/**
+ * Whether agents here may read chats outside their own project: the user's
+ * choice, never chosen meaning ask first (docs/design/reading-chats.md). Its
+ * own project's chats follow `agentThreadsMode`. A linked computer's agents
+ * go by their link instead.
+ */
+export const agentChatReadingMode = (
+  settings: Pick<Partial<ServerSettings>, "agentChatReading"> | null | undefined,
+): ChatReadAccess => settings?.agentChatReading ?? DEFAULT_CHAT_READ_ACCESS;
 
 /**
  * Whether a thread an agent starts or messages may work in another thread's

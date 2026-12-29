@@ -16,6 +16,7 @@ import {
   AuthSessionRepository,
   type AuthSessionRepositoryShape,
   CreateAuthSessionInput,
+  DescribeAuthSessionClientInput,
   GetAuthSessionByIdInput,
   ListActiveAuthSessionsInput,
   RevokeAuthSessionInput,
@@ -218,6 +219,17 @@ const makeAuthSessionRepository = Effect.gen(function* () {
       `,
   });
 
+  const describeClientRow = SqlSchema.void({
+    Request: DescribeAuthSessionClientInput,
+    execute: ({ sessionId, userAgent, deviceType, os, browser }) =>
+      sql`
+        UPDATE auth_sessions
+        SET client_user_agent = ${userAgent}, client_device_type = ${deviceType},
+          client_os = ${os}, client_browser = ${browser}
+        WHERE session_id = ${sessionId} AND client_user_agent IS NULL
+      `,
+  });
+
   const create: AuthSessionRepositoryShape["create"] = (input) =>
     createSessionRow(input).pipe(
       Effect.mapError(
@@ -306,6 +318,15 @@ const makeAuthSessionRepository = Effect.gen(function* () {
     setLastConnectedAt,
     extendExpiry,
     setClientName,
+    describeClient: (input) =>
+      describeClientRow(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "AuthSessionRepository.describeClient:query",
+            "AuthSessionRepository.describeClient:encodeRequest",
+          ),
+        ),
+      ),
   } satisfies AuthSessionRepositoryShape;
 });
 

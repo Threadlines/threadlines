@@ -32,6 +32,8 @@ export interface CursorSdkWorkerBootConfig {
 }
 
 export const CURSOR_SDK_WORKER_SOURCE = `// Threadlines Cursor SDK worker (managed Node ESM)
+import { AsyncLocalStorage } from "node:async_hooks";
+import NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs/promises";
 import * as NodeModule from "node:module";
@@ -247,6 +249,171 @@ const mergeSerializedErrors = (resultError, streamError) => {
     ...(mergedRateLimit ? { rateLimit: mergedRateLimit } : {}),
   };
 };
+
+// Commands an agent leaves running in the background (a dev server) outlive its turn, and the SDK
+// has no API to list or stop one. It does write a record of each, with its pid, in a folder it
+// shares with other chats and the Cursor app. So note here which chat started each process: a
+// record naming one of a chat's live processes is that chat's background command.
+const chatContext = new AsyncLocalStorage();
+const spawnProcess = NodeChildProcess.spawn;
+const processRunning = (child) => child.exitCode === null && child.signalCode === null;
+NodeChildProcess.spawn = function (...spawnArgs) {
+  const child = spawnProcess.apply(this, spawnArgs);
+  const state = chatContext.getStore();
+  const options = Array.isArray(spawnArgs[1]) ? spawnArgs[2] : spawnArgs[1];
+  // Off Windows the SDK gives every command a process group of its own.
+  const ownGroup = process.platform !== "win32" && options?.detached === true;
+  if (state && child.pid !== undefined && (ownGroup || process.platform === "win32")) {
+    const entry = { child, ownGroup, startedAt: Date.now(), taskId: null, stopRequested: false };
+    state.processes.set(child.pid, entry);
+    child.once("exit", () => {
+      state.processes.delete(child.pid);
+      if (entry.taskId !== null) {
+        emitEvent({
+          type: "background.ended",
+          sessionKey: state.sessionKey,
+          taskId: entry.taskId,
+          status:
+            entry.stopRequested || child.signalCode !== null
+              ? "stopped"
+              : child.exitCode === 0 ? "completed" : "failed",
+        });
+      }
+    });
+  }
+  return child;
+};
+NodeModule.syncBuiltinESMExports();
+
+const commandRecordsDir = (cwd) => NodePath.join(
+  process.env.CURSOR_DATA_DIR?.trim() || NodePath.join(NodeOS.homedir(), ".cursor"),
+  "projects",
+  cwd.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, ""),
+  "terminals",
+);
+
+const readStart = async (path, bytes) => {
+  const handle = await NodeFS.open(path, "r");
+  try {
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(bytes), 0, bytes, 0);
+    return buffer.toString("utf8", 0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+};
+
+// The folder keeps every past record, so each one's pid is read once.
+const commandRecordPids = new Map();
+const readCommandRecordPid = async (path) => {
+  const known = commandRecordPids.get(path);
+  if (known !== undefined) return known;
+  const pid = Number(/^---\\r?\\npid: (\\d+)\\r?\\n/.exec(await readStart(path, 64))?.[1]);
+  if (!Number.isSafeInteger(pid)) return undefined;
+  commandRecordPids.set(path, pid);
+  return pid;
+};
+
+const readCommandRecord = async (path) => {
+  const fields = {};
+  for (const line of (await readStart(path, 64 * 1024)).split(/\\r?\\n/).slice(1)) {
+    const field = /^(command|title|status|started_at): (.*)$/.exec(line);
+    if (!field) {
+      if (line === "---") break;
+      continue;
+    }
+    const value = field[2].trim();
+    try {
+      fields[field[1]] = value.startsWith('"') ? JSON.parse(value) : value;
+    } catch {
+      fields[field[1]] = value.replace(/^"|"$/g, "");
+    }
+  }
+  return fields;
+};
+
+const READ_RECORDS_AT_ONCE = 32;
+const findBackgroundCommands = async (state) => {
+  const unknown = () => [...state.processes.values()].some((entry) => entry.taskId === null);
+  if (!unknown()) return;
+  const dir = commandRecordsDir(state.cwd);
+  const names = (await NodeFS.readdir(dir)).filter((name) => /^\\d+\\.txt$/.test(name));
+  for (let index = 0; index < names.length && unknown(); index += READ_RECORDS_AT_ONCE) {
+    await Promise.all(names.slice(index, index + READ_RECORDS_AT_ONCE).map(async (name) => {
+      const path = NodePath.join(dir, name);
+      const entry = state.processes.get(await readCommandRecordPid(path).catch(() => undefined));
+      if (!entry || entry.taskId !== null) return;
+      const record = await readCommandRecord(path).catch(() => ({}));
+      // An old record can name a pid the system has since given to this chat.
+      const sameStart = Date.parse(record.started_at) >= entry.startedAt - 5_000;
+      if (!record.command || record.status !== "running" || !sameStart) return;
+      if (entry.taskId !== null || !processRunning(entry.child)) return;
+      entry.taskId = NodeCrypto.randomUUID();
+      const call = [...state.shellCalls].reverse().find(([, command]) => command === record.command);
+      if (call) state.shellCalls.delete(call[0]);
+      emitEvent({
+        type: "background.started",
+        sessionKey: state.sessionKey,
+        taskId: entry.taskId,
+        command: record.command,
+        ...(record.title ? { title: record.title } : {}),
+        ...(call ? { toolCallId: call[0] } : {}),
+      });
+    }));
+  }
+};
+
+/** Resolves once every command recorded so far is reported. Never rejects. */
+const noticeBackgroundCommands = (state) => {
+  state.commandScan = state.commandScan.then(() => findBackgroundCommands(state)).catch(() => {});
+  return state.commandScan;
+};
+
+const noteToolUpdate = (state, update) => {
+  const toolCall = update?.toolCall;
+  if (update?.type === "tool-call-started" && toolCall?.type === "shell" && typeof toolCall.args?.command === "string") {
+    state.shellCalls.set(update.callId, toolCall.args.command);
+  }
+  // A subagent's own steps arrive inside its task's updates.
+  if (update?.type === "tool-call-completed" || update?.type === "tool-call-delta") {
+    void noticeBackgroundCommands(state);
+  }
+};
+
+const signalCommand = (entry, signal) => {
+  const { child, ownGroup } = entry;
+  try {
+    if (process.platform === "win32") {
+      spawnProcess("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true })
+        .on("error", () => child.kill())
+        .on("exit", (code) => { if (code !== 0) child.kill(); });
+    } else if (ownGroup) {
+      process.kill(-child.pid, signal);
+    }
+    return true;
+  } catch {
+    return false; // Nothing in the group is left.
+  }
+};
+
+const STOP_COMMAND_GRACE_MS = 3_000;
+const stopCommand = (entry) => {
+  entry.stopRequested = true;
+  signalCommand(entry, "SIGTERM");
+  if (process.platform === "win32") return;
+  // The shell can be gone before what it started. Once the group is empty its number is free again.
+  const deadline = Date.now() + STOP_COMMAND_GRACE_MS;
+  const watch = setInterval(() => {
+    const left = signalCommand(entry, 0);
+    if (left && Date.now() < deadline) return;
+    clearInterval(watch);
+    if (left) signalCommand(entry, "SIGKILL");
+  }, 100);
+};
+
+// The SDK ends its agents' commands when the process exits, which a bare signal skips.
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+  process.on(signal, () => process.exit(1));
+}
 
 const readUseHttp1FromCliConfig = async () => {
   try {
@@ -822,6 +989,38 @@ const buildStableAgentOptions = ({
 });
 
 const sessions = new Map();
+const makeSession = (params, agent, events) => ({
+  sessionKey: params.sessionKey,
+  cwd: params.cwd,
+  agent,
+  agentId: agent.agentId,
+  events,
+  activeRun: null,
+  /** The send that has not become a run yet. */
+  starting: null,
+  /** Settles once the last start is running, failed, or stopped for good. */
+  lastStart: Promise.resolve(),
+  processes: new Map(),
+  shellCalls: new Map(),
+  commandScan: Promise.resolve(),
+});
+
+/** Gives up before the caller does, so nothing happens to the chat after it was told of a failure. */
+const waitForLastStart = async (state, waitMs) => {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(
+      new Error("Grok Build is still ending the message you stopped. Try again in a moment."),
+      { code: "start_pending" },
+    )), waitMs);
+  });
+  try {
+    await Promise.race([state?.lastStart, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 const activeLogins = new Map();
 
 const makeConnectionListener = (sessionKey) => (state) => {
@@ -861,6 +1060,7 @@ const attachRunLifecycle = (sessionKey, sessionState, run, turn) => {
     try {
       const result = await run.wait();
       await streamTask;
+      await noticeBackgroundCommands(sessionState);
       const mergedError =
         result.status === "error"
           ? mergeSerializedErrors(result.error, streamError)
@@ -895,6 +1095,7 @@ const attachRunLifecycle = (sessionKey, sessionState, run, turn) => {
       if (sessionState.activeRun === run) {
         sessionState.events.finish();
         sessionState.activeRun = null;
+        sessionState.shellCalls.clear();
       }
     }
   })();
@@ -1099,8 +1300,8 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
         onConnectionStateChange: makeConnectionListener(params.sessionKey),
       }, events);
       const agent = await platform.createAgent(opts);
-      sessions.set(params.sessionKey, { agent, agentId: agent.agentId, events, activeRun: null });
-      return { agentId: agent.agentId };
+      sessions.set(params.sessionKey, makeSession(params, agent, events));
+      return { agentId: agent.agentId, sdkVersion: bootConfig.sdkVersion };
     }
 
     case "agent.resume": {
@@ -1123,8 +1324,8 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       }, events);
       try {
         const agent = await platform.resumeAgent(params.agentId, opts);
-        sessions.set(params.sessionKey, { agent, agentId: agent.agentId, events, activeRun: null });
-        return { resumed: true, agentId: agent.agentId };
+        sessions.set(params.sessionKey, makeSession(params, agent, events));
+        return { resumed: true, agentId: agent.agentId, sdkVersion: bootConfig.sdkVersion };
       } catch (err) {
         if (err instanceof sdk.AgentNotFoundError || err?.code === "agent_not_found") {
           return { resumed: false };
@@ -1143,21 +1344,59 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
           ? { text: params.text, images: params.images }
           : params.text;
       const turn = state.events.begin();
-      try {
-        const run = await state.agent.send(message, {
+      const start = { cancelled: false, cancel: () => {} };
+      const cancelled = new Promise((resolve) => {
+        start.cancel = () => {
+          start.cancelled = true;
+          resolve();
+        };
+      });
+      state.starting = start;
+      // The SDK can't cut a start short, and a message sent before it ends can share its run. So a
+      // stopped start ends here at once, and the next one waits until the SDK is done with it.
+      const previousStart = state.lastStart;
+      const started = (async () => {
+        await previousStart;
+        if (start.cancelled) return undefined;
+        return await chatContext.run(state, () => state.agent.send(message, {
           ...(params.model ? { model: params.model } : {}),
           ...(params.mode ? { mode: params.mode } : {}),
           ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
           ...(params.force ? { local: { force: true } } : {}),
-          onDelta: ({ update }) => turn.publish({ type: "run.delta", update }),
-        });
+          onDelta: ({ update }) => {
+            noteToolUpdate(state, update);
+            turn.publish({ type: "run.delta", update });
+          },
+        }));
+      })();
+      state.lastStart = started
+        .then(async (run) => {
+          if (!run || !start.cancelled) return;
+          await run.cancel().catch(() => {});
+          await run.wait();
+        })
+        .catch(() => {});
+      try {
+        const run = await Promise.race([started, cancelled]);
+        if (!run) {
+          throw Object.assign(new Error("Stopped before it started."), { code: "start_cancelled" });
+        }
         // Publish early events in order after the run id reaches the adapter.
         onAfterResponse(() => attachRunLifecycle(params.sessionKey, state, run, turn));
         return { runId: run.id, ...(run.requestId ? { requestId: run.requestId } : {}) };
       } catch (error) {
         state.events.finish();
         throw error;
+      } finally {
+        state.starting = null;
       }
+    }
+
+    case "agent.background.stop": {
+      const processes = [...(sessions.get(params.sessionKey)?.processes.values() ?? [])];
+      const entry = processes.find((candidate) => candidate.taskId === params.taskId);
+      if (entry) stopCommand(entry);
+      return { stopping: entry !== undefined };
     }
 
     case "agent.elicitation.respond": {
@@ -1197,6 +1436,10 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       const state = sessions.get(params.sessionKey);
       const run = state?.activeRun;
       state?.events.finish();
+      if (state?.starting) {
+        state.starting.cancel();
+        return { cancelled: true };
+      }
       if (!run) return { cancelled: false };
       await run.cancel();
       return { cancelled: true };
@@ -1207,6 +1450,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       if (!state) {
         throw new sdk.AgentNotFoundError("Session is not active in worker: " + params.sessionKey);
       }
+      await waitForLastStart(state, params.startWaitMs);
       const turn = state.events.begin();
       const run = await state.agent.summarize().catch((error) => {
         state.events.finish();
@@ -1217,6 +1461,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
     }
 
     case "agent.rewind": {
+      await waitForLastStart(sessions.get(params.sessionKey), params.startWaitMs);
       const agentDoc = await wrappedStore.agents.get({ agentId: params.agentId });
       if (!agentDoc) return { rolledBack: false };
       const allRuns = [];
@@ -1260,6 +1505,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       if (!state) return { closed: false };
       sessions.delete(params.sessionKey);
       state.events.finish();
+      state.starting?.cancel();
       try {
         if (state.activeRun) {
           await state.activeRun.cancel().catch(() => {});
@@ -1424,12 +1670,13 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
     case "shutdown": {
       for (const controller of activeLogins.values()) controller.abort();
       activeLogins.clear();
-      await releaseAllPrewarms();
+      // First, since this process gets little time and closing an agent ends its background commands.
       for (const state of sessions.values()) {
         state.events.finish();
         try { state.agent.close(); } catch {}
       }
       sessions.clear();
+      await releaseAllPrewarms();
       await sdk.Agent.disposeLocalStores().catch(() => {});
       return { ok: true };
     }

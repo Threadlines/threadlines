@@ -18,6 +18,7 @@
 import { PullRequestObservations } from "../pullRequest/PullRequestObservations.ts";
 import { stageOpenCodePeerSend } from "./openCodePeerMessages.ts";
 import {
+  agentChatReadingMode,
   agentInvitesMode,
   agentThreadsMode,
   agentThreadsShareWorktrees,
@@ -40,6 +41,7 @@ import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   ALERT_ASSISTANTS_TOOL_NAME,
+  CHAT_READ_TOOL_NAMES,
   CHOICE_TOOL_NAME,
   THREAD_ACTION_TOOL_NAMES,
   GUIDE_TOOL_NAME,
@@ -62,6 +64,7 @@ import { ComputerLinks } from "../links/ComputerLinks.ts";
 import { OutsideAgentSignIn } from "../outsideAgents/OutsideAgentSignIn.ts";
 import { ComputerLinkRepository, isUsableLink } from "../links/ComputerLinkRepository.ts";
 import { makeThreadToolLinks } from "../links/threadToolLinks.ts";
+import { ChatFinder } from "../chatReads/ChatFinder.ts";
 import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
 import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
 import { MoveQueue } from "../moves/MoveQueue.ts";
@@ -112,7 +115,7 @@ import { AssistantAlerts } from "../assistants/AssistantAlerts.ts";
 import { makeScheduleToolHandlers } from "./scheduleToolHandlers.ts";
 import { ScheduleToolkit } from "./scheduleTools.ts";
 import { makeThreadToolHandlers } from "./threadToolHandlers.ts";
-import { type PeerSendResult, ThreadToolkit } from "./threadTools.ts";
+import { type PeerSendResult, type ThreadSearchResult, ThreadToolkit } from "./threadTools.ts";
 import { requestService } from "./requestService.ts";
 
 /** Every tool the endpoint serves. */
@@ -154,6 +157,9 @@ const ROOM_TOOL_REACH = {
   thread_agents: "project",
   thread_start: "changes",
   thread_list: "project",
+  // Both also reach other projects and computers, as far as the user allows:
+  // the handlers keep the limit on every chat they find.
+  thread_search: "project",
   thread_read: "project",
   thread_send: "changes",
   thread_peer_send: "changes",
@@ -220,7 +226,8 @@ export function roomInstructionsFor(
   if (SCHEDULE_TOOL_NAMES.some((tool) => listed.has(tool)) || listed.has(SCHEDULED_RUN_TOOL_NAME)) {
     groups.push("scheduled tasks");
   }
-  if (THREAD_TOOL_NAMES.some((tool) => listed.has(tool))) groups.push("child threads");
+  if (listed.has("thread_search")) groups.push("finding and reading the user's other chats");
+  if (listed.has("thread_start")) groups.push("child threads");
   if (THREAD_ACTION_TOOL_NAMES.some((tool) => listed.has(tool)))
     groups.push("archive, restore and delete requests");
   if (INVITE_TOOL_NAMES.some((tool) => listed.has(tool))) groups.push("agent invites");
@@ -282,16 +289,22 @@ const makeRoomListingResolver = Effect.gen(function* () {
     // Hide tools whose environment prerequisites are absent so sessions do not
     // carry schemas they cannot use; ProviderCommandReactor restarts with
     // resume when any of these becomes available later.
-    const hasLinkedComputers =
-      scope.side === undefined &&
-      !threadsOff &&
-      scope.roomTools.has("thread_move") &&
-      Option.isSome(linkRepo)
+    const readingOff = Option.match(currentSettings, {
+      onNone: () => true,
+      onSome: (current) => agentChatReadingMode(current) === "off",
+    });
+    const linkedComputers =
+      scope.side === undefined && Option.isSome(linkRepo)
         ? yield* linkRepo.value.list.pipe(
             Effect.map((rows) => rows.some(isUsableLink)),
             Effect.orElseSucceed(() => true),
           )
-        : true;
+        : undefined;
+    const hasLinkedComputers =
+      threadsOff || !scope.roomTools.has("thread_move") || (linkedComputers ?? true);
+    // Its own project's chats, any other here, or a linked computer's: the
+    // calls themselves check which.
+    const readsChats = !threadsOff || !readingOff || linkedComputers === true;
     const hasAssistantReceivers =
       scope.side === undefined &&
       scope.roomTools.has(ALERT_ASSISTANTS_TOOL_NAME) &&
@@ -335,8 +348,11 @@ const makeRoomListingResolver = Effect.gen(function* () {
         continue;
       }
       if (invitesOff && (INVITE_TOOL_NAMES as ReadonlyArray<string>).includes(tool)) continue;
+      const readTool = CHAT_READ_TOOL_NAMES.some((name) => name === tool);
+      if (readTool && !readsChats) continue;
       if (
         threadsOff &&
+        !readTool &&
         ((SCHEDULE_TOOL_NAMES as ReadonlyArray<string>).includes(tool) ||
           (THREAD_TOOL_NAMES as ReadonlyArray<string>).includes(tool))
       ) {
@@ -357,6 +373,7 @@ const makeRoomListingResolver = Effect.gen(function* () {
       inRoom: !soloThread,
       invitesOn: !invitesOff,
       threadsOn: !threadsOff,
+      readsChats,
       hasLinkedComputers,
       hasAssistantReceivers,
       hasProjectNotes,
@@ -521,6 +538,8 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks);
     // Moving a thread to a linked computer, when this server has links (Part 3b).
     const moveQueue = yield* Effect.serviceOption(MoveQueue);
+    // Finding and reading any chat, when this server can.
+    const chatFinder = yield* Effect.serviceOption(ChatFinder);
     // The user's default for new threads: the last reasoning an agent-made thread follows.
     const userDefaultModel = settings.getSettings.pipe(
       Effect.map((current) => current.newThreadModelSelection),
@@ -569,6 +588,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
         ? { scheduleAnswerWaiting: scheduledTasks.value.waitingThreadIds }
         : {}),
       ...(Option.isSome(moveQueue) ? { moves: { queue: moveQueue.value.queue } } : {}),
+      ...(Option.isSome(chatFinder) ? { chats: chatFinder.value } : {}),
     });
     const scheduleHandlers = makeScheduleToolHandlers({
       scheduledTasks: Option.getOrUndefined(scheduledTasks),
@@ -800,6 +820,12 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
             : refusedAs(outsideLimitDetail(limit));
         }),
       );
+    const searchRefused = (detail: string): ThreadSearchResult => ({
+      outcome: "refused",
+      detail,
+      chats: [],
+      computers: [],
+    });
     return {
       setup_status: () =>
         own("setup_status", (scope) =>
@@ -834,6 +860,14 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
           "thread_list",
           (scope) => threadHandlers.thread_list(scope, input),
           (detail) => ({ outcome: "refused", detail, threads: [] }),
+        ),
+      thread_search: (input) =>
+        projectRead(
+          "thread_search",
+          // Its words go to linked computers and onto the user's card.
+          (scope) =>
+            unlessWatched(input, () => threadHandlers.thread_search(scope, input), searchRefused),
+          searchRefused,
         ),
       thread_read: (input) =>
         projectRead(

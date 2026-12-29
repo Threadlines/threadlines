@@ -1,5 +1,7 @@
 import { create } from "zustand";
 
+import type { EnvironmentArchivedThread } from "./lib/threadSearchReactQuery";
+
 export interface CommandPaletteThreadSearchRequest {
   /** Display name of the sidebar project the search is scoped to. */
   projectName: string;
@@ -7,10 +9,15 @@ export interface CommandPaletteThreadSearchRequest {
   memberProjectKeys: readonly string[];
 }
 
-type CommandPaletteOpenIntent = {
-  kind: "search-threads";
-  requestId: number;
-} & CommandPaletteThreadSearchRequest;
+/** What the archive's reader needs to show a chat. */
+export type ArchivedThreadTarget = Pick<
+  EnvironmentArchivedThread,
+  "environmentId" | "threadId" | "title" | "branch" | "message"
+>;
+
+type CommandPaletteOpenIntent =
+  | ({ kind: "search-threads"; requestId: number } & CommandPaletteThreadSearchRequest)
+  | { kind: "read-archived"; requestId: number; thread: ArchivedThreadTarget };
 
 interface CommandPaletteStore {
   open: boolean;
@@ -28,6 +35,8 @@ interface CommandPaletteStore {
   closeIfGeneration: (generation: number) => void;
   toggleOpen: () => void;
   openThreadSearch: (request: CommandPaletteThreadSearchRequest) => void;
+  /** Opens straight on an archived chat, read-only. */
+  openArchivedChat: (thread: ArchivedThreadTarget) => void;
   clearOpenIntent: () => void;
 }
 
@@ -62,6 +71,16 @@ export const useCommandPaletteStore = create<CommandPaletteStore>((set) => ({
         requestId: (state.openIntent?.requestId ?? 0) + 1,
         projectName: request.projectName,
         memberProjectKeys: request.memberProjectKeys,
+      },
+    })),
+  openArchivedChat: (thread) =>
+    set((state) => ({
+      open: true,
+      ...(state.open ? {} : { openGeneration: state.openGeneration + 1 }),
+      openIntent: {
+        kind: "read-archived",
+        requestId: (state.openIntent?.requestId ?? 0) + 1,
+        thread,
       },
     })),
   clearOpenIntent: () => set({ openIntent: null }),

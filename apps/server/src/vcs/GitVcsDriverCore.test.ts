@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { setTimeout as sleepRealTime } from "node:timers/promises";
 
@@ -72,6 +73,9 @@ const removeTempDirectoryWithRetry = (
             ),
       ),
     );
+
+// Put the directory itself past Windows MAX_PATH, even under a short temp root.
+const deepNote = `${"nested/".repeat(38)}draft.txt`;
 
 const writeTextFile = (
   cwd: string,
@@ -567,6 +571,17 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         );
         assert.isFalse(clean?.unrelatedHistory);
         assert.isFalse(messy?.unrelatedHistory);
+
+        // A single untracked draft must keep both manual and automatic cleanup from
+        // treating the worktree as clean.
+        yield* git(cwd, ["config", "core.longpaths", "false"]);
+        yield* writeTextFile(cleanPath, deepNote, "only copy\n");
+        const updated = yield* driver.listWorktreeStatuses({ cwd });
+        assert.strictEqual(
+          updated.worktrees.find((entry) => entry.refName === "clean-branch")?.changedFileCount,
+          1,
+        );
+        assert.isFalse(yield* driver.isWorktreeCleanIncludingIgnored!({ cwd, path: cleanPath }));
       }),
     );
 
@@ -960,6 +975,27 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("keeps UTF-8 paths and line counts when staging a Git-quoted file", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["config", "core.quotePath", "true"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const path = "docs/résumé draft.md";
+        yield* writeTextFile(cwd, path, "one\ntwo\n");
+
+        const before = yield* driver.statusDetails(cwd);
+        const paths = before.workingTree.files.map((file) => file.path);
+        assert.deepStrictEqual(paths, [path]);
+        assert.equal(before.workingTree.files[0]?.unstagedInsertions, 2);
+
+        yield* driver.stageChanges({ cwd, filePaths: paths });
+        const after = yield* driver.statusDetails(cwd);
+        assert.equal(after.workingTree.files[0]?.path, path);
+        assert.equal(after.workingTree.files[0]?.stagedInsertions, 2);
+      }),
+    );
+
     (process.platform === "win32" ? it.effect.skip : it.effect)(
       "decodes Git-quoted working tree paths with escaped control characters",
       () =>
@@ -1152,6 +1188,72 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect("knows a repository opened through a link as the one its worktrees share", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const repo = pathService.join(yield* makeTmpDir(), "repo");
+        yield* fileSystem.makeDirectory(repo);
+        const { initialBranch } = yield* initRepoWithCommit(repo);
+        yield* writeTextFile(repo, "packages/app/index.txt", "app\n");
+        const worktree = pathService.join(yield* makeTmpDir(), "linked");
+        yield* git(repo, ["worktree", "add", "-b", "linked", worktree]);
+        const links = yield* makeTmpDir();
+        const cwd = pathService.join(links, "repo-link");
+        const subfolder = pathService.join(links, "app-link");
+        // A junction on Windows, which any user can make; a symlink elsewhere.
+        symlinkSync(repo, cwd, "junction");
+        symlinkSync(pathService.join(repo, "packages", "app"), subfolder, "junction");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        // No remote yet, so no background fetch can refresh the list instead.
+        for (const [root, refName] of [
+          [cwd, "seen-from-repo-link"],
+          [subfolder, "seen-from-app-link"],
+        ] as const) {
+          const branches = driver
+            .listRefs({ cwd: root })
+            .pipe(Effect.map(({ refs }) => refs.map(({ name }) => name)));
+          assert.include(yield* branches, initialBranch);
+          yield* driver.createRef({ cwd: worktree, refName });
+          assert.include(yield* branches, refName);
+        }
+
+        let holding = 0;
+        let mostHolding = 0;
+        const hold = Effect.promise(async () => {
+          mostHolding = Math.max(mostHolding, ++holding);
+          await sleepRealTime(200);
+          holding--;
+        });
+        yield* Effect.forEach(
+          [cwd, subfolder, worktree],
+          (root) => driver.withWorktreeMutationPermit!(root, hold),
+          { concurrency: "unbounded" },
+        );
+        assert.equal(mostHolding, 1);
+
+        const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(repo, ["remote", "add", "origin", remote]);
+        yield* git(repo, ["push", "-u", "origin", initialBranch]);
+        yield* git(worktree, ["push", "-u", "origin", "linked"]);
+        let fetches = 0;
+        const tracer = Tracer.make({
+          span: (options) => {
+            if (options.name === "GitVcsDriver.fetchRemoteForStatus") fetches++;
+            return new Tracer.NativeSpan(options);
+          },
+        });
+        yield* Effect.forEach(
+          [cwd, subfolder, worktree],
+          (root) => driver.statusDetailsRemote(root),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.withTracer(tracer));
+        assert.equal(fetches, 1);
+      }),
+    );
+
     it.effect("rechecks missing owners after 30 minutes but excludes siblings for four hours", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -1292,6 +1394,7 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           yield* git(olderLive, ["push", "-u", "origin", "feature/older-live"]);
 
           let firstDeadWorktree = "";
+          const deadBranches: string[] = [];
           for (let index = 1; index <= 28; index += 1) {
             const branch = `merged/dead-${String(index).padStart(2, "0")}`;
             const wtDir = pathService.join(
@@ -1300,12 +1403,12 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
             );
             if (index === 1) firstDeadWorktree = wtDir;
             yield* git(cwd, ["worktree", "add", "--no-checkout", "-b", branch, wtDir]);
-            yield* git(cwd, ["config", `branch.${branch}.remote`, "origin"]);
-            yield* git(cwd, ["config", `branch.${branch}.merge`, `refs/heads/${branch}`]);
-            // Create the stale local remote-tracking ref so `@{upstream}` resolves
-            // just like a branch pushed earlier and later deleted on the remote.
-            yield* git(cwd, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
+            deadBranches.push(branch);
           }
+          // Push them, then delete them on the remote itself, so the stale local
+          // remote-tracking refs stay and `@{upstream}` still resolves.
+          yield* git(cwd, ["push", "-u", "origin", ...deadBranches]);
+          yield* git(remote, ["branch", "-D", ...deadBranches]);
 
           // Ensure liveSibling has a strictly newer HEAD mtime than the dead worktrees.
           yield* Effect.promise(() => sleepRealTime(20));
@@ -1415,18 +1518,15 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           yield* git(cwd, ["push", "-u", "origin", initialBranch]);
 
           const worktrees: string[] = [cwd];
-          const pushSpecs: string[] = [];
+          const branches: string[] = [];
           for (let index = 1; index <= 29; index += 1) {
             const branch = `active/wt-${String(index).padStart(2, "0")}`;
             const wtDir = pathService.join(worktreeParent, `wt-${String(index).padStart(2, "0")}`);
             yield* git(cwd, ["worktree", "add", "--no-checkout", "-b", branch, wtDir]);
-            yield* git(cwd, ["config", `branch.${branch}.remote`, "origin"]);
-            yield* git(cwd, ["config", `branch.${branch}.merge`, `refs/heads/${branch}`]);
-            yield* git(cwd, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
-            pushSpecs.push(`HEAD:${branch}`);
+            branches.push(branch);
             worktrees.push(wtDir);
           }
-          yield* git(cwd, ["push", "origin", ...pushSpecs]);
+          yield* git(cwd, ["push", "-u", "origin", ...branches]);
 
           let fetches = 0;
           let lsRemotes = 0;
@@ -1535,6 +1635,8 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           assert.equal(fetches - fetchesBeforeSharedUnicode, 1);
           assert.equal(lsRemotes - lsRemotesBeforeUnicode, 1);
         }),
+      // Over a minute on Windows even with the machine to itself.
+      240_000,
     );
 
     it.effect("force-refreshes remote refs even while the background fetch cache is warm", () =>
@@ -2686,6 +2788,53 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         assert.deepStrictEqual(unstaged.unstagedPaths, ["a.txt"]);
         assert.equal(yield* git(cwd, ["diff", "--cached", "--name-only"]), "");
         assert.include(yield* git(cwd, ["status", "--porcelain"]), "?? a.txt");
+      }),
+    );
+
+    it.effect("handles edits after a staged rename without staging a replacement", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const selection = { cwd, filePaths: ["notes.md"] };
+        yield* git(cwd, ["mv", "README.md", "notes.md"]);
+
+        yield* writeTextFile(cwd, "notes.md", "# test\none\n");
+        yield* driver.stageChanges(selection);
+        yield* writeTextFile(cwd, "notes.md", "# test\ntwo\n");
+        yield* driver.discardChanges({ ...selection, scope: "unstaged" });
+        assert.equal(yield* git(cwd, ["diff"]), "");
+        assert.equal(yield* git(cwd, ["show", ":notes.md"]), "# test\none");
+
+        yield* writeTextFile(cwd, "README.md", "unrelated\n");
+        yield* writeTextFile(cwd, "notes.md", "# test\nkeep\n");
+        yield* driver.stageChanges(selection);
+        assert.equal(yield* git(cwd, ["show", ":notes.md"]), "# test\nkeep");
+        assert.equal(yield* git(cwd, ["ls-files", "README.md"]), "");
+
+        yield* driver.unstageChanges(selection);
+        assert.equal(yield* git(cwd, ["diff", "--cached", "--name-only"]), "");
+        assert.include(yield* git(cwd, ["diff", "README.md"]), "+unrelated");
+      }),
+    );
+
+    it.effect("leaves the source of a copy alone when discarding and unstaging the copy", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(cwd, ["config", "status.renames", "copies"]);
+        yield* writeTextFile(cwd, "copy.md", "# test\n");
+        yield* writeTextFile(cwd, "README.md", "staged\n");
+        yield* git(cwd, ["add", "."]);
+        yield* writeTextFile(cwd, "README.md", "draft\n");
+        yield* writeTextFile(cwd, "copy.md", "edit\n");
+        assert.include(yield* git(cwd, ["status", "--porcelain"]), "CM README.md -> copy.md");
+        const selection = { cwd, filePaths: ["copy.md"] };
+        yield* driver.discardChanges({ ...selection, scope: "unstaged" });
+        yield* driver.unstageChanges(selection);
+        assert.equal(yield* git(cwd, ["show", ":README.md"]), "staged");
+        assert.include(yield* git(cwd, ["diff"]), "+draft");
       }),
     );
 
@@ -3909,8 +4058,11 @@ it.live.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       yield* removePinned(worktreePath);
       assert.equal(yield* fileSystem.exists(worktreePath), true);
 
+      // The retry finds the same folder even when asked for it through a link.
+      const link = pathService.join(yield* makeTmpDir(), "link");
+      symlinkSync(pathService.dirname(worktreePath), link, "junction");
       yield* fileSystem.chmod(pinnedDirectory, 0o755);
-      yield* driver.removeWorktree({ cwd, path: worktreePath, force: true });
+      yield* driver.removeWorktree({ cwd, path: pathService.join(link, "stuck"), force: true });
       assert.equal(yield* fileSystem.exists(worktreePath), false);
 
       // Something else moved in at that path after the failure: a retry must
@@ -4402,6 +4554,7 @@ it.effect(
       const fileSystem = yield* FileSystem.FileSystem;
       const repoDir = yield* makeTmpDir("git-vcs-snapshot-repo-");
       const { initialBranch } = yield* initRepoWithCommit(repoDir);
+      yield* git(repoDir, ["config", "core.longpaths", "false"]);
       yield* writeTextFile(repoDir, ".gitignore", ".env\n");
       yield* writeTextFile(repoDir, ".worktreeinclude", ".env\n");
       yield* writeTextFile(repoDir, "tracked.txt", "version-A\n");
@@ -4427,6 +4580,7 @@ it.effect(
       // Delete a tracked file, add a binary untracked file, and add a plain untracked file.
       yield* fileSystem.remove(pathService.join(wtPath, "to-delete.txt"));
       yield* writeTextFile(wtPath, "notes/new.txt", "brand new note\n");
+      yield* writeTextFile(wtPath, deepNote, "unsaved draft\n");
       const binaryBytes = new Uint8Array([0, 1, 2, 255, 254, 128, 0, 42]);
       yield* fileSystem.writeFile(pathService.join(wtPath, "asset.bin"), binaryBytes);
 
@@ -4452,6 +4606,7 @@ it.effect(
         snapshot.commitSha,
       ]);
       assert.notInclude(snapshotTreeFiles, ".env");
+      assert.include(snapshotTreeFiles, deepNote);
 
       // Pull-recovery ref under refs/threadlines/recovery/worktree/... must NEVER be deletable as a snapshot.
       const headSha = yield* git(repoDir, ["rev-parse", "HEAD"]);
@@ -4485,6 +4640,10 @@ it.effect(
       assert.strictEqual(
         yield* fileSystem.readFileString(pathService.join(restoredPath, "notes/new.txt")),
         "brand new note\n",
+      );
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(restoredPath, deepNote)),
+        "unsaved draft\n",
       );
       const restoredBinary = yield* fileSystem.readFile(
         pathService.join(restoredPath, "asset.bin"),

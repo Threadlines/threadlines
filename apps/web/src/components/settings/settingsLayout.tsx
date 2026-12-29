@@ -391,14 +391,17 @@ export function SettingsPageContainer({
   children,
   wide = false,
   className,
+  placeScopeClick,
 }: {
   children: ReactNode;
   wide?: boolean;
   className?: string;
+  placeScopeClick?: string;
 }) {
   return (
     <div
       {...glassPage.content}
+      data-place-scope-click={placeScopeClick}
       className="page-gutters flex-1 overflow-y-auto pt-5 pb-8 [--side-gutter:--spacing(4)] sm:pt-8 sm:pb-12 sm:[--side-gutter:--spacing(8)]"
     >
       <div

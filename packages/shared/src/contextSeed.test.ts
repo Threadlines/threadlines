@@ -15,6 +15,7 @@ import {
   splitSeedEntriesByBudget,
 } from "./contextSeed.ts";
 import { agentTextsAt, findAgentTexts } from "./agentTexts.ts";
+import { chatReadAnswerMessageId } from "./chatReads.ts";
 import { messageAuthor, transcriptAuthor } from "./messageAuthor.ts";
 
 const CODEX = ProviderDriverKind.make("codex");
@@ -107,6 +108,11 @@ describe("what Threadlines wrote, in a history", () => {
   it.each([
     ["about a move", { afterMove: true as const }, "Threadlines"],
     ["to continue after a restart", { trigger: "serverRestart" as const }, "Threadlines"],
+    [
+      "that the user let it read chats",
+      { id: chatReadAnswerMessageId("env-mac:request-1") },
+      "Threadlines",
+    ],
     [
       "to continue on the account it switched to",
       {

@@ -39,7 +39,7 @@ export function trackGuidePlay(guide: string): void {
 
 export function trackGuideDownload(
   guide: string,
-  placement: "header" | "end" | "nav" | "footer",
+  placement: "header" | "body" | "end" | "nav" | "footer",
 ): void {
   ensureAnalyticsQueue();
   track("Click guide download", { guide, placement });

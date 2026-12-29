@@ -5,6 +5,8 @@ import type {
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
+
 import type { ChatMessage, SessionPhase } from "../types";
 
 export const SUGGESTION_SETTINGS = {
@@ -95,6 +97,7 @@ export function deriveLatestPromptSuggestion(
 
 export type RoomSuggestionMessage = Pick<
   ChatMessage,
+  | "id"
   | "role"
   | "turnId"
   | "participantId"
@@ -114,6 +117,7 @@ export type RoomSuggestionMessage = Pick<
 function isPersonSuggestionMessage(
   message: Pick<
     RoomSuggestionMessage,
+    | "id"
     | "fromAgent"
     | "fromThread"
     | "fromOutside"
@@ -129,6 +133,7 @@ function isPersonSuggestionMessage(
     message.fromOutside === undefined &&
     message.pullRequestWatch !== true &&
     message.afterMove !== true &&
+    !isChatReadAnswerMessage(message.id) &&
     message.trigger === undefined &&
     message.requestKind === undefined
   );

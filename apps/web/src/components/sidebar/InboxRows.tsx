@@ -110,7 +110,7 @@ import {
 import { describedAwaitedTasks, formatBackgroundWaitWord } from "../../sessionShellLogic";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
-const ROW_ITEM_CLASS_NAME = "group/thread-row relative w-full";
+export const ROW_ITEM_CLASS_NAME = "group/thread-row relative w-full";
 
 /** The left edge of a title after its project's mark (see TurnRowLines). */
 const ROW_INDENT_CLASS_NAME = "pl-[34px]";

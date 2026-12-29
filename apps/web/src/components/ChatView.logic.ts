@@ -42,7 +42,6 @@ import {
 } from "@threadlines/shared/queuedFollowUps";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { isFilesystemPathWithin } from "@threadlines/shared/path";
-import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
 import { turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
 import type { DesktopCapturedScreenshot } from "@threadlines/contracts";
@@ -478,7 +477,11 @@ export interface DetectedBackgroundRunState {
   urls: ReadonlyArray<string>;
   pids?: ReadonlyArray<number> | undefined;
   command?: string | null | undefined;
+  /** The agent's commands that started it: `npm run dev` for the `node server.mjs` it runs. */
+  startedByCommands?: ReadonlyArray<string> | undefined;
 }
+
+type DetectedRunCommands = Pick<DetectedBackgroundRunState, "command" | "startedByCommands">;
 
 function stripOuterCommandQuotes(command: string): string {
   const trimmed = command.trim();
@@ -708,12 +711,13 @@ export function backgroundRunIntentLabelFromCommand(
 /**
  * The provider-tracked run a detected process stands in for: the same
  * process, else the same page, else the same command. The detected row
- * replaces it in the list, so it carries that run's name and output file
- * forward. The surest match wins: two runs can share a command (two dev
- * servers) but never a process.
+ * replaces it in the list, so it carries that run's name, output file and Stop
+ * forward (`withMatchedProviderRuns`). The surest match wins: two runs can
+ * share a command (two dev servers) but never a process.
  */
 export function matchDetectedProviderRun(input: {
   readonly command: string | null | undefined;
+  readonly startedByCommands?: ReadonlyArray<string> | undefined;
   readonly urls?: ReadonlyArray<string> | undefined;
   readonly pid?: number | null | undefined;
   readonly providerBackgroundRuns: ReadonlyArray<ProviderBackgroundRunState>;
@@ -723,13 +727,64 @@ export function matchDetectedProviderRun(input: {
   return (
     (pid != null ? runs.find((run) => run.pids.includes(pid)) : undefined) ??
     runs.find((run) => urls.some((url) => run.urls.includes(url))) ??
-    runs.find(
-      (run) =>
-        backgroundRunCommandsMatch(run.command, input.command) ||
-        run.commandHints.some((hint) => backgroundRunCommandsMatch(hint, input.command)),
-    ) ??
+    runs.find((run) => providerRunIsDetected(run, input)) ??
     null
   );
+}
+
+function detectedRunCommands(run: DetectedRunCommands): ReadonlyArray<string> {
+  return [...(run.command ? [run.command] : []), ...(run.startedByCommands ?? [])];
+}
+
+function providerRunIsDetected(
+  run: ProviderBackgroundRunState,
+  detected: DetectedRunCommands,
+): boolean {
+  return detectedRunCommands(detected).some((command) => providerRunHasCommand(run, command));
+}
+
+function providerRunHasCommand(
+  run: ProviderBackgroundRunState,
+  command: string | null | undefined,
+): boolean {
+  return (
+    backgroundRunCommandsMatch(run.command, command) ||
+    run.commandHints.some((hint) => backgroundRunCommandsMatch(hint, command))
+  );
+}
+
+/**
+ * Detected processes' rows with the name, output file and Stop of the provider runs they replace.
+ * Two servers can share a command, so a row matched by command alone takes the run's Stop only
+ * when no other row or run could be meant. Without it, Stop ends the row's own process.
+ */
+export function withMatchedProviderRuns<
+  T extends DetectedBackgroundRunState & { readonly pid?: number | null | undefined },
+>(
+  detectedRuns: ReadonlyArray<T>,
+  providerBackgroundRuns: ReadonlyArray<ProviderBackgroundRunState>,
+): Array<T & Partial<Pick<ProviderBackgroundRunState, "label" | "outputFile" | "providerTaskId">>> {
+  const matches = detectedRuns.map((run) =>
+    matchDetectedProviderRun({ ...run, command: run.command ?? "", providerBackgroundRuns }),
+  );
+  return detectedRuns.map((run, index) => {
+    const match = matches[index];
+    if (!match) return run;
+    const sameProcessOrPage =
+      (run.pid != null && match.pids.includes(run.pid)) ||
+      run.urls.some((url) => match.urls.includes(url));
+    const onlyPair =
+      matches.filter((other) => other === match).length === 1 &&
+      providerBackgroundRuns.filter((other) => providerRunIsDetected(other, run)).length === 1;
+    return {
+      ...run,
+      label: match.label,
+      outputFile: match.outputFile ?? null,
+      ...(match.providerTaskId !== undefined && (sameProcessOrPage || onlyPair)
+        ? { providerTaskId: match.providerTaskId }
+        : {}),
+    };
+  });
 }
 
 export function deriveDetectedBackgroundRunLabel(input: {
@@ -760,14 +815,12 @@ export function filterUnresolvedProviderBackgroundRuns<
 }): T[] {
   const detectedUrlSet = new Set(input.detectedBackgroundRuns.flatMap((run) => run.urls));
   const detectedPidSet = new Set(input.detectedBackgroundRuns.flatMap((run) => run.pids ?? []));
+  const detectedCommands = input.detectedBackgroundRuns.flatMap(detectedRunCommands);
   const detectedCommandSet = new Set(
-    input.detectedBackgroundRuns
-      .map((run) => commandFingerprint(run.command))
+    detectedCommands
+      .map((command) => commandFingerprint(command))
       .filter((command): command is string => command !== null),
   );
-  const detectedCommands = input.detectedBackgroundRuns
-    .map((run) => run.command)
-    .filter((command): command is string => Boolean(command));
   return input.providerBackgroundRuns.filter((run) => {
     if (run.urls.length > 0) {
       return !run.urls.every((url) => detectedUrlSet.has(url));
@@ -782,13 +835,7 @@ export function filterUnresolvedProviderBackgroundRuns<
     if (run.commandHints.some((hint) => detectedCommandSet.has(commandFingerprint(hint) ?? ""))) {
       return false;
     }
-    if (
-      detectedCommands.some(
-        (detectedCommand) =>
-          backgroundRunCommandsMatch(run.command, detectedCommand) ||
-          run.commandHints.some((hint) => backgroundRunCommandsMatch(hint, detectedCommand)),
-      )
-    ) {
+    if (detectedCommands.some((detectedCommand) => providerRunHasCommand(run, detectedCommand))) {
       return false;
     }
     return true;
@@ -2118,196 +2165,18 @@ export interface FollowedSwitches {
   readonly calledOffId: MessageId | undefined;
 }
 
-/** A local Retry can move the same message again without changing its switch stamp. */
-export interface PendingRetry {
-  readonly messageId: MessageId;
-  /** Follow successive accounts only while the last selection we saw or wrote is intact. */
-  draft: ModelSelection;
-  implicit?: boolean;
-  progress: RetryProgress;
-}
-
-interface RetryProgress {
-  readonly turnId: TurnId | undefined;
-  readonly session: Thread["session"];
-  /** First sight of the next session, until its active turn catches up. */
-  readonly startupAt?: string | undefined;
-  /** A confirmed failure can get its timestamp after the next account appears. */
-  readonly confirmedThrough?: string | undefined;
-  /** Startup still shows an earlier error, but its turn hasn't arrived yet. */
-  readonly awaitingFailedTurn?: boolean | undefined;
-  /** A usage limit can announce a switch before its failed turn arrives. */
-  readonly pendingSwitch?: "waitingForTurn" | "turnSeen" | undefined;
-}
-
-/** Keep the last attempt separate from the one starting on the next account. */
-function retryProgress(
-  { latestTurn: turn, session }: Pick<Thread, "session" | "latestTurn">,
-  prior: RetryProgress,
-  pendingSwitch: boolean,
-): RetryProgress | undefined {
-  const previous = prior.session;
-  if (previous && session && Date.parse(session.updatedAt) < Date.parse(previous.updatedAt)) {
-    return prior;
-  }
-
-  const status = session?.orchestrationStatus;
-  const starting = status === "starting" || status === "running";
-  // Another account can start before the chat reports the switch. Its startup
-  // has a new clock, but the previous failure may still be on its way.
-  const progress: RetryProgress =
-    starting &&
-    prior.startupAt &&
-    previous?.providerInstanceId &&
-    session?.providerInstanceId &&
-    previous.providerInstanceId !== session.providerInstanceId
-      ? {
-          ...prior,
-          startupAt: undefined,
-          confirmedThrough:
-            prior.pendingSwitch === "turnSeen" ? prior.startupAt : prior.confirmedThrough,
-          pendingSwitch: prior.pendingSwitch === "turnSeen" ? undefined : prior.pendingSwitch,
-        }
-      : prior;
-  const settled = turn && turn.turnId !== progress.turnId && turn.state !== "running";
-  if (pendingSwitch) {
-    // The next account can hit its own limit before we see its turn running.
-    const newLimit =
-      progress.startupAt &&
-      session?.lastErrorAt &&
-      Date.parse(session.lastErrorAt) > Date.parse(progress.startupAt);
-    // Replaying the same notice must not erase the start of the next attempt.
-    if (!settled && progress.pendingSwitch === "turnSeen" && !newLimit) {
-      return { ...progress, session };
-    }
-    return {
-      session,
-      turnId: settled ? turn.turnId : progress.turnId,
-      pendingSwitch: settled ? "turnSeen" : "waitingForTurn",
-    };
-  }
-
-  const ended = status === "error" || status === "interrupted" || status === "stopped";
-  // A second Stop or untimed failure can look just like the first if we missed startup.
-  // Replaying the original session leaves its timestamp unchanged.
-  const newEnd =
-    ended &&
-    (status !== previous?.orchestrationStatus ||
-      (session &&
-        previous &&
-        (status !== "error" || session.lastError?.trim()) &&
-        session.lastErrorAt == null &&
-        session.lastErrorDismissedAt == null &&
-        Date.parse(session.updatedAt) > Date.parse(previous.updatedAt)));
-  // A snapshot can skip the limit notice and show the next startup alongside
-  // the previous failure. Its error can still be visible in the new session.
-  // The session may already be running while the view still shows the previous turn.
-  const startupAt = starting ? (progress.startupAt ?? session?.updatedAt) : undefined;
-  const startupTime = status === "starting" && startupAt ? Date.parse(startupAt) : NaN;
-  const errorAt = session?.lastErrorAt;
-  const earlierError = errorAt != null && Date.parse(errorAt) < startupTime;
-  const newError = errorAt
-    ? errorAt !== previous?.lastErrorAt && !earlierError
-    : session?.lastError?.trim() &&
-      (previous?.lastErrorAt != null || session.lastError !== previous?.lastError);
-  const cancelled = progress.pendingSwitch && session?.lastError && !starting;
-  if (newEnd || newError || cancelled) return undefined;
-
-  // Consume at most one failure per switch and never a result from the active turn.
-  if (settled) {
-    if (!starting || turn.state !== "error" || progress.pendingSwitch === "turnSeen") {
-      return undefined;
-    }
-    const activeId = session?.activeTurnId;
-    if (turn.turnId === activeId) return undefined;
-    const beforeStartup = turn.completedAt && Date.parse(turn.completedAt) <= startupTime;
-    if (!progress.pendingSwitch && !activeId && !beforeStartup) return undefined;
-    return { session, turnId: turn.turnId, startupAt, pendingSwitch: "turnSeen" };
-  }
-  const active = turn && turn.state === "running" && turn.turnId === session?.activeTurnId;
-  // The turn visible at the click cannot confirm a later error.
-  const alreadySeen =
-    progress.confirmedThrough &&
-    errorAt &&
-    Date.parse(errorAt) <= Date.parse(progress.confirmedThrough);
-  return {
-    ...progress,
-    session,
-    startupAt: active ? undefined : startupAt,
-    awaitingFailedTurn:
-      earlierError &&
-      !progress.pendingSwitch &&
-      !alreadySeen &&
-      (errorAt !== previous?.lastErrorAt || progress.awaitingFailedTurn),
-    pendingSwitch: starting && !active ? progress.pendingSwitch : undefined,
-  };
-}
-
-/** Did the held switch actually run a turn before Retry ended? */
-function ranAfterSwitch(
-  {
-    latestTurn: turn,
-    session,
-    modelSelection,
-  }: Pick<Thread, "latestTurn" | "session" | "modelSelection">,
-  progress: RetryProgress,
-): boolean {
-  if (!turn || turn.turnId === progress.turnId) return false;
-  if (turn.state === "completed") return true;
-  if (!turn.startedAt || session?.providerInstanceId !== modelSelection.instanceId) return false;
-  if (session.activeTurnId != null) return session.activeTurnId === turn.turnId;
-
-  // Stop can clear the active ID before we see the turn running. A turn
-  // that began before the held error could still belong to the old account.
-  const errorAt = progress.session?.lastErrorAt;
-  return (
-    turn.state !== "running" && errorAt != null && Date.parse(turn.startedAt) > Date.parse(errorAt)
-  );
-}
-
 /** Where the draft goes for what the chat did since `before`, or undefined when that is nothing. */
 export function followAutomaticSwitches(
-  thread: SwitchedThread & Pick<Thread, "session" | "latestTurn">,
+  thread: SwitchedThread,
   draft: ModelSelection | null,
   before: FollowedSwitches | undefined,
-  retry?: PendingRetry,
-  pendingSwitch = false,
-):
-  | {
-      readonly follows: FollowedSwitches;
-      readonly moved: ModelSelection | undefined;
-      readonly progress?: RetryProgress | undefined;
-    }
-  | undefined {
+): { readonly follows: FollowedSwitches; readonly moved: ModelSelection | undefined } | undefined {
   const calledOff = calledOffSwitch(thread);
   const counts = hadItsTurn(thread);
   const latestId = thread.messages.findLast(
     (message) => message.notSent !== true && message !== calledOff && counts(message),
   )?.id;
   const calledOffId = calledOff?.id;
-  if (retry && retry.messageId === (calledOffId ?? latestId)) {
-    const progress = retryProgress(thread, retry.progress, pendingSwitch);
-    const pick = thread.modelSelection;
-    // Hold an account change until the delayed failure is confirmed or startup succeeds.
-    if (
-      pick.instanceId === retry.draft.instanceId ||
-      progress?.awaitingFailedTurn ||
-      (retry.progress.awaitingFailedTurn && !progress && !ranAfterSwitch(thread, retry.progress))
-    ) {
-      return { follows: { latestId, calledOffId }, moved: undefined, progress };
-    }
-    // Compare actual drafts. The send can add defaults or drop unsupported options.
-    const unchanged = retry.implicit
-      ? draft === null
-      : draft?.instanceId === retry.draft.instanceId &&
-        draft.model === retry.draft.model &&
-        sameProviderOptionSelections(draft.options, retry.draft.options);
-    return {
-      follows: { latestId, calledOffId },
-      moved: unchanged ? pick : undefined,
-      progress: unchanged ? progress : undefined,
-    };
-  }
   if (before && before.latestId === latestId && before.calledOffId === calledOffId) {
     return undefined;
   }

@@ -14,7 +14,7 @@
  * `node scripts/windows-ci-tests.ts [suite ...]` runs the named suites, or all
  * of them when none is named.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,6 +33,7 @@ export const WINDOWS_CI_SUITES = [
   "providers-cleanup",
   "builds",
   "index",
+  "git-driver",
 ] as const;
 
 export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
@@ -42,8 +43,9 @@ export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
   "@threadlines/monorepo",
 ] as const;
 
-// Keep the two slowest files on their own runners. Each takes up to
-// 80 seconds, about as long as all the smaller Git tests together.
+// Keep the slowest files on their own runners. `builds` and `index` each take
+// up to 80 seconds, about as long as all the smaller Git tests together.
+// `git-driver` is one file with almost five minutes of tests (gitDriverParts).
 const serverSuites = {
   server: [
     "src/auth/Layers/ServerSecretStore.test.ts",
@@ -55,6 +57,8 @@ const serverSuites = {
     "src/observability/StallMonitor.test.ts",
     "src/orchestration/Layers/ProjectionSnapshotQuery.offThread.test.ts",
     "src/orchestration/Layers/ThreadStorageEstimator.test.ts",
+    "src/pages/preview/headlessChrome.test.ts",
+    "src/pages/preview/spawnPreview.test.ts",
     "src/persistence/Layers/StorageMaintenance.test.ts",
     "src/persistence/NodeSqliteClient.test.ts",
     "src/persistence/readWorker.test.ts",
@@ -118,6 +122,7 @@ const serverSuites = {
     "src/vcs/WorktreeBuildFiles.recovery.test.ts",
   ],
   index: ["src/vcs/scratchIndex.test.ts"],
+  "git-driver": ["src/vcs/GitVcsDriverCore.test.ts"],
   cleanup: ["src/vcs/WorktreeAutoCleanupSweeper.test.ts", "src/vcs/WorktreeCleanupScripts.test.ts"],
 } as const;
 
@@ -166,6 +171,52 @@ function runServerTests(label: string, files: ReadonlyArray<string>): void {
     ["exec", "vp", "test", "run", "--fileParallelism=true", "--maxWorkers=3", ...files],
     serverRoot,
   );
+}
+
+// Vitest runs the tests of one file in turn, so this file runs in parts side by
+// side, about equally long on Windows. A test belongs to the first part whose
+// text its name contains. The last part takes all the others, so a renamed or
+// new test still runs.
+const gitDriverParts = [
+  "batches 30 rotating active worktrees",
+  "repository status",
+  "GitVcsDriver core integration",
+  "",
+] as const;
+
+async function runGitDriverTests(): Promise<void> {
+  const startedAt = performance.now();
+  const { command, prefixArgs } = resolveVpInvocation();
+  const results = await Promise.all(
+    gitDriverParts.map((part, index) => {
+      const earlier = gitDriverParts.slice(0, index).map((text) => `(?!.*${text})`);
+      const args = ["test", "run", ...serverSuites["git-driver"], "-t"];
+      return new Promise<{ output: string; status: number | null }>((done, fail) => {
+        const child = spawn(command, [...prefixArgs, ...args, `^${earlier.join("")}.*${part}`], {
+          cwd: serverRoot,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let output = "";
+        const collect = (chunk: string) => (output += chunk);
+        child.stdout.setEncoding("utf8").on("data", collect);
+        child.stderr.setEncoding("utf8").on("data", collect);
+        child.on("error", fail).on("close", (status) => done({ output, status }));
+      });
+    }),
+  );
+  // Printed one after another: the parts' lines would mix while they run.
+  for (const [index, { output }] of results.entries()) {
+    console.log(`\n==> [windows-ci] Git driver tests, part ${index + 1} of ${results.length}`);
+    console.log(output);
+  }
+  const failed = results.flatMap(({ status }, index) => (status === 0 ? [] : [index + 1]));
+  const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
+  if (failed.length > 0) {
+    throw new Error(
+      `[windows-ci] Git driver tests failed in part ${failed.join(", ")} after ${elapsedSeconds}s.`,
+    );
+  }
+  console.log(`==> [windows-ci] Git driver tests passed in ${elapsedSeconds}s`);
 }
 
 const helperTest = "src/computerUse/WindowsComputerUseHelper.test.ts";
@@ -259,7 +310,7 @@ const otherSuites = {
 };
 type WindowsSuite = keyof typeof serverGroups | keyof typeof otherSuites;
 
-function main(): void {
+async function main(): Promise<void> {
   const startedAt = performance.now();
   const named = process.argv.slice(2);
   const available = [...Object.keys(otherSuites), ...Object.keys(serverGroups)] as WindowsSuite[];
@@ -273,7 +324,9 @@ function main(): void {
     );
   }
   for (const suite of suites) {
-    if (isServerSuite(suite)) {
+    if (suite === "git-driver") {
+      await runGitDriverTests();
+    } else if (isServerSuite(suite)) {
       runServerTests(`Windows server tests (${suite})`, serverGroups[suite]);
     } else {
       otherSuites[suite]();
@@ -285,5 +338,5 @@ function main(): void {
 }
 
 if (import.meta.main) {
-  main();
+  await main();
 }

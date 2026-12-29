@@ -48,6 +48,7 @@ import type {
   RestoreCheckpointPathsInput,
   WorktreePathState,
 } from "../Services/CheckpointStore.ts";
+import type { VcsUnstageRevertedPathsInput } from "../../vcs/VcsDriver.ts";
 import {
   checkpointPreTurnRefForThreadTurn,
   checkpointPreTurnRefForThreadTurnCount,
@@ -904,6 +905,24 @@ const make = Effect.gen(function* () {
     };
 
     if (options.apply) {
+      // By turn, because the range diff misses a file one turn created and a later
+      // one removed, and a turn's snapshot also has files that turn never changed.
+      const blocked = new Set(conflicts.map(({ path }) => path));
+      yield* checkpointStore.unstageRevertedPaths({
+        cwd: context.cwd,
+        before: targetCommit,
+        turns: undone.map(({ checkpointRef, files }) => ({
+          revision: checkpointRef,
+          paths: files
+            .flatMap(({ path, previousPath }) => (previousPath ? [path, previousPath] : [path]))
+            .filter((path) => !blocked.has(path)),
+        })),
+        created: undone.flatMap(({ files }) =>
+          files
+            .filter(({ kind, previousPath }) => kind === "add" || previousPath)
+            .map(({ path }) => path),
+        ),
+      });
       yield* Effect.logInfo("selective revert applied", {
         threadId: context.threadId,
         targetTurnCount: context.turnCount,
@@ -956,6 +975,7 @@ const make = Effect.gen(function* () {
     function* ({ threadId, edits }) {
       const noSnapshot = "The snapshot from before that turn is missing.";
       const restores: Array<RestoreCheckpointPathsInput> = [];
+      const unstages: Array<VcsUnstageRevertedPathsInput> = [];
       const changedSince: string[] = [];
       const thread = yield* projectionSnapshotQuery
         .getThreadDetailById(threadId)
@@ -1017,12 +1037,19 @@ const make = Effect.gen(function* () {
           restorePaths: plan.restorePaths,
           deletePaths: plan.deletePaths,
         });
+        unstages.push({
+          cwd,
+          before,
+          turns: [{ revision: after, paths: [...plan.restorePaths, ...plan.deletePaths] }],
+          created: entries.filter(({ fromOid }) => fromOid === null).map(({ path }) => path),
+        });
       }
       if (changedSince.length > 0) {
         const files = changedSince.length === 1 ? "This file" : "These files";
         return `${files} changed since that turn: ${changedSince.join(", ")}`;
       }
       yield* Effect.forEach(restores, checkpointStore.restoreCheckpointPaths, { discard: true });
+      yield* Effect.forEach(unstages, checkpointStore.unstageRevertedPaths, { discard: true });
       return null;
     },
   );

@@ -20,6 +20,6 @@
     "typescript": "catalog:",
     "vite": "catalog:",
     "vite-plus": "catalog:",
-    "wrangler": "^4.176.0"
+    "wrangler": "^4.177.0"
   }
 }

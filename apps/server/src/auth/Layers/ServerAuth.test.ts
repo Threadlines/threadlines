@@ -5,6 +5,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
+import type { AuthClientMetadata } from "@threadlines/contracts";
+
 import type { ServerConfigShape } from "../../config.ts";
 import { ServerConfig } from "../../config.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
@@ -186,6 +188,33 @@ it.layer(NodeServices.layer)("ServerAuthLive", (it) => {
       yield* TestClock.adjust(Duration.days(91));
       expect((yield* Effect.flip(connect(inUse))).status).toBe(401);
     }).pipe(Effect.provide(Layer.merge(makeServerAuthLayer(), TestClock.layer()))),
+  );
+
+  it.effect("learns what app a sign-in is that gave no name, and never changes a known one", () =>
+    Effect.gen(function* () {
+      const serverAuth = yield* ServerAuth;
+      const app = (name: string) =>
+        ({ deviceType: "desktop", userAgent: `Threadlines ${name}/40`, browser: name }) as const;
+      const pair = (metadata: AuthClientMetadata) =>
+        Effect.gen(function* () {
+          const { credential } = yield* serverAuth.issuePairingCredential();
+          const { sessionToken } = yield* serverAuth.exchangeBootstrapCredentialForBearerSession(
+            credential,
+            metadata,
+          );
+          const request = makeAuthRequest({ headers: { authorization: `Bearer ${sessionToken}` } });
+          const session = yield* serverAuth.authenticateHttpRequest(request);
+          yield* serverAuth.issueWebSocketToken(session, app("Electron"));
+          return (yield* serverAuth.authenticateHttpRequest(request)).client;
+        });
+
+      // The desktop app signed in over SSH like this once, and keeps the session.
+      expect(yield* pair({ deviceType: "unknown", ipAddress: "127.0.0.1" })).toMatchObject({
+        ...app("Electron"),
+        ipAddress: "127.0.0.1",
+      });
+      expect(yield* pair(app("Chrome"))).toMatchObject(app("Chrome"));
+    }).pipe(Effect.provide(makeServerAuthLayer())),
   );
 
   it.effect("trusts local dev loopback browser requests without pairing", () =>

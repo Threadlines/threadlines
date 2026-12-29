@@ -2937,6 +2937,30 @@ describe("decider continue at reset", () => {
         createdAt: "2026-01-01T00:00:08.000Z",
       };
 
+      it("checks a fresh pick against the original account after stopping an unused backup", async () => {
+        const moved = started(await sendMoves());
+        const stopped = await run(moved, stop("thread.session.stop"));
+        // Stop calls off the move. The session settles separately.
+        const ready = started(stopped, { status: "ready" });
+        const { events } = await run(
+          ready,
+          {
+            ...next,
+            modelSelection: backup,
+            handoffFrom: {
+              instanceId: original.instanceId,
+              turnId: stopped.readModel.threads[0]!.latestTurn?.turnId ?? null,
+            },
+          },
+          { ...pooled(90), backups: [] },
+        );
+
+        expect(startOf(events)).toMatchObject({
+          modelSelection: backup,
+          usageBinding: { sourceInstanceId: codex },
+        });
+      });
+
       it("waits for a fresh reading for a message sent after the move failed", async () => {
         const failed = started(await sendMoves(), refusedStart);
 
@@ -4154,9 +4178,11 @@ describe("decider continue at reset", () => {
     });
   });
 
-  describe("a pick on another provider in the same pool", () => {
+  describe("a pick on another provider", () => {
     const pick = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
     const onClaude = makeReadModel(makeThread({ session: failedSession }));
+    const startOf = (events: Awaited<ReturnType<typeof run>>["events"]) =>
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload;
 
     it("goes to exactly that account, as the user's own handoff", async () => {
       const { events } = await run(onClaude, { ...send, modelSelection: pick }, pooled(90));
@@ -4187,12 +4213,303 @@ describe("decider continue at reset", () => {
       },
     );
 
-    it("is refused, as it was before backups, when none is listed", async () => {
+    it("refuses a draft selection alone when no backup is listed", async () => {
       const unlisted = { ...pooled(90), backups: [] };
 
       const sent = run(onClaude, { ...send, modelSelection: pick }, unlisted);
 
-      await expect(sent).rejects.toThrow("same history");
+      await expect(sent).rejects.toThrow(/same history.*pick the new provider again/);
+    });
+
+    const handoffFrom = { instanceId: primary, turnId: TurnId.make("turn-failed") };
+    const picked = { ...send, modelSelection: pick, handoffFrom };
+
+    // A second Codex account would win the normal weekly reset comparison.
+    const withoutBackups = (capPercent: number): UsageRoutingSnapshot => {
+      const snapshot = pooled(capPercent);
+      const other = ProviderInstanceId.make("earlier");
+      const codex = snapshot.providers.at(-1)!;
+      return {
+        ...snapshot,
+        backups: [],
+        accounts: [...snapshot.accounts, { instanceId: other }],
+        providers: [
+          ...snapshot.providers,
+          {
+            ...codex,
+            instanceId: other,
+            auth: { status: "authenticated", email: "earlier@example.invalid" },
+            accountUsage: {
+              ...codex.accountUsage!,
+              limits: [
+                {
+                  secondary: {
+                    ...codex.accountUsage!.limits[0]!.secondary!,
+                    resetsAt: snapshot.nowMs + 86_400_000,
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    };
+
+    // Keep the target enrolled while the current login sits outside automatic switching.
+    const fromOutsidePool = (snapshot: UsageRoutingSnapshot): UsageRoutingSnapshot => ({
+      ...snapshot,
+      backups: [],
+      accounts: snapshot.accounts.filter(({ instanceId }) => instanceId !== primary),
+    });
+    const earlierReset = withoutBackups(90);
+    const busy = makeReadModel(
+      makeThread({ session: { ...failedSession, awaitedBackgroundTaskCount: 1 } }),
+    );
+    const stale = { ...picked, handoffFrom: { ...handoffFrom, turnId: null } };
+
+    it("honors a direct provider pick with automatic backups off", async () => {
+      const { events, readModel } = await run(onClaude, picked, earlierReset);
+
+      const start = startOf(events);
+      expect(start).toMatchObject({
+        modelSelection: pick,
+        usageBinding: { sourceInstanceId: pick.instanceId, manualHandoffFrom: primary },
+      });
+      expect(start).not.toHaveProperty("requireSharedHistory");
+      expect(start).not.toHaveProperty("usageBinding.handoff");
+      const message = events.find((event) => event.type === "thread.message-sent")?.payload;
+      expect(message).toMatchObject({ text: send.message.text, composer: "typed" });
+      expect(message).not.toHaveProperty("trigger");
+      expect(message).not.toHaveProperty("agentModels.primary.automaticSwitchFrom");
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(pick);
+    });
+
+    it.each([
+      { when: "switching is off", routing: null },
+      { when: "the pick is a backup", routing: pooled(90) },
+      {
+        when: "another backup is listed",
+        routing: { ...pooled(90), backups: [{ instanceId: alternate, model: "claude-opus-4-8" }] },
+      },
+      {
+        when: "the current login is outside the pool and the pick wins",
+        routing: fromOutsidePool(pooled(90)),
+      },
+    ])("preserves a manual pick with background work when $when", async ({ routing }) => {
+      const { events } = await run(busy, picked, routing);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    // Without a backup, a chat outside the pool could already move to the top pick.
+    it.each([
+      { reason: "pending work", before: busy, command: picked, error: "pending work" },
+      { reason: "a new turn", before: onClaude, command: stale, error: "Pick the provider again" },
+    ])(
+      "blocks the move from outside the pool for $reason when another login resets first",
+      async ({ before, command, error }) => {
+        const sent = run(before, command, fromOutsidePool(earlierReset));
+
+        await expect(sent).rejects.toThrow(error);
+      },
+    );
+
+    const openPlan = {
+      interactionMode: "plan" as const,
+      proposedPlans: [{ ...readyPlan, turnId: handoffFrom.turnId }],
+    };
+    it("allows typed feedback on an open plan to use the chosen account", async () => {
+      const review = makeReadModel(makeThread(openPlan));
+
+      const { events } = await run(review, { ...picked, interactionMode: "plan" }, earlierReset);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    it("keeps an existing manual route if the turn finished after the pick", async () => {
+      const { events } = await run(onClaude, stale);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    const active = makeReadModel(
+      makeThread({
+        session: { ...failedSession, awaitedBackgroundTaskCount: 1 },
+        goal: {
+          threadId,
+          objective: "Finish the tests",
+          status: "active",
+          tokenBudget: null,
+          tokensUsed: 10,
+          timeUsedSeconds: 2,
+          createdAt: now,
+          updatedAt: now,
+        },
+      }),
+    );
+    it.each([
+      { switching: "off", routing: null },
+      { switching: "on", routing: earlierReset },
+    ])("keeps a manual pick with an active goal and switching $switching", async ({ routing }) => {
+      const { events } = await run(active, picked, routing);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    it("checks the chosen account's cap even with an active goal", async () => {
+      await expect(run(active, picked, withoutBackups(40))).rejects.toThrow("usage cap");
+    });
+
+    // The pick was recorded but Claude still owns the session until Codex starts.
+    const failedPick = makeThread({ sentModels: { primary: pick } });
+    const failed = makeReadModel(failedPick);
+    const messageId = failedPick.messages.at(-1)!.id;
+    const repeats = [
+      { ...retryCommand, messageId },
+      { ...retryCommand, type: "thread.turn.resend", messageId },
+    ] as const;
+    const undelivered: LastAttempt = {
+      instanceId: pick.instanceId,
+      sourceInstanceId: pick.instanceId,
+      accountPick: null,
+      manualHandoffFrom: primary,
+      pickedInstanceId: null,
+      retrySwitch: false,
+      ran: false,
+    };
+    it("retries undelivered plan feedback on the chosen account", async () => {
+      const review = makeReadModel({ ...failedPick, ...openPlan });
+
+      const { events } = await run(review, retryCommand, earlierReset, undelivered);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    it.each(repeats)("keeps the handoff account on $type after a failed start", async (again) => {
+      const { events } = await run(failed, again, earlierReset, undelivered);
+
+      const start = startOf(events);
+      expect(start).toMatchObject({
+        messageId,
+        modelSelection: pick,
+        usageBinding: { sourceInstanceId: pick.instanceId, manualHandoffFrom: primary },
+      });
+      expect(start).not.toHaveProperty("requireSharedHistory");
+      expect(start).not.toHaveProperty("usageBinding.handoff");
+    });
+
+    it.each(repeats)("refuses $type if the handoff account reached its cap", async (again) => {
+      const retried = run(failed, again, withoutBackups(40), undelivered);
+
+      await expect(retried).rejects.toThrow("usage cap");
+    });
+
+    it.each(repeats)("keeps the handoff account on $type with switching off", async (again) => {
+      const { events } = await run(failed, again, null, undelivered);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: pick });
+    });
+
+    // What Retry sends once the user picks a second account beside the one that failed.
+    const onSecond = {
+      ...send,
+      modelSelection: { ...pick, instanceId: ProviderInstanceId.make("earlier") },
+      trigger: "accountSwitch",
+    } as const;
+    it("goes on with a second account picked after the first failed to start", async () => {
+      const { events } = await run(failed, onSecond, earlierReset);
+
+      // Naming the account the chat is leaving lets Retry repeat this if it doesn't start either.
+      const { modelSelection } = onSecond;
+      expect(startOf(events)).toMatchObject({
+        modelSelection,
+        usageBinding: { sourceInstanceId: modelSelection.instanceId, manualHandoffFrom: primary },
+      });
+    });
+
+    it("refuses that second account at its cap", async () => {
+      const capped = {
+        ...earlierReset,
+        accounts: earlierReset.accounts.map((account) =>
+          account.instanceId === onSecond.modelSelection.instanceId
+            ? { ...account, capPercent: 40 }
+            : account,
+        ),
+      };
+
+      await expect(run(failed, onSecond, capped)).rejects.toThrow("usage cap");
+    });
+
+    it("does not reuse a direct handoff after a turn started", async () => {
+      await expect(
+        run(failed, retryCommand, withoutBackups(90), { ...undelivered, ran: true }),
+      ).rejects.toThrow("same history");
+    });
+
+    it("refuses a capped direct pick even when a different login has room", async () => {
+      await expect(run(onClaude, picked, withoutBackups(40))).rejects.toThrow("usage cap");
+    });
+
+    it("refuses a direct pick if the selected account was switched off", async () => {
+      const snapshot = withoutBackups(90);
+      const disabled = {
+        ...snapshot,
+        providers: snapshot.providers.map((entry) =>
+          entry.instanceId === pick.instanceId ? { ...entry, enabled: false } : entry,
+        ),
+      };
+
+      await expect(run(onClaude, picked, disabled)).rejects.toThrow("No compatible account");
+    });
+
+    it.each([
+      { action: "Fix", command: untyped },
+      {
+        action: "Implement",
+        command: { ...untyped, sourceProposedPlan: { threadId, planId: readyPlan.id } },
+      },
+    ])("keeps generated $action prompts outside the direct handoff", async ({ command }) => {
+      const thread = makeReadModel(
+        makeThread({
+          session: failedSession,
+          proposedPlans: [{ ...readyPlan, turnId: handoffFrom.turnId }],
+        }),
+      );
+
+      await expect(
+        run(thread, { ...command, modelSelection: pick }, withoutBackups(90)),
+      ).rejects.toThrow("same history");
+    });
+
+    it("requires a composer message for a direct pick", async () => {
+      await expect(
+        run(onClaude, { ...untyped, modelSelection: pick, handoffFrom }, withoutBackups(90)),
+      ).rejects.toThrow("Pick the provider again");
+    });
+
+    it("refuses a provider pick while background work is running", async () => {
+      await expect(run(busy, picked, earlierReset)).rejects.toThrow("pending work");
+    });
+
+    it("never steers a provider pick into an automatic continuation that started meanwhile", async () => {
+      const thread = makeThread();
+      const continuing = makeReadModel(
+        makeThread({
+          session: { ...failedSession, status: "starting" },
+          messages: [{ ...thread.messages.at(-1)!, trigger: "usageLimitReset" }],
+        }),
+      );
+
+      await expect(run(continuing, picked, withoutBackups(90))).rejects.toThrow("still working");
+    });
+
+    it.each([
+      { changed: "account", from: { ...handoffFrom, instanceId: alternate } },
+      { changed: "turn", from: { ...handoffFrom, turnId: TurnId.make("earlier-turn") } },
+    ])("refuses a provider pick after the $changed changed", async ({ from }) => {
+      const sent = run(onClaude, { ...picked, handoffFrom: from }, withoutBackups(90));
+
+      await expect(sent).rejects.toThrow("Pick the provider again");
     });
 
     it("is refused when that account is at its cap", async () => {

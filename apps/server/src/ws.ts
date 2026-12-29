@@ -20,6 +20,7 @@ import {
   DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL,
   type AuthAccessStreamEvent,
   AuthSessionId,
+  type ServerAuthSessionMethod,
   type ExecutionEnvironmentDescriptor,
   type MessageSentFrom,
   type ClientOrchestrationCommand,
@@ -97,7 +98,8 @@ import {
   WsOwnerRequiredError,
   OutsideAgentError,
 } from "@threadlines/contracts";
-import type { AuthClientMetadata } from "@threadlines/contracts";
+import { CHAT_READS_WS_METHODS, ChatReadError, WsChatReadsRpcGroup } from "@threadlines/contracts";
+import type { AuthClientMetadata, ChatReadAccess } from "@threadlines/contracts";
 import { clamp } from "effect/Number";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { RpcSerialization, RpcServer } from "effect/rpc";
@@ -182,6 +184,14 @@ import {
   isTrustedComputerApprovalClient,
   patchTouchesComputerControlSettings,
 } from "./computerUse/trustedApprovalClient.ts";
+import { ChatReadAnswers } from "./chatReads/ChatReadAnswers.ts";
+import { ChatReadGate } from "./chatReads/ChatReadGate.ts";
+import {
+  ALLOW_FROM_ANOTHER_APP,
+  loosensChatReads,
+  mayAllowChatReads,
+  type ReadClientSession,
+} from "./chatReads/trustedReadClient.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver.ts";
 import { CiFailureAlerts } from "./ci/CiFailureAlerts.ts";
 import { CiInsights } from "./ci/CiInsights.ts";
@@ -984,6 +994,51 @@ const LinkedThreadsRpcLayer = WsLinkedThreadsRpcGroup.toLayer(
     });
   }),
 );
+
+/**
+ * What agents ask to read of the chats here, and the user's answers
+ * (docs/design/reading-chats.md). Every paired device sees them and may
+ * decline or take a permission back; allowing needs an app no agent can drive
+ * (mayAllowChatReads).
+ */
+const makeChatReadsRpcLayer = (currentSession: ReadClientSession) =>
+  WsChatReadsRpcGroup.toLayer(
+    Effect.gen(function* () {
+      const config = yield* ServerConfig;
+      const gate = yield* ChatReadGate;
+      const answers = yield* ChatReadAnswers;
+      const aggregate = { "rpc.aggregate": "chatReads" };
+      return WsChatReadsRpcGroup.of({
+        [CHAT_READS_WS_METHODS.subscribe]: () =>
+          observeRpcStream(
+            CHAT_READS_WS_METHODS.subscribe,
+            Stream.zipLatestWith(gate.changes, answers.waiting, (held, waiting) => ({
+              ...held,
+              waiting,
+            })),
+            aggregate,
+          ),
+        [CHAT_READS_WS_METHODS.chats]: ({ requestId }) =>
+          observeRpcEffect(
+            CHAT_READS_WS_METHODS.chats,
+            Effect.map(gate.requestChats(requestId), (chats) => ({ chats })),
+            aggregate,
+          ),
+        [CHAT_READS_WS_METHODS.respond]: (input) =>
+          observeRpcEffect(
+            CHAT_READS_WS_METHODS.respond,
+            input.allowedIds.length > 0 && !mayAllowChatReads(currentSession, config.mode)
+              ? Effect.fail(new ChatReadError({ detail: ALLOW_FROM_ANOTHER_APP }))
+              : gate.respond(input),
+            aggregate,
+          ),
+        [CHAT_READS_WS_METHODS.revoke]: ({ grantId }) =>
+          observeRpcEffect(CHAT_READS_WS_METHODS.revoke, gate.revoke(grantId), aggregate),
+        [CHAT_READS_WS_METHODS.nudge]: () =>
+          observeRpcEffect(CHAT_READS_WS_METHODS.nudge, answers.nudge, aggregate),
+      });
+    }),
+  );
 
 /** Native swarm snapshots and per-member transcript reads (Antigravity `/swarm`). */
 const SwarmRpcLayer = WsSwarmRpcGroup.toLayer(
@@ -1962,6 +2017,7 @@ const makeWsRpcLayer = (
     readonly localDesktopRenderer: boolean;
     readonly sessionId: AuthSessionId;
     readonly role: "owner" | "client";
+    readonly method: ServerAuthSessionMethod;
     readonly subject: string;
     readonly client: AuthClientMetadata;
   },
@@ -1993,6 +2049,7 @@ const makeWsRpcLayer = (
     CheckReceiptsRpcLayer,
     makeComputerRpcLayer(currentSession),
     LinkedThreadsRpcLayer,
+    makeChatReadsRpcLayer(currentSession),
     SwarmRpcLayer,
     ProjectSetupsRpcLayer,
     PullRequestsRpcLayer,
@@ -2049,6 +2106,7 @@ const makeCoreRpcLayer = (
   currentSession: {
     readonly sessionId: AuthSessionId;
     readonly role: "owner" | "client";
+    readonly method: ServerAuthSessionMethod;
     readonly subject: string;
     readonly client: AuthClientMetadata;
   },
@@ -3396,6 +3454,15 @@ const makeCoreRpcLayer = (
           observeRpcEffect(
             WS_METHODS.serverUpdateSettings,
             Effect.gen(function* () {
+              // Every way this patch can be saved below goes through it.
+              const refuseReading = (current: { readonly agentChatReading: ChatReadAccess }) =>
+                loosensChatReads(current.agentChatReading, patch.agentChatReading) &&
+                !mayAllowChatReads(currentSession, config.mode)
+                  ? new ServerSettingsError({
+                      settingsPath: "<policy>",
+                      detail: ALLOW_FROM_ANOTHER_APP,
+                    })
+                  : undefined;
               if (patchTouchesComputerControlSettings(patch)) {
                 if (!isTrustedComputerApprovalClient(currentSession)) {
                   return yield* new ServerSettingsError({
@@ -3474,10 +3541,19 @@ const makeCoreRpcLayer = (
                             detail: "Approve signed Windows apps from the window picker.",
                           }),
                         );
-                      return Effect.succeed(patch);
+                      const refused = refuseReading(current);
+                      return refused === undefined ? Effect.succeed(patch) : Effect.fail(refused);
                     })
                     .pipe(Effect.map(redactServerSettingsForClient));
                 }
+              }
+              if (patch.agentChatReading !== undefined) {
+                return yield* serverSettings
+                  .updateSettingsWith((current) => {
+                    const refused = refuseReading(current);
+                    return refused === undefined ? Effect.succeed(patch) : Effect.fail(refused);
+                  })
+                  .pipe(Effect.map(redactServerSettingsForClient));
               }
               return yield* serverSettings
                 .updateSettings(patch)
@@ -5140,9 +5216,13 @@ const makeCoreRpcLayer = (
             "rpc.aggregate": "links",
           }),
         [WS_METHODS.linksSetAccess]: (input) =>
-          observeRpcEffect(WS_METHODS.linksSetAccess, computerLinks.setAccess(input), {
-            "rpc.aggregate": "links",
-          }),
+          observeRpcEffect(
+            WS_METHODS.linksSetAccess,
+            computerLinks.setAccess(input, {
+              mayLoosenReading: mayAllowChatReads(currentSession, config.mode),
+            }),
+            { "rpc.aggregate": "links" },
+          ),
         [WS_METHODS.linksRemove]: (input) =>
           observeRpcEffect(WS_METHODS.linksRemove, computerLinks.remove(input), {
             "rpc.aggregate": "links",

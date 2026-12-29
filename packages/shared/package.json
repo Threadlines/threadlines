@@ -555,6 +555,10 @@
       "types": "./src/showMe.ts",
       "import": "./src/showMe.ts"
     },
+    "./chatReads": {
+      "types": "./src/chatReads.ts",
+      "import": "./src/chatReads.ts"
+    },
     "./placeHref": {
       "types": "./src/placeHref.ts",
       "import": "./src/placeHref.ts"
@@ -695,7 +699,7 @@
   "dependencies": {
     "@threadlines/contracts": "workspace:*",
     "decode-named-character-reference": "^1.3.0",
-    "diff": "^9.0.0",
+    "diff": "^10.0.1",
     "effect": "catalog:",
     "micromark": "^4.0.3",
     "micromark-extension-gfm": "^3.0.0",

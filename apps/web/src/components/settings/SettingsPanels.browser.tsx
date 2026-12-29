@@ -17,6 +17,7 @@ import {
   type DesktopUpdateChannel,
   type DesktopUpdateState,
   type EnvironmentApi,
+  ChatReadGrantId,
   type LocalApi,
   OutsideAgentConnectionId,
   OutsideAgentRequestId,
@@ -62,6 +63,7 @@ import * as Option from "effect/Option";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
+import { flushSync } from "react-dom";
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   type AnyRoute,
@@ -72,6 +74,7 @@ import {
   createRootRouteWithContext,
   createRoute,
   createRouter,
+  useRouter,
 } from "@tanstack/react-router";
 
 import {
@@ -107,6 +110,12 @@ import {
   type ComputerLinksClient,
   useComputerLinksStore,
 } from "../../environments/links/computerLinks";
+import {
+  __resetChatReadsForTests,
+  __setChatReadsClientForTests,
+  type ChatReadsClient,
+  receiveChatReads,
+} from "../../environments/chatReads/chatReads";
 import { DeviceRenameDialogHost } from "../DeviceRenameDialog";
 import { ComputerConnectionGroup } from "../fleet/ComputerConnectionGroup";
 import { OutsideAgentsHost } from "../outsideAgents/OutsideAgentsHost";
@@ -515,6 +524,8 @@ const savedComputersHarness = vi.hoisted(() => {
   const harness = {
     registryById: {} as Record<string, unknown>,
     runtimeById: {} as Record<string, unknown>,
+    /** Computers with no connection at all, so their requests have nowhere to go. */
+    unreachable: new Set<string>(),
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => {
@@ -562,6 +573,7 @@ const savedComputersHarness = vi.hoisted(() => {
     reset: () => {
       harness.registryById = {};
       harness.runtimeById = {};
+      harness.unreachable.clear();
       harness.disconnectByUser.mockClear();
       harness.reconnect.mockClear();
       harness.cancelPending.mockClear();
@@ -727,8 +739,13 @@ vi.mock("../../environments/runtime", () => {
     listSavedEnvironmentRecords: () => [],
     resetSavedEnvironmentRegistryStoreForTests: () => undefined,
     resetSavedEnvironmentRuntimeStoreForTests: () => undefined,
-    resolveEnvironmentHttpUrl: (_environmentId: unknown, path: string) =>
-      new URL(path, "http://localhost:3000").toString(),
+    // An image that loads, and names the computer and the path it was asked for.
+    resolveEnvironmentHttpUrl: (input: {
+      environmentId: string;
+      pathname: string;
+      searchParams?: Record<string, string>;
+    }) =>
+      `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>#${input.environmentId}${input.pathname}?${new URLSearchParams(input.searchParams)}`,
     waitForSavedEnvironmentRegistryHydration: async () => undefined,
     addSavedEnvironment: savedComputersHarness.addSavedEnvironment,
     cancelPendingRelayJoin: savedComputersHarness.cancelPending,
@@ -741,7 +758,9 @@ vi.mock("../../environments/runtime", () => {
     getPrimaryEnvironmentConnection: () => primaryConnection,
     readBackendEnvironmentConnection: () => primaryConnection,
     readEnvironmentConnection: (environmentId: string) =>
-      projectContextHarness.connections.get(environmentId) ?? primaryConnection,
+      savedComputersHarness.unreachable.has(environmentId)
+        ? null
+        : (projectContextHarness.connections.get(environmentId) ?? primaryConnection),
     readEnvironmentDescriptor: (environmentId: string) => {
       const runtime = savedComputersHarness.runtimeById[environmentId] as
         | { descriptor?: unknown; serverConfig?: { environment?: unknown } | null }
@@ -4563,6 +4582,91 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     await expect
       .element(page.getByText("Turn on Agents can start threads to use this."))
       .toBeInTheDocument();
+  });
+
+  it("changes who may read other chats, and takes back what an agent can read", async () => {
+    const config = createBaseServerConfig();
+    const { environmentId } = config.environment;
+    const updateSettings = await mountWith({}, AgentAbilitiesPanel);
+    setServerConfigSnapshot({
+      ...config,
+      environment: {
+        ...config.environment,
+        capabilities: { ...config.environment.capabilities, chatReads: true },
+      },
+      settings: DEFAULT_SERVER_SETTINGS,
+    });
+    useStore.setState({ activeEnvironmentId: environmentId });
+    const revoke = vi.fn<ChatReadsClient["revoke"]>(async () => undefined);
+    __setChatReadsClientForTests(environmentId, { revoke } as unknown as ChatReadsClient);
+    receiveChatReads(environmentId, {
+      requests: [],
+      waiting: [],
+      grants: [
+        {
+          grantId: ChatReadGrantId.make("grant-1"),
+          from: { deviceId: "device-pc", environmentId: null, label: "Windows PC" },
+          askerThreadId: ThreadId.make("asking"),
+          askerThreadTitle: "Release notes",
+          agentName: "Codex",
+          providerName: "OpenAI",
+          chatCount: 12,
+          createdAt: "2026-12-29T10:00:00.000Z",
+          expiresAt: "2026-12-30T10:00:00.000Z",
+        },
+      ],
+    });
+    const grant = page.getByTestId("chat-read-grant-grant-1");
+    await expect.element(grant).toMatchTextContent('Codex in "Release notes" on Windows PC');
+    await expect.element(grant).toMatchTextContent("12 chats, until");
+    await grant.getByRole("button", { name: "Remove" }).click();
+    await vi.waitFor(() => {
+      expect(revoke).toHaveBeenCalledWith({ grantId: "grant-1" });
+    });
+
+    await page.getByRole("combobox", { name: "Agents reading your other chats" }).click();
+    await page.getByRole("option", { name: "Off", exact: true }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ agentChatReading: "off" });
+    });
+    __resetChatReadsForTests();
+  });
+
+  it("restores the other defaults when a browser may not loosen chat reading", async () => {
+    const addToast = vi.spyOn(toastManager, "add");
+    onTestFinished(() => addToast.mockRestore());
+    function Restore() {
+      const { restoreDefaults } = useSettingsRestore("settings.abilities");
+      const settings = useSettings();
+      return (
+        <>
+          <button type="button" onClick={() => void restoreDefaults()}>
+            Restore
+          </button>
+          <span data-testid="reading">{settings.agentChatReading}</span>
+        </>
+      );
+    }
+    const updateSettings = await mountWith(
+      { agentChatReading: "off", agentThreads: "off" },
+      Restore,
+    );
+    Object.assign(window.nativeApi!, { dialogs: { confirm: async () => true } });
+    updateSettings.mockImplementation(async (patch) => {
+      if (patch.agentChatReading !== undefined) throw new Error("A browser can't allow this.");
+      return DEFAULT_SERVER_SETTINGS;
+    });
+    await page.getByRole("button", { name: "Restore" }).click();
+    await vi.waitFor(() => {
+      expect(addToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Couldn't change this setting" }),
+      );
+    });
+    expect(updateSettings.mock.calls.map(([patch]) => patch)).toEqual([
+      expect.objectContaining({ agentThreads: "ask" }),
+      { agentChatReading: "ask" },
+    ]);
+    await expect.element(page.getByTestId("reading")).toHaveTextContent("off");
   });
 
   it("picks the branch new worktrees start from among every project's branches", async () => {
@@ -11819,9 +11923,11 @@ describe("ProviderSettingsPanel suggestions", () => {
 });
 
 describe("ExtensionsSettingsPanel multi-provider support", () => {
-  const envId = EnvironmentId.make("env-ext-local");
+  let envId: EnvironmentId;
 
-  beforeEach(async () => {
+  beforeEach(async ({ task }) => {
+    // A previous test's machine can still have a fresh list in the shared cache.
+    envId = EnvironmentId.make(`env-ext-local-${task.id}`);
     resetAppAtomRegistryForTests();
     resetServerStateForTests();
     __resetEnvironmentApiOverridesForTests();
@@ -11837,11 +11943,14 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
   });
 
   afterEach(async () => {
+    // Unmount the page before clearing the registry its provider icons still read.
+    await resetTestPage();
+    useStore.getState().removeEnvironmentState(envId);
     __resetEnvironmentApiOverridesForTests();
     resetPrimaryEnvironmentDescriptorForTests();
+    savedComputersHarness.reset();
     resetServerStateForTests();
     await __resetLocalApiForTests();
-    await resetTestPage();
   });
 
   it("lists all enabled providers, hides unsupported plugin controls, and renders shared-path skills across providers", async () => {
@@ -12148,7 +12257,8 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
     await expect.element(page.getByText(/Shared through a symlink\./i)).toBeInTheDocument();
   });
 
-  it("shows Antigravity customization budget warnings and per-project override badges with reset to machine default", async () => {
+  /** Give the scope picker a project on the computer this test uses. */
+  function seedGameIdea(environmentId: EnvironmentId) {
     const projectCwd = "/Users/will/code/GameIdea";
     useStore.getState().syncServerShellSnapshot(
       {
@@ -12168,8 +12278,13 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
         threads: [],
         updatedAt: "2026-01-01T00:00:00.000Z",
       },
-      envId,
+      environmentId,
     );
+    return projectCwd;
+  }
+
+  it("shows Antigravity customization budget warnings and per-project override badges with reset to machine default", async () => {
+    const projectCwd = seedGameIdea(envId);
     setServerConfigSnapshot({
       ...createBaseServerConfig(),
       cwd: projectCwd,
@@ -12572,5 +12687,1036 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
       .element(page.getByText('Enter a value for HTTP header "Authorization", or remove the row.'))
       .toBeInTheDocument();
     expect(saveExtensionMcpServer).not.toHaveBeenCalled();
+  });
+
+  describe("with two computers", () => {
+    type Inventory = ReturnType<typeof inventoryOf>;
+    /** Codex with one plugin, and its connections, or null for ones yet to be checked. */
+    const inventoryOf = (
+      plugin: string,
+      {
+        enabled = true,
+        connections = ["docs-server"],
+      }: { enabled?: boolean; connections?: ReadonlyArray<string> | null } = {},
+    ) => ({
+      generatedAt: "2026-11-24T12:00:00.000Z",
+      instructionFiles: [],
+      providers: [
+        {
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
+          status: "ready" as const,
+          capabilities: { plugins: true, mcpServers: true, skillCreate: true },
+          plugins: [
+            {
+              id: plugin,
+              name: plugin,
+              displayName: plugin,
+              iconPath: `/plugins/${plugin}.svg`,
+              installed: true,
+              enabled,
+              canToggle: true,
+              scope: "user",
+            },
+          ],
+          marketplaces: [],
+          skills: [],
+          mcpServers: (connections ?? []).map((name) => ({
+            name,
+            origin: { kind: "user" as const },
+            transport: "http",
+            status: "Configured",
+          })),
+          mcpServersStatus: connections ? ("ready" as const) : ("deferred" as const),
+          apps: [],
+        },
+      ],
+    });
+    const pageTakesAnswer = () => new Promise((resolve) => setTimeout(resolve, 0));
+    function held<T>() {
+      let settle!: (value: T | Promise<T>) => void;
+      const promise = new Promise<T>((resolve) => {
+        settle = resolve;
+      });
+      return { promise, settle };
+    }
+
+    it("checks cached Claude connections while the Codex check is still pending", async () => {
+      const providers = [
+        { ...createOutdatedProvider("claudeAgent"), displayName: "Claude" },
+        { ...createOutdatedProvider("codex"), displayName: "Codex" },
+      ];
+      setServerConfigSnapshot({ ...createBaseServerConfig(), providers });
+      const codexCheck = held<void>();
+      onTestFinished(() => codexCheck.settle(undefined));
+      const getExtensions = vi.fn(
+        async ({
+          providerInstanceId,
+          includeMcpServers,
+        }: {
+          providerInstanceId?: string;
+          includeMcpServers: boolean;
+        }) => {
+          if (providerInstanceId === "codex" && includeMcpServers) await codexCheck.promise;
+          const list = inventoryOf("Local plugin", {
+            connections: includeMcpServers ? [`${providerInstanceId}-docs`] : null,
+          });
+          return {
+            ...list,
+            providers: providers
+              .filter(({ instanceId }) => !providerInstanceId || instanceId === providerInstanceId)
+              .map(({ instanceId, driver, displayName }) => ({
+                ...list.providers[0]!,
+                instanceId,
+                driver,
+                displayName,
+              })),
+          };
+        },
+      );
+      __setEnvironmentApiOverrideForTests(envId, {
+        providers: { getExtensions },
+      } as unknown as EnvironmentApi);
+      await renderWithTestRouter(
+        <TestAppProviders>
+          <ExtensionsSettingsPanel />
+        </TestAppProviders>,
+        "/?tab=skills",
+      );
+      const waitForRequest = (providerInstanceId: string, includeMcpServers: boolean) =>
+        vi.waitFor(() =>
+          expect(getExtensions).toHaveBeenLastCalledWith(
+            expect.objectContaining({ providerInstanceId, includeMcpServers }),
+          ),
+        );
+
+      // Skills caches both lists without checking connections.
+      const claude = page.getByRole("button", { name: "Claude", exact: true });
+      await claude.click();
+      await waitForRequest("claudeAgent", false);
+      await page.getByRole("button", { name: "Codex", exact: true }).click();
+      await waitForRequest("codex", false);
+      await page.getByRole("tab", { name: /Plugins/i }).click();
+      await waitForRequest("codex", true);
+      getExtensions.mockClear();
+
+      await claude.click();
+
+      await waitForRequest("claudeAgent", true);
+      expect(getExtensions).toHaveBeenCalledTimes(1);
+      await expect.element(page.getByText("claudeAgent-docs")).toBeVisible();
+    });
+
+    /** Opens the page on this device, beside a link to a computer yet to answer. The page keeps
+     *  the last list it read for a computer, so each test names its own (`run`). */
+    async function openBesideLink(
+      run: string,
+      askHere: (request: {
+        cwd?: string;
+        includeMcpServers?: boolean;
+        providerInstanceId?: string;
+      }) => Promise<Inventory> = async () => inventoryOf("Local plugin"),
+      savePlugin?: () => Promise<object>,
+      destination = "plugins.installed",
+    ) {
+      const hereId = EnvironmentId.make(`env-ext-here-${run}`);
+      const otherId = EnvironmentId.make(`env-ext-other-${run}`);
+      const otherList = held<Inventory>();
+      const askOther = vi.fn(() => otherList.promise);
+      const saveOther = vi.fn(async () => ({}));
+      const changeSaved = held<object>();
+      const signInStatus = vi.fn(() => changeSaved.promise);
+      writePrimaryEnvironmentDescriptor({
+        environmentId: hereId,
+        label: "This device",
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "0.11.0",
+        capabilities: { repositoryIdentity: true },
+      });
+      // Both computers call the instance "codex", but each has its own account letter.
+      const config = createBaseServerConfig();
+      const codex = { ...createOutdatedProvider("codex"), accentColor: "#00347D" };
+      setServerConfigSnapshot({
+        ...config,
+        environment: { ...config.environment, environmentId: hereId, label: "This device" },
+        providers: [{ ...codex, displayName: "Codex · Home" }],
+      });
+      savedComputersHarness.setRegistry(otherId, { environmentId: otherId, label: "Windows PC" });
+      savedComputersHarness.patchRuntime(otherId, {
+        connectionState: "connected",
+        authState: "authenticated",
+        serverConfig: {
+          ...config,
+          environment: { ...config.environment, environmentId: otherId, label: "Windows PC" },
+          providers: [{ ...codex, displayName: "Codex · Work" }],
+        },
+      });
+      __setEnvironmentApiOverrideForTests(hereId, {
+        providers: {
+          getExtensions: askHere,
+          readExtensionPlugin: () => held().promise,
+          setExtensionPluginEnabled: savePlugin ?? (() => changeSaved.promise),
+          setExtensionMcpServerEnabled: () => changeSaved.promise,
+          saveExtensionMcpServer: () => changeSaved.promise,
+          startExtensionMcpOAuth: async () => ({
+            operationId: "sign-in",
+            terminalCommand: "codex mcp login docs-server",
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          }),
+          getExtensionOperationStatus: signInStatus,
+        },
+      } as unknown as EnvironmentApi);
+      const connectOther = () =>
+        __setEnvironmentApiOverrideForTests(otherId, {
+          providers: {
+            getExtensions: askOther,
+            saveExtensionMcpServer: saveOther,
+            installExtensionPlugin: saveOther,
+            createExtensionSkill: saveOther,
+          },
+        } as unknown as EnvironmentApi);
+      connectOther();
+      let links = 0;
+      function FollowLink() {
+        const { history } = useRouter();
+        const follow = () => {
+          links += 1;
+          history.push(`/?environment=${otherId}#place=${destination}&n=${links}`);
+        };
+        return (
+          <>
+            <button onClick={follow}>Follow link</button>
+            <button onClick={() => history.push(`/?environment=${hereId}#place=plugins.apps&n=1`)}>
+              Link back
+            </button>
+            <button
+              onClick={() =>
+                history.push(
+                  `/?environment=${otherId}&project=/Users/will/code/GameIdea#place=plugins.installed&n=2`,
+                )
+              }
+            >
+              Project link
+            </button>
+          </>
+        );
+      }
+      function Visit() {
+        usePlaceArrival();
+        const [visiting, setVisiting] = useState(true);
+        return (
+          <>
+            <button onClick={() => setVisiting(!visiting)}>{visiting ? "Leave" : "Return"}</button>
+            {visiting ? <ExtensionsSettingsPanel /> : null}
+          </>
+        );
+      }
+      await renderWithTestRouter(
+        <TestAppProviders>
+          <FollowLink />
+          <Visit />
+        </TestAppProviders>,
+      );
+      // The page keeps its last tab too.
+      await page.getByRole("tab", { name: /Plugins/i }).click();
+      return {
+        hereId,
+        otherId,
+        pickHere: async () => {
+          await page.getByRole("button", { name: "Plugin scope" }).click();
+          await page.getByTestId(`extension-scope-machine-${hereId}`).click();
+        },
+        followLink: async () => {
+          // Without the pointer, which an open window keeps from it.
+          (page.getByText("Follow link").element() as HTMLElement).click();
+          await expect.element(page.getByText("All projects · Windows PC")).toBeVisible();
+          await vi.waitFor(() => expect(askOther).toHaveBeenCalled());
+        },
+        visitAgain: async () => {
+          await page.getByRole("button", { name: "Leave", exact: true }).click();
+          await page.getByRole("button", { name: "Return", exact: true }).click();
+        },
+        otherAnswers: (list = inventoryOf("Windows plugin")) => otherList.settle(list),
+        /** Drops the linked computer long enough for the page to let go of its list, then brings
+         *  it back with `list`. */
+        reconnectOther: async (list: Inventory) => {
+          const notice = page.getByText("Windows PC is not connected.");
+          vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+          onTestFinished(() => void vi.useRealTimers());
+          __resetEnvironmentApiOverridesForTests();
+          savedComputersHarness.unreachable.add(otherId);
+          savedComputersHarness.patchRuntime(otherId, { connectionState: "disconnected" });
+          await expect.element(notice).toBeInTheDocument();
+          await vi.waitFor(() => expect(page.getByText("Windows plugin").query()).toBeNull());
+          askOther.mockResolvedValue(list);
+          savedComputersHarness.unreachable.delete(otherId);
+          connectOther();
+          savedComputersHarness.patchRuntime(otherId, { connectionState: "connected" });
+          await expect.element(notice).not.toBeInTheDocument();
+          await pageTakesAnswer();
+        },
+        saveOther,
+        signInStatus,
+        changeSaves: async (result: object | Promise<object> = {}) => {
+          changeSaved.settle(result);
+          await pageTakesAnswer();
+        },
+      };
+    }
+
+    it("takes one computer's plugins off the page as soon as a link opens another's", async () => {
+      const { followLink, otherAnswers } = await openBesideLink("link");
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+
+      await followLink();
+      expect(page.getByText("Local plugin").query()).toBeNull();
+
+      otherAnswers();
+      await expect.element(page.getByText("Windows plugin")).toBeVisible();
+    });
+
+    it("scrolls to Apps on the linked computer, even when the previous one also has Apps", async () => {
+      const { followLink, otherAnswers } = await openBesideLink(
+        "apps",
+        undefined,
+        undefined,
+        "plugins.apps",
+      );
+      const apps = () => document.querySelector('[data-place="plugins.apps"]');
+      await vi.waitFor(() => expect(apps()).not.toBeNull());
+      const scroll = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+      onTestFinished(() => scroll.mockRestore());
+      await followLink();
+      expect(apps()).toBeNull();
+      otherAnswers();
+      await vi.waitFor(() => {
+        expect(apps()).not.toBeNull();
+        expect(scroll.mock.contexts).toContain(apps());
+      });
+    });
+
+    it("does not scroll to another computer's Apps if the user moves on before the link loads", async () => {
+      const { followLink, pickHere } = await openBesideLink(
+        "apps-return",
+        undefined,
+        undefined,
+        "plugins.apps",
+      );
+      const apps = () => document.querySelector('[data-place="plugins.apps"]');
+      await vi.waitFor(() => expect(apps()).not.toBeNull());
+      await followLink();
+      expect(apps()).toBeNull();
+      const scroll = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+      onTestFinished(() => scroll.mockRestore());
+      await pickHere();
+      await vi.waitFor(() => expect(apps()).not.toBeNull());
+      await pageTakesAnswer();
+      expect(scroll.mock.contexts).not.toContain(apps());
+    });
+
+    it("honors a manual pick while a link waits for its project to be listed", async () => {
+      const { otherId, pickHere } = await openBesideLink("pending-project");
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+      await page.getByRole("button", { name: "Project link" }).click();
+      await pickHere();
+      onTestFinished(() => useStore.getState().removeEnvironmentState(otherId));
+      seedGameIdea(otherId);
+      await page.getByRole("button", { name: "Plugin scope" }).click();
+      await expect.element(page.getByRole("menuitem", { name: /GameIdea/ })).toBeVisible();
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+    });
+
+    it("checks the destination even when two Apps links have the same click number", async () => {
+      const { followLink, otherAnswers } = await openBesideLink(
+        "repeat-click",
+        undefined,
+        undefined,
+        "plugins.apps",
+      );
+      await followLink();
+      otherAnswers();
+      await expect.element(page.getByText("Windows plugin")).toBeVisible();
+      const previous = document.querySelector('[data-place="plugins.apps"]');
+      expect(previous).not.toBeNull();
+      const scroll = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+      onTestFinished(() => scroll.mockRestore());
+      await page.getByRole("button", { name: "Link back" }).click();
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+      await vi.waitFor(() =>
+        expect(scroll.mock.contexts).toContain(
+          document.querySelector('[data-place="plugins.apps"]'),
+        ),
+      );
+      expect(scroll.mock.contexts).not.toContain(previous);
+    });
+
+    it("hides the machine list while a project on that computer loads", async () => {
+      const project = held<Inventory>();
+      const askHere = vi.fn(async ({ cwd }: { cwd?: string }) =>
+        cwd ? project.promise : inventoryOf("Local plugin"),
+      );
+      const { hereId } = await openBesideLink("project", askHere);
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+      onTestFinished(() => useStore.getState().removeEnvironmentState(hereId));
+      const cwd = seedGameIdea(hereId);
+
+      await page.getByRole("button", { name: "Plugin scope" }).click();
+      await page.getByRole("menuitem", { name: /GameIdea/i }).click();
+
+      await vi.waitFor(() =>
+        expect(askHere).toHaveBeenCalledWith(expect.objectContaining({ cwd })),
+      );
+      expect(page.getByText("Local plugin").query()).toBeNull();
+      project.settle(inventoryOf("Project plugin"));
+      await expect.element(page.getByText("Project plugin")).toBeVisible();
+    });
+
+    it("closes the catalog when the selected computer is removed", async () => {
+      const { followLink, otherAnswers } = await openBesideLink("removed");
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+      await followLink();
+      otherAnswers();
+      await expect.element(page.getByText("Windows plugin")).toBeVisible();
+      await page.getByRole("button", { name: "Browse catalog" }).click();
+      await expect.element(page.getByRole("dialog")).toBeVisible();
+
+      savedComputersHarness.reset();
+
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    it("never asks the computer a link opened for the first one's plugin icons", async () => {
+      const { followLink } = await openBesideLink("icons");
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+      // Catch changes to an existing icon's address, even before the page is painted.
+      const asked: string[] = [];
+      const observer = new MutationObserver((changes) => {
+        asked.push(...changes.map(({ target }) => (target as HTMLImageElement).src));
+      });
+      onTestFinished(() => observer.disconnect());
+      observer.observe(document.body, { subtree: true, attributeFilter: ["src"] });
+
+      await followLink();
+
+      expect(asked).toEqual([]);
+    });
+
+    /** Record changes and replacements, even if React removes the row before the next paint. */
+    function watchAccountMarks(panel: Element) {
+      const marks = new Set<string>();
+      const observer = new MutationObserver((changes) => {
+        for (const { type, target, oldValue, addedNodes } of changes) {
+          // Several changes to the same badge can arrive in one batch.
+          if (oldValue) marks.add(oldValue);
+          for (const node of type === "attributes" ? [target] : addedNodes) {
+            if (!(node instanceof HTMLElement)) continue;
+            const mark =
+              node.dataset.accountMark ??
+              node.querySelector<HTMLElement>("[data-account-mark]")?.dataset.accountMark;
+            if (mark) marks.add(mark);
+          }
+        }
+      });
+      onTestFinished(() => observer.disconnect());
+      observer.observe(panel, {
+        subtree: true,
+        childList: true,
+        attributeFilter: ["data-account-mark"],
+        attributeOldValue: true,
+      });
+      return marks;
+    }
+
+    it("never shows another computer's account letter on an installed plugin", async () => {
+      const { followLink, otherAnswers } = await openBesideLink("account-marks");
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+      const panel = document.getElementById("extensions-tab-plugins")!;
+      const mark = () =>
+        panel.querySelector<HTMLElement>("[data-account-mark]")?.dataset.accountMark;
+      expect(mark()).toBe("H");
+      const changes = watchAccountMarks(panel);
+
+      await followLink();
+
+      expect(mark()).toBeUndefined();
+      expect([...changes]).toEqual([]);
+      otherAnswers();
+      await expect.element(page.getByText("Windows plugin")).toBeVisible();
+      expect(mark()).toBe("W");
+      expect([...changes]).toEqual(["W"]);
+    });
+
+    it("shows the computer a link opened when a change on the first one finishes late", async () => {
+      const { followLink, otherAnswers, changeSaves } = await openBesideLink("late");
+      await page.getByRole("switch", { name: "Disable Local plugin" }).click();
+      await followLink();
+
+      await changeSaves();
+      otherAnswers();
+
+      await expect.element(page.getByText("Windows plugin")).toBeVisible();
+    });
+
+    it("keeps the plugins on the page when the computer on show is picked again", async () => {
+      const { pickHere } = await openBesideLink("again");
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+
+      await pickHere();
+
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+    });
+
+    it("checks a computer's connections again when it is opened again after a late change", async () => {
+      const askHere = vi.fn(async (request: { includeMcpServers?: boolean }) =>
+        inventoryOf("Local plugin", request.includeMcpServers ? {} : { connections: null }),
+      );
+      const { followLink, pickHere, changeSaves } = await openBesideLink("recheck", askHere);
+      await expect.element(page.getByText("docs-server")).toBeVisible();
+      await page.getByRole("switch", { name: "Disable Local plugin" }).click();
+      await followLink();
+      await changeSaves();
+      askHere.mockClear();
+
+      await pickHere();
+
+      await expect.element(page.getByText("docs-server")).toBeVisible();
+      expect(askHere).toHaveBeenLastCalledWith(
+        expect.objectContaining({ includeMcpServers: true }),
+      );
+    });
+
+    it("shows a late change on the first computer, not an answer from before it", async () => {
+      const check = held<Inventory>();
+      const askHere = vi
+        .fn(async () => inventoryOf("Local plugin", { enabled: false }))
+        .mockResolvedValueOnce(inventoryOf("Local plugin", { connections: null }))
+        .mockReturnValueOnce(check.promise);
+      const { followLink, pickHere, changeSaves } = await openBesideLink("changed", askHere);
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(2));
+      await page.getByRole("switch", { name: "Disable Local plugin" }).click();
+      await followLink();
+      await changeSaves();
+      check.settle(inventoryOf("Local plugin"));
+      await pageTakesAnswer();
+
+      await pickHere();
+
+      await expect.element(page.getByRole("switch", { name: "Enable Local plugin" })).toBeVisible();
+    });
+
+    it("shows a change made on this visit, not an answer the last one still waited for", async () => {
+      const lastVisit = held<Inventory>();
+      const askHere = vi
+        .fn(async () => inventoryOf("Local plugin", { enabled: false }))
+        // Each visit reads the list, then checks the connections.
+        .mockResolvedValueOnce(inventoryOf("Local plugin", { connections: null }))
+        .mockReturnValueOnce(lastVisit.promise)
+        .mockResolvedValueOnce(inventoryOf("Local plugin", { connections: null }))
+        .mockReturnValueOnce(held<Inventory>().promise);
+      const { visitAgain, changeSaves } = await openBesideLink("visit", askHere);
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(2));
+      await visitAgain();
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(4));
+      await page.getByRole("switch", { name: "Disable Local plugin" }).click();
+      await changeSaves();
+      await expect.element(page.getByRole("switch", { name: "Enable Local plugin" })).toBeVisible();
+      lastVisit.settle(inventoryOf("Local plugin"));
+      await pageTakesAnswer();
+
+      await visitAgain();
+
+      await expect.element(page.getByRole("switch", { name: "Enable Local plugin" })).toBeVisible();
+    });
+
+    it("keeps an action's result with the computer it ran on", async () => {
+      const { followLink, otherAnswers, pickHere, changeSaves } = await openBesideLink(
+        "last-action",
+        async () => inventoryOf("Shared plugin"),
+      );
+      const dialog = page.getByRole("dialog");
+      const disable = dialog.getByRole("button", { name: "Disable", exact: true });
+      const lastAction = dialog.getByText("Last action");
+      await page.getByText("Shared plugin").click();
+      await disable.click();
+      await expect.element(lastAction).toBeVisible();
+
+      // The other computer has the same plugin, open when the first one answers.
+      await followLink();
+      otherAnswers(inventoryOf("Shared plugin"));
+      await page.getByText("Shared plugin").click();
+      await expect.element(disable).toBeEnabled();
+      expect(lastAction.query()).toBeNull();
+      await changeSaves({ effectiveEnabled: false });
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      expect(lastAction.query()).toBeNull();
+      expect(dialog.getByText("Plugin disabled.").query()).toBeNull();
+
+      await userEvent.keyboard("{Escape}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      await pickHere();
+      await page.getByText("Shared plugin").click();
+      await expect.element(dialog.getByText("Done", { exact: true })).toBeVisible();
+    });
+
+    it("shows nothing of a sign-in whose dialog closed before it ended", async () => {
+      const { changeSaves, signInStatus } = await openBesideLink("sign-in", async () => {
+        const list = inventoryOf("Local plugin", { connections: ["docs-server", "wiki-server"] });
+        const [codex] = list.providers;
+        const mcpServers = codex!.mcpServers.map((server) => ({
+          ...server,
+          status: "Not logged in",
+        }));
+        return { ...list, providers: [{ ...codex!, mcpServers }] };
+      });
+      const dialog = page.getByRole("dialog");
+      await page.getByText("docs-server").click();
+      await dialog.getByRole("button", { name: "Authorize" }).click();
+      await vi.waitFor(() => expect(signInStatus).toHaveBeenCalled(), { timeout: 5_000 });
+      await userEvent.keyboard("{Escape}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      await page.getByText("wiki-server").click();
+      await expect.element(dialog.getByRole("heading", { name: "wiki-server" })).toBeVisible();
+
+      await changeSaves({ status: "running", message: "Waiting for the browser" });
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      expect(dialog.getByText(/Waiting for the browser/).query()).toBeNull();
+
+      // It never learned how the sign-in ended, so it names no result.
+      await userEvent.keyboard("{Escape}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      await page.getByText("docs-server").click();
+      await expect.element(dialog.getByRole("heading", { name: "docs-server" })).toBeVisible();
+      await expect.element(dialog.getByText("Last action")).not.toBeInTheDocument();
+    });
+
+    /** Codex, then Antigravity, whose connections can be added and switched on the page. */
+    const withAntigravity = (
+      codex = inventoryOf("Local plugin"),
+      connections = ["docs-server"],
+      enabled = true,
+    ) => ({
+      ...codex,
+      providers: [
+        ...codex.providers,
+        ...inventoryOf("Antigravity plugin", { connections }).providers.map((provider) => ({
+          ...provider,
+          instanceId: ProviderInstanceId.make("antigravity"),
+          driver: ProviderDriverKind.make("antigravity"),
+          displayName: "Antigravity",
+          capabilities: { ...provider.capabilities, mcpServerManage: true },
+          mcpServers: provider.mcpServers.map((server) => ({
+            ...server,
+            enabled,
+            status: enabled ? server.status : "Disabled",
+            canToggle: true,
+          })),
+        })),
+      ],
+    });
+
+    /** Answers from that list, with only the provider asked for when there is one. */
+    const answersFrom = (list: Inventory) => async (request: { providerInstanceId?: string }) => ({
+      ...list,
+      providers: list.providers.filter(
+        ({ instanceId }) => instanceId === (request.providerInstanceId ?? instanceId),
+      ),
+    });
+
+    it("keeps a disabled plugin when a connection save from an earlier visit finishes late", async () => {
+      const reload = held<Inventory>();
+      const changed = withAntigravity(
+        inventoryOf("Local plugin", { enabled: false }),
+        undefined,
+        false,
+      );
+      const askHere = vi
+        .fn(answersFrom(changed))
+        .mockResolvedValueOnce(withAntigravity())
+        .mockReturnValueOnce(reload.promise);
+      const { visitAgain, changeSaves } = await openBesideLink("visits", askHere, async () => ({}));
+      await page.getByRole("switch", { name: "Disable docs-server" }).click();
+      await visitAgain();
+      await page.getByRole("switch", { name: "Disable Local plugin" }).click();
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(2));
+
+      // The earlier visit reads the changed connection before the plugin reload arrives.
+      await changeSaves();
+      reload.settle(changed);
+      await expect.element(page.getByRole("switch", { name: "Enable Local plugin" })).toBeVisible();
+      await visitAgain();
+
+      await expect.element(page.getByRole("switch", { name: "Enable Local plugin" })).toBeVisible();
+      await expect.element(page.getByRole("switch", { name: "Enable docs-server" })).toBeVisible();
+    });
+
+    it("shows a change on the next visit when a second one stopped its reload", async () => {
+      const askHere = vi
+        .fn(answersFrom(withAntigravity(inventoryOf("Local plugin", { enabled: false }))))
+        .mockResolvedValueOnce(withAntigravity())
+        // The reload for the first change.
+        .mockReturnValueOnce(held<Inventory>().promise);
+      const { visitAgain, changeSaves } = await openBesideLink("overlap", askHere);
+      await page.getByRole("switch", { name: "Disable Local plugin" }).click();
+      await changeSaves();
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(2));
+      await page.getByRole("switch", { name: "Disable docs-server" }).click();
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(3));
+      expect(askHere).toHaveBeenLastCalledWith(
+        expect.objectContaining({ includeMcpServers: true }),
+      );
+      await pageTakesAnswer();
+
+      await visitAgain();
+
+      await expect.element(page.getByRole("switch", { name: "Enable Local plugin" })).toBeVisible();
+    });
+
+    it("shows every provider when a change to one finishes while the page loads again", async () => {
+      const unanswered = held<Inventory>().promise;
+      const askHere = vi
+        .fn(answersFrom(withAntigravity()))
+        .mockResolvedValueOnce(withAntigravity(inventoryOf("Local plugin", { connections: null })))
+        // The check of Codex's connections, then the load on the way back.
+        .mockReturnValueOnce(unanswered)
+        .mockReturnValueOnce(unanswered);
+      const { followLink, pickHere, changeSaves } = await openBesideLink("providers", askHere);
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(2));
+      await page.getByRole("switch", { name: "Disable docs-server" }).click();
+      await followLink();
+      await pickHere();
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(3));
+
+      await changeSaves();
+
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+    });
+
+    it.each([
+      { run: "browse", opened: "the catalog", button: "Browse catalog" },
+      { run: "connect", opened: "a connection's form", button: "Add connection" },
+    ])("closes $opened once a link opens another computer", async ({ run, button }) => {
+      const { followLink } = await openBesideLink(run, async () => withAntigravity());
+      await page.getByRole("button", { name: button }).click();
+      await expect.element(page.getByRole("dialog")).toBeVisible();
+
+      await followLink();
+
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    const connectionForm = () => ({
+      openForm: async () => {
+        await page.getByRole("button", { name: "Add connection" }).click();
+        await page
+          .getByPlaceholder("https://mcp.posthog.com/mcp", { exact: true })
+          .fill("https://api.example.com/mcp");
+      },
+      name: page.getByPlaceholder("posthog", { exact: true }),
+      save: page.getByRole("button", { name: "Add connection" }).last(),
+    });
+
+    it.each([
+      { run: "namesake-before", ends: "before", steps: ["changeSaves", "followLink"] as const },
+      { run: "namesake-after", ends: "after", steps: ["followLink", "changeSaves"] as const },
+    ])(
+      "opens no connection of the same name on another computer when a save ends just $ends the link",
+      async ({ run, steps: [first, second] }) => {
+        // The reload that follows the save never answers.
+        const askHere = vi
+          .fn(() => held<Inventory>().promise)
+          .mockResolvedValueOnce(withAntigravity());
+        const opened = await openBesideLink(run, askHere);
+        const { openForm, name, save } = connectionForm();
+        await openForm();
+        await name.fill("docs-server");
+        await save.click();
+        await opened[first]();
+        await opened[second]();
+
+        opened.otherAnswers({
+          ...withAntigravity(inventoryOf("Windows plugin")),
+          generatedAt: "2026-11-24T12:01:00.000Z",
+        });
+
+        // An open window would keep this click from the page.
+        await page.getByText("Windows plugin").click();
+        await expect.element(page.getByRole("heading", { name: "Windows plugin" })).toBeVisible();
+      },
+    );
+
+    it.each([
+      { run: "saved", outcome: "saves", result: async () => ({}) },
+      { run: "refused", outcome: "fails", result: () => Promise.reject(new Error("Name taken")) },
+    ])(
+      "leaves another computer's form alone when the first one's $outcome late",
+      async ({ run, result }) => {
+        const { followLink, otherAnswers, saveOther, changeSaves } = await openBesideLink(
+          run,
+          async () => withAntigravity(),
+        );
+        const { openForm, name, save } = connectionForm();
+        await openForm();
+        await name.fill("for-here");
+        await save.click();
+        await followLink();
+        otherAnswers(withAntigravity(inventoryOf("Windows plugin")));
+        await openForm();
+
+        const notice = vi.spyOn(toastManager, "add");
+        onTestFinished(() => notice.mockRestore());
+        await changeSaves(result());
+        if (run === "refused") {
+          await vi.waitFor(() =>
+            expect(notice).toHaveBeenCalledWith(
+              expect.objectContaining({
+                type: "error",
+                title: "Couldn't save the connection (This device)",
+                description: "Name taken",
+              }),
+            ),
+          );
+        }
+
+        // The form can be saved once the name is drawn, and so is anything that came before it.
+        await name.fill("for-windows");
+        await expect.element(save).toBeEnabled();
+        expect(page.getByText("Name taken").query()).toBeNull();
+        await save.click();
+        expect(saveOther).toHaveBeenCalledWith(expect.objectContaining({ name: "for-windows" }));
+      },
+    );
+
+    /** The linked computer, with one account per name that can take each form's save. */
+    const withAccounts = (...names: ReadonlyArray<string>) => {
+      const list = inventoryOf("Windows plugin");
+      const codex = list.providers[0]!;
+      return {
+        ...list,
+        providers: [
+          { ...codex, capabilities: { ...codex.capabilities, skillCreate: false } },
+          ...names.map((name) => ({
+            ...codex,
+            instanceId: ProviderInstanceId.make(name.toLowerCase()),
+            driver: ProviderDriverKind.make("antigravity"),
+            displayName: name,
+            capabilities: {
+              ...codex.capabilities,
+              mcpServerManage: true,
+              pluginSourceInstall: true,
+              skillCreate: true,
+            },
+            plugins: [],
+            mcpServers: [],
+          })),
+        ],
+      };
+    };
+    const pickAccount = async (name: string) => {
+      await page.getByRole("dialog").getByRole("combobox").click();
+      await page.getByRole("option", { name }).click();
+    };
+
+    it.each([
+      {
+        run: "drop-connection",
+        form: "a new connection",
+        open: "Add connection",
+        fill: async () => {
+          await page
+            .getByPlaceholder("https://mcp.posthog.com/mcp", { exact: true })
+            .fill("https://api.example.com/mcp");
+          await page.getByPlaceholder("posthog", { exact: true }).fill("private-api");
+        },
+        save: "Add connection",
+        saved: { name: "private-api", url: "https://api.example.com/mcp" },
+      },
+      {
+        run: "drop-source",
+        form: "a plugin from source",
+        open: "Install from source",
+        fill: () => page.getByPlaceholder(/github\.com/).fill("https://github.com/acme/tools"),
+        save: "Install plugin",
+        saved: { source: "https://github.com/acme/tools" },
+      },
+      {
+        run: "drop-skill",
+        form: "a new skill",
+        tab: /Skills/i,
+        open: "New skill",
+        fill: () => page.getByPlaceholder("review-checklist").fill("release-notes"),
+        save: "Create skill",
+        saved: { name: "release-notes" },
+      },
+    ])(
+      "saves $form to the account picked before its computer dropped and came back",
+      async ({ run, tab, open, fill, save, saved }) => {
+        const { followLink, otherAnswers, reconnectOther, saveOther } = await openBesideLink(run);
+        await followLink();
+        otherAnswers(withAccounts("Personal", "Work"));
+        if (tab) await page.getByRole("tab", { name: tab }).click();
+        await page.getByRole("button", { name: open }).click();
+        await pickAccount("Work");
+        await fill();
+
+        await reconnectOther(withAccounts("Personal", "Work"));
+
+        await page.getByRole("dialog").getByRole("button", { name: save }).click();
+        expect(saveOther).toHaveBeenCalledWith(
+          expect.objectContaining({ ...saved, providerInstanceId: "work" }),
+        );
+      },
+    );
+
+    it("asks for an account again when the one picked is gone, keeping what was typed", async () => {
+      const { followLink, otherAnswers, reconnectOther, saveOther } =
+        await openBesideLink("account-gone");
+      await followLink();
+      otherAnswers(withAccounts("Personal", "Work"));
+      const { openForm, name } = connectionForm();
+      await openForm();
+      await pickAccount("Work");
+      await name.fill("private-api");
+
+      await reconnectOther(withAccounts("Personal"));
+
+      const dialog = page.getByRole("dialog");
+      const save = dialog.getByRole("button", { name: "Add connection" });
+      await expect.element(dialog.getByText("Choose an account")).toBeVisible();
+      await expect.element(save).toBeDisabled();
+      await pickAccount("Personal");
+      await save.click();
+      expect(saveOther).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "private-api", providerInstanceId: "personal" }),
+      );
+    });
+
+    it("reports a failed connection save even after the user leaves and returns", async () => {
+      const { changeSaves } = await openBesideLink("leave-form", async () => withAntigravity());
+      const { openForm, name, save } = connectionForm();
+      await openForm();
+      await name.fill("for-here");
+      await save.click();
+      (page.getByText("Leave", { exact: true }).element() as HTMLElement).click();
+      await page.getByRole("button", { name: "Return", exact: true }).click();
+      const notice = vi.spyOn(toastManager, "add");
+      onTestFinished(() => notice.mockRestore());
+      await changeSaves(Promise.reject(new Error("Name taken")));
+      await vi.waitFor(() =>
+        expect(notice).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "error",
+            title: "Couldn't save the connection (This device)",
+            description: "Name taken",
+          }),
+        ),
+      );
+    });
+
+    it("keeps the list for the next visit after two quick changes to one provider", async () => {
+      const connections = ["docs-server", "wiki-server"];
+      const askHere = vi
+        .fn(answersFrom(withAntigravity(undefined, connections, false)))
+        .mockResolvedValueOnce(withAntigravity(undefined, connections))
+        // The reload for the first change, which the second one's takes over.
+        .mockReturnValueOnce(held<Inventory>().promise);
+      const { visitAgain, changeSaves } = await openBesideLink("same", askHere);
+      await page.getByRole("switch", { name: "Disable wiki-server" }).click();
+      await changeSaves();
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(2));
+      await page.getByRole("switch", { name: "Disable docs-server" }).click();
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(3));
+      await pageTakesAnswer();
+
+      await visitAgain();
+      await pageTakesAnswer();
+
+      await expect.element(page.getByText("wiki-server")).toBeVisible();
+      await expect
+        .element(page.getByRole("switch", { name: "Enable wiki-server" }))
+        .toHaveAttribute("aria-checked", "false");
+      await expect
+        .element(page.getByRole("switch", { name: "Enable docs-server" }))
+        .toHaveAttribute("aria-checked", "false");
+      expect(askHere).toHaveBeenCalledTimes(3);
+    });
+
+    it("shows a computer's newer list when an older answer for it lands later", async () => {
+      const first = held<Inventory>();
+      const askHere = vi
+        .fn(async () => inventoryOf("Newer plugin"))
+        .mockReturnValueOnce(first.promise);
+      const { followLink, pickHere } = await openBesideLink("newer", askHere);
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(1));
+      await followLink();
+      await pickHere();
+      await expect.element(page.getByText("Newer plugin")).toBeVisible();
+      await followLink();
+      first.settle(inventoryOf("Older plugin"));
+      await pageTakesAnswer();
+
+      await pickHere();
+
+      await expect.element(page.getByText("Newer plugin")).toBeVisible();
+    });
+
+    /** Leaves this device while it is asked for the `asked`th time, and has that answer land just as
+     *  it is opened again. */
+    async function openAgainAsAnswerLands(
+      run: string,
+      askHere: Parameters<typeof openBesideLink>[1],
+      asked: number,
+      answer: () => void,
+    ) {
+      const { hereId, followLink, changeSaves } = await openBesideLink(run, askHere);
+      await vi.waitFor(() => expect(askHere).toHaveBeenCalledTimes(asked));
+      await followLink();
+      await page.getByRole("button", { name: "Plugin scope" }).click();
+      const here = page.getByTestId(`extension-scope-machine-${hereId}`);
+      await expect.element(here).toBeVisible();
+
+      // The page has looked for a kept list by the time the click returns, and asks again only
+      // on a timer, so the answer always lands in between.
+      flushSync(() => (here.element() as HTMLElement).click());
+      answer();
+      return { changeSaves };
+    }
+
+    it("shows a computer whose first answer lands just as it is opened again", async () => {
+      const first = held<Inventory>();
+      // Asked again, it never answers, so only the first answer can fill the page.
+      const askHere = vi.fn(() => held<Inventory>().promise).mockReturnValueOnce(first.promise);
+
+      await openAgainAsAnswerLands("back", askHere, 1, () =>
+        first.settle(inventoryOf("Local plugin")),
+      );
+
+      await expect.element(page.getByText("Local plugin")).toBeVisible();
+      await expect.element(page.getByText(/^Loaded .+ in \d/)).toBeVisible();
+    });
+
+    it("takes a disabled plugin's connection off a list whose check landed late", async () => {
+      const check = held<Inventory>();
+      const askHere = vi
+        .fn(async (request: { includeMcpServers?: boolean }) =>
+          inventoryOf("Local plugin", {
+            enabled: false,
+            connections: request.includeMcpServers ? [] : null,
+          }),
+        )
+        .mockResolvedValueOnce(inventoryOf("Local plugin", { connections: null }))
+        .mockReturnValueOnce(check.promise);
+      const { changeSaves } = await openAgainAsAnswerLands("back-change", askHere, 2, () =>
+        check.settle(inventoryOf("Local plugin")),
+      );
+      await expect.element(page.getByText("docs-server")).toBeVisible();
+      await page.getByText("Local plugin").click();
+      await page.getByRole("button", { name: "Disable", exact: true }).click();
+
+      await changeSaves();
+
+      await expect.element(page.getByText("docs-server")).not.toBeInTheDocument();
+    });
   });
 });

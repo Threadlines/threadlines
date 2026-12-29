@@ -8,6 +8,7 @@
  */
 import {
   type AuthSessionId,
+  type ChatReadError,
   EnvironmentId,
   PeerRpcError,
   PeerRpcGroup,
@@ -41,6 +42,11 @@ import { RelayDeviceRepository } from "../relay/RelayDeviceRepository.ts";
 import { RelayHost } from "../relay/RelayHost.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { isLoopbackHost } from "../startupAccess.ts";
+import {
+  ChatReadGate,
+  type ChatReadGateShape,
+  type ChatReadLink,
+} from "../chatReads/ChatReadGate.ts";
 import { OutsideAgentLinks } from "../outsideAgents/OutsideAgentLinks.ts";
 import { OutsideToolRunner } from "../outsideAgents/OutsideToolRunner.ts";
 import { ComputerLinks } from "./ComputerLinks.ts";
@@ -81,6 +87,9 @@ export const makePeerRpcLayer = (input: {
       const outsideLinks = yield* Effect.serviceOption(OutsideAgentLinks);
       const outsideTools = yield* Effect.serviceOption(OutsideToolRunner);
 
+      // Its agents finding and reading chats here, when this server lets them.
+      const chatReads = yield* Effect.serviceOption(ChatReadGate);
+
       const failed = (detail: string) => new PeerRpcError({ detail });
 
       /**
@@ -120,6 +129,20 @@ export const makePeerRpcLayer = (input: {
             : Effect.fail(failed(PEER_LINK_REMOVED)),
         ),
       );
+
+      /** One call about reading chats here, by the link as it is now. */
+      const readingChats = <A>(
+        use: (gate: ChatReadGateShape, link: ChatReadLink) => Effect.Effect<A, ChatReadError>,
+      ) =>
+        Effect.gen(function* () {
+          if (Option.isNone(chatReads)) {
+            return yield* failed("This computer can't share its chats with linked computers.");
+          }
+          const link = yield* currentLink;
+          return yield* use(chatReads.value, link).pipe(
+            Effect.mapError((error) => failed(error.detail)),
+          );
+        });
 
       /** Unexpected trouble becomes a plain refusal for the asking computer. */
       const guarded = <A>(effect: Effect.Effect<A, PeerRpcError>) =>
@@ -231,6 +254,7 @@ export const makePeerRpcLayer = (input: {
             moveAdoptsChildren: true,
             threadFiling: true,
             outsideAgents: true,
+            ...(Option.isSome(chatReads) ? { chatReads: true } : {}),
           } satisfies PeerDescriptor;
         });
 
@@ -294,6 +318,27 @@ export const makePeerRpcLayer = (input: {
           guarded(Effect.flatMap(currentLink, (link) => linkMoves.abort(link, payload))),
         "peer.move.readiness": (payload) =>
           guarded(Effect.flatMap(currentLink, (link) => linkMoves.readiness(link, payload))),
+        // Agents there finding and reading chats here (docs/design/reading-chats.md).
+        "peer.chats.search": ({ asker, ...request }) =>
+          guarded(readingChats((gate, link) => gate.search({ asker, link }, request))),
+        "peer.chats.read": ({ asker, ...request }) =>
+          guarded(readingChats((gate, link) => gate.read({ asker, link }, request))),
+        "peer.chats.readable": ({ asker, threadIds }) =>
+          guarded(
+            readingChats((gate, link) =>
+              Effect.map(gate.readable({ asker, link }, threadIds), (readable) => ({
+                threadIds: readable,
+              })),
+            ),
+          ),
+        "peer.chats.requests": ({ requestIds }) =>
+          guarded(
+            readingChats((gate, link) =>
+              Effect.map(gate.requestStates(link.deviceId, requestIds), (requests) => ({
+                requests,
+              })),
+            ),
+          ),
         // Outside agents connected on the asking computer (OutsideAgentLinks).
         "peer.outside.ask": (payload) =>
           guarded(Effect.flatMap(outsideLink, ({ link, links }) => links.ask(link, payload))),

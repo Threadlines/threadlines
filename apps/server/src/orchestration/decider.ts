@@ -101,6 +101,7 @@ import {
   requestCeilingRefusal,
   stopReachOf,
 } from "@threadlines/shared/childThreads";
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { leadSetRefusal } from "@threadlines/shared/projectLead";
 import {
   keepCleanupScript,
@@ -1532,6 +1533,17 @@ function decideFollowUpSubmit(
       command.participantId !== undefined
         ? command.participantId
         : sessionSlotParticipantId(targetThread.session);
+    // Threadlines telling an agent it may read chats is a yes to that and no
+    // more: what the user stopped or paused stays so until they write.
+    const lifted = (base: () => ReturnType<typeof withEventBase>) =>
+      isChatReadAnswerMessage(command.message.messageId)
+        ? []
+        : [
+            ...resetAgentRequestsForUser(targetThread, base, command.createdAt),
+            ...resetChildRequestsForUser(targetThread, base, command.createdAt, {
+              keepsPassBlock: !personWrote(command),
+            }),
+          ];
     // A steer that missed its turn, queued again, was written before any
     // question asked since: it closed the older ones when the user sent it.
     const closedQuestions =
@@ -1572,43 +1584,34 @@ function decideFollowUpSubmit(
           commandId: command.commandId,
         });
       const ownPick = command.automaticSwitchFromModel ?? pickBehindBackup(targetThread, command);
-      return withLeadingEvents(
-        [
-          ...resetAgentRequestsForUser(targetThread, userBase, command.createdAt),
-          ...resetChildRequestsForUser(targetThread, userBase, command.createdAt, {
-            keepsPassBlock: !personWrote(command),
-          }),
-          ...closedQuestions,
-        ],
-        {
-          ...userBase(),
-          type: "thread.follow-up-queued",
-          payload: {
-            threadId: command.threadId,
-            followUp: {
-              messageId: command.message.messageId,
-              text: command.message.text,
-              attachments: command.message.attachments,
-              ...(command.message.skills !== undefined ? { skills: command.message.skills } : {}),
-              ...(command.modelSelection !== undefined
-                ? { modelSelection: command.modelSelection }
-                : {}),
-              ...(ownPick !== undefined ? { automaticSwitchFromModel: ownPick } : {}),
-              ...(addressedAgentId !== null ? { participantId: addressedAgentId } : {}),
-              ...(command.composer !== undefined ? { composer: command.composer } : {}),
-              ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
-              ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
-              ...(command.scheduledTaskId !== undefined
-                ? { scheduledTaskId: command.scheduledTaskId }
-                : {}),
-              ...(options?.overtakes !== undefined ? { overtakes: options.overtakes } : {}),
-              runtimeMode: command.runtimeMode ?? targetThread.runtimeMode,
-              interactionMode: command.interactionMode ?? targetThread.interactionMode,
-              createdAt: command.createdAt,
-            },
+      return withLeadingEvents([...lifted(userBase), ...closedQuestions], {
+        ...userBase(),
+        type: "thread.follow-up-queued",
+        payload: {
+          threadId: command.threadId,
+          followUp: {
+            messageId: command.message.messageId,
+            text: command.message.text,
+            attachments: command.message.attachments,
+            ...(command.message.skills !== undefined ? { skills: command.message.skills } : {}),
+            ...(command.modelSelection !== undefined
+              ? { modelSelection: command.modelSelection }
+              : {}),
+            ...(ownPick !== undefined ? { automaticSwitchFromModel: ownPick } : {}),
+            ...(addressedAgentId !== null ? { participantId: addressedAgentId } : {}),
+            ...(command.composer !== undefined ? { composer: command.composer } : {}),
+            ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
+            ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
+            ...(command.scheduledTaskId !== undefined
+              ? { scheduledTaskId: command.scheduledTaskId }
+              : {}),
+            ...(options?.overtakes !== undefined ? { overtakes: options.overtakes } : {}),
+            runtimeMode: command.runtimeMode ?? targetThread.runtimeMode,
+            interactionMode: command.interactionMode ?? targetThread.interactionMode,
+            createdAt: command.createdAt,
           },
         },
-      );
+      });
     }
     const steerBase = () =>
       withEventBase({
@@ -1619,10 +1622,7 @@ function decideFollowUpSubmit(
       });
     return withLeadingEvents(
       [
-        ...resetAgentRequestsForUser(targetThread, steerBase, command.createdAt),
-        ...resetChildRequestsForUser(targetThread, steerBase, command.createdAt, {
-          keepsPassBlock: !personWrote(command),
-        }),
+        ...lifted(steerBase),
         ...closedQuestions,
         ...keepFastModeOff(
           targetThread,
@@ -2305,7 +2305,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   // Only a real follow-up may bypass routing here. A new direct start from
   // a second client must not slip through just because the slot is occupied.
   const overtaken =
-    submitted.type === "thread.turn.start" && target && isUserTurnStart(submitted, target)
+    submitted.type === "thread.turn.start" &&
+    target &&
+    // A provider pick must pass routing, never steer the account still working.
+    !submitted.handoffFrom &&
+    isUserTurnStart(submitted, target)
       ? continueStillStarting(target, submitted.participantId ?? null)
       : null;
   const usageRoute =
@@ -4849,7 +4853,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             (queued) =>
               ((queued.fromThread?.kind === "report" && queued.fromThread.followUp !== true) ||
                 queued.scheduledTaskId !== undefined ||
-                isQuestionAnswerMessageId(queued.messageId)) &&
+                isQuestionAnswerMessageId(queued.messageId) ||
+                isChatReadAnswerMessage(queued.messageId)) &&
               queued.participantId === participant.id,
           )
           .map((queued): PlannedOrchestrationEvent => ({

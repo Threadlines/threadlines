@@ -33,6 +33,7 @@ import {
   deriveFailedTurnRetryMessageId,
   deriveProviderBackgroundRuns,
   matchDetectedProviderRun,
+  withMatchedProviderRuns,
   deriveProviderSendPreflight,
   deriveProviderAuthReconnectPrompt,
   desktopCapturedScreenshotToFile,
@@ -784,7 +785,6 @@ describe("a move to a backup that Stop called off", () => {
     requestedAt: "2026-12-22T00:00:01.000Z",
     startedAt: null,
     completedAt: null,
-    assistantMessageId: null,
   };
   const refused: ChatMessage = {
     ...moved,
@@ -807,10 +807,6 @@ describe("a move to a backup that Stop called off", () => {
   const switched = switchTo(moved, backup, first);
   const switchedBefore = switchTo(asked, first, firstsOther);
   const backupsOther = { ...backup, instanceId: ProviderInstanceId.make("backup-other") };
-  const withEffort = (pick: ModelSelection, value: string): ModelSelection => ({
-    ...pick,
-    options: [{ id: "reasoningEffort", value }],
-  });
 
   it.each([
     { state: "was called off", thread: chat([asked, moved]), runsOn: undefined },
@@ -866,8 +862,6 @@ describe("a move to a backup that Stop called off", () => {
     readonly draft: ModelSelection;
     readonly latestId: MessageId;
     readonly calledOffId?: MessageId;
-    /** The selection in the message box when the user clicked Retry. */
-    readonly retried?: ModelSelection;
     readonly goesTo: ModelSelection | undefined;
   }>([
     {
@@ -907,59 +901,6 @@ describe("a move to a backup that Stop called off", () => {
       goesTo: undefined,
     },
     {
-      name: "to the first provider's other account when Retry goes there after Stop",
-      thread: chat([asked, moved], firstsOther),
-      draft: first,
-      latestId: asked.id,
-      calledOffId: moved.id,
-      retried: first,
-      goesTo: firstsOther,
-    },
-    {
-      name: "to a third account when a second Retry goes there",
-      thread: chat([asked, switched], backupsOther),
-      draft: firstsOther,
-      latestId: asked.id,
-      calledOffId: moved.id,
-      retried: firstsOther,
-      goesTo: backupsOther,
-    },
-    {
-      name: "to the account the switch chose when a second Retry returns there",
-      thread: chat([asked, switched], backup),
-      draft: firstsOther,
-      latestId: asked.id,
-      calledOffId: moved.id,
-      retried: firstsOther,
-      goesTo: backup,
-    },
-    {
-      name: "nowhere when the user has set an effort after retrying with the default",
-      thread: chat([asked, switched], backupsOther),
-      draft: withEffort(firstsOther, "high"),
-      latestId: asked.id,
-      calledOffId: moved.id,
-      retried: firstsOther,
-      goesTo: undefined,
-    },
-    {
-      name: "nowhere when the user cleared the effort before the switch was undone",
-      thread: chat([asked, switched], first),
-      draft: backup,
-      latestId: moved.id,
-      retried: withEffort(backup, "high"),
-      goesTo: undefined,
-    },
-    {
-      name: "nowhere when the user has picked another model since that Retry",
-      thread: chat([asked, switched], backupsOther),
-      draft: { ...firstsOther, model: "other" },
-      latestId: asked.id,
-      calledOffId: moved.id,
-      retried: firstsOther,
-      goesTo: undefined,
-    },
-    {
       name: "to the backup provider's other account when Retry goes there",
       thread: chat([asked, moved], backupsOther),
       draft: backup,
@@ -994,464 +935,10 @@ describe("a move to a backup that Stop called off", () => {
       latestId: asked.id,
       goesTo: backup,
     },
-  ])("sends the draft $name", ({ thread, draft, latestId, calledOffId, retried, goesTo }) => {
-    const retry = retried && {
-      messageId: moved.id,
-      draft: retried,
-      progress: { turnId: undefined, session: thread.session },
-    };
-
-    const followed = followAutomaticSwitches(thread, draft, { latestId, calledOffId }, retry);
+  ])("sends the draft $name", ({ thread, draft, latestId, calledOffId, goesTo }) => {
+    const followed = followAutomaticSwitches(thread, draft, { latestId, calledOffId });
 
     expect(followed?.moved).toEqual(goesTo);
-  });
-
-  const stayed = chat([asked, switched], backup);
-  const later = "2026-12-22T00:01:00.000Z";
-  it.each([
-    { orchestrationStatus: "interrupted", event: "unchanged", update: {} },
-    { orchestrationStatus: "error", event: "unchanged", update: {} },
-    {
-      orchestrationStatus: "interrupted",
-      event: "older",
-      update: { updatedAt: "2026-12-21T23:59:59.000Z" },
-    },
-    {
-      orchestrationStatus: "error",
-      event: "dismissed",
-      update: { updatedAt: later, lastErrorDismissedAt: later },
-    },
-  ] as const)(
-    "keeps waiting on Retry when the $orchestrationStatus session is $event",
-    ({ orchestrationStatus, update }) => {
-      const thread = {
-        ...stayed,
-        session: {
-          ...stayed.session!,
-          orchestrationStatus,
-          ...(orchestrationStatus === "error" ? { lastError: "Could not start" } : {}),
-        },
-      };
-      const before = { latestId: moved.id, calledOffId: undefined };
-      const retry = {
-        messageId: moved.id,
-        draft: backup,
-        progress: { turnId: undefined, session: thread.session },
-      };
-
-      const next = { ...thread, session: { ...thread.session, ...update } };
-      const followed = followAutomaticSwitches(next, backup, before, retry);
-      expect(followed?.moved).toBeUndefined();
-      expect(followed?.progress).toBeDefined();
-    },
-  );
-
-  it.each([
-    { outcome: "before startup", completedAt: later, continues: true },
-    { outcome: "after startup", completedAt: "2026-12-22T00:03:00.000Z", continues: false },
-    {
-      outcome: "before another account starts",
-      completedAt: "2026-12-22T00:03:00.000Z",
-      nextAccount: firstsOther,
-      continues: true,
-    },
-    { outcome: "without a completion time", completedAt: null, continues: false },
-  ])(
-    "handles an error $outcome without seeing the limit notice",
-    ({ completedAt, nextAccount = backup, continues }) => {
-      const before = { latestId: moved.id, calledOffId: undefined };
-      const retry = {
-        messageId: moved.id,
-        draft: backup,
-        progress: { turnId: undefined, session: stayed.session },
-      };
-      const starting = {
-        ...stayed,
-        session: {
-          ...stayed.session!,
-          orchestrationStatus: "starting" as const,
-          updatedAt: "2026-12-22T00:02:00.000Z",
-        },
-      };
-      const started = followAutomaticSwitches(starting, backup, before, retry);
-      const next = {
-        ...starting,
-        session: {
-          ...starting.session,
-          providerInstanceId: nextAccount.instanceId,
-          updatedAt: "2026-12-22T00:04:00.000Z",
-        },
-        latestTurn: { ...onBackup, state: "error" as const, completedAt },
-      };
-      const followed = followAutomaticSwitches(next, backup, before, {
-        ...retry,
-        progress: started!.progress!,
-      });
-      expect(Boolean(followed?.progress)).toBe(continues);
-    },
-  );
-
-  it.each([
-    { outcome: "previous failure", draft: backup, movesTo: firstsOther, continues: true },
-    { outcome: "failed start", draft: backup, movesTo: undefined, continues: false },
-    {
-      outcome: "failed start with the old turn still visible",
-      draft: backup,
-      movesTo: undefined,
-      continues: false,
-    },
-    {
-      outcome: "failed start after account update",
-      draft: backup,
-      movesTo: undefined,
-      continues: false,
-    },
-    { outcome: "completion", draft: backup, movesTo: firstsOther, continues: false },
-    { outcome: "completion after edit", draft: first, movesTo: undefined, continues: false },
-    {
-      outcome: "Stop on the new account",
-      ranOn: firstsOther,
-      draft: backup,
-      movesTo: firstsOther,
-      continues: false,
-    },
-    {
-      outcome: "Stop on the old account",
-      ranOn: backup,
-      draft: backup,
-      movesTo: undefined,
-      continues: false,
-    },
-    {
-      outcome: "Stop after the new account clears its active turn",
-      ranOn: firstsOther,
-      cleared: true,
-      draft: backup,
-      movesTo: firstsOther,
-      continues: false,
-    },
-    {
-      outcome: "Stop after the old account clears its active turn",
-      ranOn: backup,
-      cleared: true,
-      draft: backup,
-      movesTo: undefined,
-      continues: false,
-    },
-    {
-      outcome: "a delayed Stop from before the limit",
-      ranOn: firstsOther,
-      cleared: true,
-      startedAt: "2026-12-22T00:00:10.000Z",
-      draft: backup,
-      movesTo: undefined,
-      continues: false,
-    },
-  ])(
-    "resolves a held account update on $outcome",
-    ({
-      outcome,
-      ranOn,
-      cleared,
-      startedAt = "2026-12-22T00:02:10.000Z",
-      draft,
-      movesTo,
-      continues,
-    }) => {
-      const before = { latestId: moved.id, calledOffId: undefined };
-      const latestTurn =
-        outcome === "failed start with the old turn still visible"
-          ? {
-              ...onBackup,
-              turnId: TurnId.make("before-retry"),
-              state: "error" as const,
-              completedAt: "2026-12-22T00:00:30.000Z",
-            }
-          : null;
-      const retry = {
-        messageId: moved.id,
-        draft: backup,
-        progress: { turnId: latestTurn?.turnId, session: stayed.session },
-      };
-      let starting = {
-        ...stayed,
-        latestTurn,
-        modelSelection: firstsOther,
-        session: {
-          ...stayed.session!,
-          orchestrationStatus: "starting" as const,
-          lastError: "Limit reached",
-          lastErrorAt: later,
-          updatedAt: "2026-12-22T00:02:00.000Z",
-        },
-      };
-      let held = followAutomaticSwitches(starting, backup, before, retry);
-      expect(held?.moved).toBeUndefined();
-      expect(held?.progress).toBeDefined();
-      if (outcome === "failed start after account update") {
-        starting = {
-          ...starting,
-          session: {
-            ...starting.session,
-            providerInstanceId: firstsOther.instanceId,
-            updatedAt: "2026-12-22T00:02:30.000Z",
-          },
-        };
-        held = followAutomaticSwitches(starting, backup, held!.follows, {
-          ...retry,
-          progress: held!.progress!,
-        });
-        expect(held?.moved).toBeUndefined();
-      }
-
-      const completed = "2026-12-22T00:03:00.000Z";
-      const finished: Thread = {
-        ...starting,
-        latestTurn: {
-          ...onBackup,
-          completedAt: completed,
-          ...(ranOn ? { state: "interrupted" as const, startedAt } : {}),
-        },
-        session: {
-          ...stayed.session!,
-          updatedAt: completed,
-          ...(ranOn
-            ? {
-                orchestrationStatus: cleared ? ("interrupted" as const) : ("running" as const),
-                activeTurnId: cleared ? undefined : onBackup.turnId,
-                providerInstanceId: ranOn.instanceId,
-              }
-            : {}),
-        },
-      };
-      const next: Thread =
-        outcome === "previous failure"
-          ? { ...starting, latestTurn: { ...onBackup, state: "error", completedAt: later } }
-          : outcome.startsWith("failed start")
-            ? { ...starting, session: { ...starting.session, orchestrationStatus: "error" } }
-            : finished;
-      const followed = followAutomaticSwitches(next, draft, held!.follows, {
-        ...retry,
-        progress: held!.progress!,
-      });
-      expect(followed?.moved).toEqual(movesTo);
-      expect(Boolean(followed?.progress)).toBe(continues);
-    },
-  );
-
-  it("keeps waiting for an announced failure when the startup account changes", () => {
-    const retry = { messageId: moved.id, draft: backup };
-    const pending = followAutomaticSwitches(
-      stayed,
-      backup,
-      undefined,
-      {
-        ...retry,
-        progress: { turnId: undefined, session: stayed.session },
-      },
-      true,
-    );
-    const session = {
-      ...stayed.session!,
-      orchestrationStatus: "starting" as const,
-      updatedAt: later,
-    };
-    const started = followAutomaticSwitches({ ...stayed, session }, backup, pending!.follows, {
-      ...retry,
-      progress: pending!.progress!,
-    });
-    const next = {
-      ...stayed,
-      session: {
-        ...session,
-        providerInstanceId: firstsOther.instanceId,
-        updatedAt: "2026-12-22T00:02:00.000Z",
-      },
-      latestTurn: { ...onBackup, state: "error" as const, completedAt: null },
-    };
-    const followed = followAutomaticSwitches(next, backup, started!.follows, {
-      ...retry,
-      progress: started!.progress!,
-    });
-    expect(followed?.progress).toBeDefined();
-  });
-
-  const middleLimit = "2026-12-22T00:03:00.000Z";
-  it.each([
-    { running: false, notices: [middleLimit], expected: firstsOther },
-    { running: true, notices: [middleLimit], expected: firstsOther },
-    { running: false, notices: [later], expected: undefined },
-    { running: true, notices: [later], expected: undefined },
-    { running: true, notices: [later, middleLimit], expected: firstsOther },
-    { running: false, notices: [], nextAccount: firstsOther, expected: firstsOther },
-    {
-      running: false,
-      notices: [],
-      nextAccount: firstsOther,
-      retained: later,
-      expected: firstsOther,
-    },
-    {
-      running: false,
-      notices: [],
-      nextAccount: firstsOther,
-      retained: later,
-      split: true,
-      expected: firstsOther,
-    },
-    {
-      running: false,
-      notices: [],
-      nextAccount: firstsOther,
-      retained: middleLimit,
-      expected: undefined,
-    },
-  ])(
-    "handles limit notices between two startups on one Retry (running: $running, errors: $notices, retained: $retained, split: $split)",
-    ({ running, notices, nextAccount = backupsOther, retained, split, expected }) => {
-      const starting = {
-        ...stayed,
-        modelSelection: backupsOther,
-        session: {
-          ...stayed.session!,
-          providerInstanceId: backupsOther.instanceId,
-          orchestrationStatus: "starting" as const,
-          updatedAt: "2026-12-22T00:02:00.000Z",
-        },
-        latestTurn: { ...onBackup, state: "error" as const, completedAt: later },
-      };
-      let step = followAutomaticSwitches(starting, backup, undefined, {
-        messageId: moved.id,
-        draft: backup,
-        progress: { turnId: undefined, session: stayed.session },
-      });
-      expect(step?.moved).toEqual(backupsOther);
-      const advance = (thread: Thread, pending = false) => {
-        const retry = step?.progress && {
-          messageId: moved.id,
-          draft: backupsOther,
-          progress: step.progress,
-        };
-        step = followAutomaticSwitches(thread, backupsOther, step?.follows, retry, pending);
-        return step;
-      };
-      // We may see the middle session running without seeing its turn yet.
-      const middle = TurnId.make("middle");
-      if (running) {
-        advance({
-          ...starting,
-          session: {
-            ...starting.session,
-            orchestrationStatus: "running",
-            activeTurnId: middle,
-            updatedAt: "2026-12-22T00:02:30.000Z",
-          },
-        });
-      }
-      for (const lastErrorAt of notices) {
-        advance(
-          {
-            ...starting,
-            session: {
-              ...starting.session,
-              orchestrationStatus: "error",
-              updatedAt: lastErrorAt === later ? "2026-12-22T00:02:45.000Z" : middleLimit,
-              lastErrorAt,
-            },
-          },
-          true,
-        );
-      }
-      const session = {
-        ...starting.session,
-        providerInstanceId: nextAccount.instanceId,
-        updatedAt: "2026-12-22T00:04:00.000Z",
-      };
-      if (split) advance({ ...starting, session });
-      const next = {
-        ...starting,
-        session: retained ? { ...session, lastErrorAt: retained } : session,
-        latestTurn: retained
-          ? starting.latestTurn
-          : { ...starting.latestTurn, turnId: middle, completedAt: middleLimit },
-      };
-      advance(next);
-      expect(advance({ ...next, modelSelection: firstsOther })?.moved).toEqual(expected);
-    },
-  );
-
-  it.each([
-    { outcome: "a delayed limit failure", state: "error", active: false, continues: true },
-    { outcome: "the active turn failing", state: "error", active: true, continues: false },
-    { outcome: "a completed turn", state: "completed", active: false, continues: false },
-    { outcome: "a Stop", state: "interrupted", active: false, continues: false },
-  ] as const)("distinguishes $outcome during a switch", ({ state, active, continues }) => {
-    const before = { latestId: moved.id, calledOffId: undefined };
-    const retry = {
-      messageId: moved.id,
-      draft: backup,
-      progress: { turnId: undefined, session: stayed.session },
-    };
-    const pending = followAutomaticSwitches(stayed, backup, before, retry, true);
-    const next = {
-      ...stayed,
-      latestTurn: { ...onBackup, state },
-      session: {
-        ...stayed.session!,
-        orchestrationStatus: "running" as const,
-        activeTurnId: active ? onBackup.turnId : TurnId.make("next"),
-      },
-    };
-    const followed = followAutomaticSwitches(next, backup, before, {
-      ...retry,
-      progress: pending!.progress!,
-    });
-    expect(Boolean(followed?.progress)).toBe(continues);
-    if (state === "error") {
-      // Even without seeing the notice, the active turn ID identifies whose error this is.
-      expect(Boolean(followAutomaticSwitches(next, backup, before, retry)?.progress)).toBe(
-        continues,
-      );
-    }
-    if (continues) {
-      const failed = { ...next, latestTurn: { ...next.latestTurn, turnId: TurnId.make("later") } };
-      const final = followAutomaticSwitches(failed, backup, before, {
-        ...retry,
-        progress: followed!.progress!,
-      });
-      expect(final?.progress).toBeUndefined();
-    }
-  });
-
-  it.each([
-    { outcome: "finished", thread: { ...stayed, latestTurn: onBackup } },
-    {
-      outcome: "entered the error state without a timestamp",
-      thread: { ...stayed, session: { ...stayed.session!, orchestrationStatus: "error" as const } },
-    },
-    {
-      outcome: "failed before a turn started",
-      thread: {
-        ...stayed,
-        session: {
-          ...stayed.session!,
-          lastError: "Could not start",
-          lastErrorAt: "2026-12-22T00:01:00.000Z",
-        },
-      },
-    },
-  ])("forgets a Retry that $outcome without changing accounts", ({ thread }) => {
-    const before = { latestId: moved.id, calledOffId: undefined };
-    const retry = {
-      messageId: moved.id,
-      draft: backup,
-      progress: { turnId: undefined, session: stayed.session },
-    };
-
-    expect(followAutomaticSwitches(stayed, backup, before, retry)?.progress).toBeDefined();
-    const followed = followAutomaticSwitches(thread, backup, before, retry);
-
-    expect(followed).toEqual({ follows: before, moved: undefined, progress: undefined });
   });
 
   it.each([
@@ -1780,6 +1267,38 @@ describe("matchDetectedProviderRun", () => {
         providerBackgroundRuns: [first, second],
       })?.outputFile,
     ).toBe("/tmp/tasks/b.output");
+  });
+
+  it("gives a process row the agent's own Stop, unless it could be another server's", () => {
+    // Known by command alone, as Grok's are.
+    const task = (id: string) => ({
+      ...run(id, 0, ""),
+      pids: [] as number[],
+      providerTaskId: `task-${id}`,
+    });
+    const server = (port: number) => ({
+      command: "node server.mjs",
+      startedByCommands: ["npm run dev"],
+      urls: [`http://localhost:${port}`],
+      pid: port,
+    });
+    const stops = (servers: number[], tasks: ReturnType<typeof task>[]) =>
+      withMatchedProviderRuns(servers.map(server), tasks).map((row) => row.providerTaskId);
+
+    expect(stops([5173], [task("a")])).toEqual(["task-a"]);
+    // One server, one row.
+    expect(
+      filterUnresolvedProviderBackgroundRuns({
+        providerBackgroundRuns: [task("a")],
+        detectedBackgroundRuns: [server(5173)],
+      }),
+    ).toEqual([]);
+    expect(stops([5173, 5174], [task("a"), task("b")])).toEqual([undefined, undefined]);
+    expect(stops([5174], [task("a"), task("b")])).toEqual([undefined]);
+    expect(stops([5173, 5174], [task("a"), { ...task("b"), pids: [5174] }])).toEqual([
+      undefined,
+      "task-b",
+    ]);
   });
 });
 

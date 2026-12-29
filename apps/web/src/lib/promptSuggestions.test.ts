@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   ChildRequestId,
   EventId,
+  MessageId,
   type OrchestrationThreadActivity,
   ProviderDriverKind,
   SideTurnId,
@@ -294,6 +295,7 @@ describe("resolveRoomFallbackSuggestionTurnId", () => {
   const msg = (
     overrides: Partial<RoomSuggestionMessage> & { readonly role: "user" | "assistant" | "system" },
   ): RoomSuggestionMessage => ({
+    id: MessageId.make("message"),
     streaming: false,
     ...overrides,
   });

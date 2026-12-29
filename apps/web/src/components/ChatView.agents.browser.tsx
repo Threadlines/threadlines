@@ -1259,6 +1259,116 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     }
   });
 
+  it.each([
+    { chat: "a chat", participants: [] },
+    {
+      chat: "a room",
+      participants: [
+        {
+          id: "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId,
+          handle: "agent-2",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+          joinedAt: NOW_ISO,
+          leftAt: null,
+        },
+      ],
+    },
+  ])(
+    "marks steps with the account that ran them here, never ones $chat was moved with",
+    async ({ participants }) => {
+      const base = createSnapshotForTargetUser({
+        targetMessageId: MessageId.make("msg-user-moved"),
+        targetText: "Go on from there.",
+      });
+      const from = {
+        environmentId: EnvironmentId.make("environment-other"),
+        label: "Mac mini",
+        threadId: ThreadId.make("thread-there"),
+        movedAt: isoAt(2),
+      };
+      const step = (id: string, offsetSeconds: number, turnId: TurnId | null) => ({
+        id: EventId.make(id),
+        tone: "tool" as const,
+        kind: "tool.completed",
+        summary: "Ran command",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: `call-${id}`,
+          title: "Ran command",
+          detail: id,
+        },
+        turnId,
+        createdAt: isoAt(offsetSeconds),
+      });
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        configureFixture: (next) => {
+          withCodexModels(next);
+          const [provider] = next.serverConfig.providers;
+          next.serverConfig = {
+            ...next.serverConfig,
+            providers: [{ ...provider!, displayName: "Codex · Work", accentColor: "#00347D" }],
+          };
+        },
+        snapshot: {
+          ...base,
+          threads: base.threads.map((thread) => ({
+            ...thread,
+            participants,
+            movedFrom: from,
+            messages: [
+              createUserMessage({
+                id: MessageId.make("msg-user-moved"),
+                text: "Go on from there.",
+                offsetSeconds: 3,
+              }),
+            ],
+            activities: [
+              step("step-there", 1, null),
+              {
+                id: EventId.make("moved-in"),
+                tone: "info" as const,
+                kind: "thread.moved-in",
+                summary: "Moved here from Mac mini",
+                payload: { fromLabel: from.label, movedAt: from.movedAt },
+                turnId: null,
+                createdAt: isoAt(2),
+              },
+              {
+                id: EventId.make("preparing-here"),
+                tone: "info" as const,
+                kind: "provider.turn.preparing",
+                summary: "Preparing",
+                payload: { modelSelection: thread.modelSelection },
+                turnId: null,
+                createdAt: isoAt(3),
+              },
+              step("step-here", 4, TurnId.make("turn-here")),
+            ],
+          })),
+        },
+      });
+      try {
+        // The Feed of the steps it came with, above the line the move left, then this turn's.
+        const feeds = () => [...document.querySelectorAll("[data-feed]")];
+        await vi.waitFor(() =>
+          expect(
+            feeds().map((feed) =>
+              Array.from(
+                feed.querySelectorAll<HTMLElement>("[data-account-mark]"),
+                (mark) => mark.dataset.accountMark,
+              ),
+            ),
+          ).toEqual([[], ["W", "W"]]),
+        );
+        const [there, here] = feeds().map((feed) => feed.querySelector("svg")?.innerHTML);
+        expect(there).toBe(here);
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
   it("asks before an agent starts threads, and names the thread whose answer came back", async () => {
     const base = createSnapshotForTargetUser({
       targetMessageId: "msg-user-child-threads" as MessageId,

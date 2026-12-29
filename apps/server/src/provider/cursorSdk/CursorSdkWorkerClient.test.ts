@@ -2,9 +2,11 @@ import * as NodeFS from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -17,7 +19,11 @@ import {
   type CursorSdkInstalled,
   type CursorSdkManagedRuntime,
 } from "./CursorSdkRuntime.ts";
-import { makeCursorSdkWorkerClient } from "./CursorSdkWorkerClient.ts";
+import {
+  makeCursorSdkWorkerClient,
+  type CursorSdkWorkerClientShape,
+  type CursorSdkWorkerError,
+} from "./CursorSdkWorkerClient.ts";
 
 const tempDirs: Array<string> = [];
 
@@ -34,6 +40,7 @@ afterEach(async () => {
 });
 
 const FAKE_SDK_MODULE = `
+import { spawn } from "node:child_process";
 import * as NodeFS from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -175,8 +182,40 @@ export async function createAgentPlatform({ localStore }) {
   };
 }
 
+// Leaves a command running the way the SDK does: in a process group of its own, with a record
+// in the folder every chat in the repo shares.
+async function runInBackground(cwd, onDelta) {
+  const toolCall = { type: "shell", args: { command: "npm run dev" } };
+  onDelta({ update: { type: "tool-call-started", callId: "call-dev", toolCall } });
+  const child = spawn(
+    process.execPath,
+    ["-e", "process.stdin.resume().on('end', () => process.exit(0))"],
+    { detached: true, stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
+  );
+  const dir = NodePath.join(
+    process.env.CURSOR_DATA_DIR,
+    "projects",
+    cwd.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, ""),
+    "terminals",
+  );
+  await NodeFS.mkdir(dir, { recursive: true });
+  const record = (command, status, startedAt) => [
+    "---", "pid: " + child.pid, "cwd: " + JSON.stringify(cwd), "command: " + JSON.stringify(command),
+    "status: " + status.padEnd(9), "started_at: " + startedAt, "---", "",
+  ].join("\\n");
+  // Left by earlier processes that had the same pid.
+  const now = new Date().toISOString();
+  await NodeFS.writeFile(NodePath.join(dir, "1.txt"), record("old command", "running", "2020-01-01T00:00:00.000Z"));
+  await NodeFS.writeFile(NodePath.join(dir, "2.txt"), record("ended command", "completed", now));
+  await NodeFS.writeFile(NodePath.join(dir, "3" + child.pid + ".txt"), record("npm run dev", "running", now));
+  onDelta({ update: { type: "tool-call-completed", callId: "call-dev", toolCall } });
+  return child;
+}
+
 function makeAgentHandle(agentId, localStore, opts) {
   let turnNumber = 0;
+  let backgroundChild;
+  let startInFlight = false;
   return {
     agentId,
     close: () => {},
@@ -205,6 +244,25 @@ function makeAgentHandle(agentId, localStore, opts) {
     },
     send: async (message, sendOpts) => {
       const text = typeof message === "string" ? message : message.text;
+      if (startInFlight) throw new Error("Agent already has an active run.");
+      if (text === "SLOW_START") {
+        startInFlight = true;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        let cancelled;
+        const ended = new Promise((resolve) => { cancelled = resolve; });
+        return {
+          id: "run-slow",
+          async *stream() {},
+          wait: async () => {
+            await ended;
+            startInFlight = false;
+            return { status: "cancelled" };
+          },
+          cancel: async () => cancelled(),
+        };
+      }
+      if (text === "BACKGROUND") backgroundChild = await runInBackground(opts.local.cwd, sendOpts.onDelta);
+      if (text === "END_BACKGROUND") backgroundChild.stdin.end();
       if (text.startsWith("APPROVAL")) {
         const controller = new AbortController();
         const request = text === "APPROVAL_FUTURE"
@@ -612,6 +670,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
                       sessionKey,
                       agentId,
                       targetRunId: runId,
+                      startWaitMs: 5_000,
                     }),
                   ).toMatchObject({ rolledBack: true });
                   break;
@@ -687,6 +746,137 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
       });
     },
   );
+
+  const withWorker = <A, E>(
+    prefix: string,
+    use: (context: {
+      readonly client: CursorSdkWorkerClientShape;
+      readonly create: (sessionKey: string) => Effect.Effect<unknown, CursorSdkWorkerError>;
+      readonly next: <T extends CursorSdkWorkerEvent["type"]>(
+        type: T,
+      ) => Effect.Effect<Extract<CursorSdkWorkerEvent, { type: T }>, Cause.TimeoutError>;
+    }) => Effect.Effect<A, E, Scope.Scope>,
+  ) =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.promise(() => makeTempDir(prefix));
+      const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+      yield* Effect.promise(() => NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE));
+      const client = yield* makeCursorSdkWorkerClient({
+        stateDir: tmp,
+        instanceId: "cursor",
+        isDefaultInstance: true,
+        apiEndpoint: "",
+        environment: { CURSOR_DATA_DIR: NodePath.join(tmp, "cursor-data") },
+        instanceEnvApiKey: "test-key",
+        runtime: makeStubRuntime(sdkEntry),
+      });
+      const events = yield* client.subscribeEvents;
+      return yield* use({
+        client,
+        create: (sessionKey) =>
+          client.request("agent.create", {
+            sessionKey,
+            cwd: tmp,
+            model: { id: "default" },
+            mode: "agent",
+            autoReview: false,
+            sandboxEnabled: false,
+          }),
+        next: <T extends CursorSdkWorkerEvent["type"]>(type: T) =>
+          Effect.gen(function* () {
+            while (true) {
+              const event = yield* PubSub.take(events);
+              if (event.type === type) return event as Extract<CursorSdkWorkerEvent, { type: T }>;
+            }
+          }).pipe(Effect.timeout("10 seconds")),
+      });
+    }).pipe(Effect.scoped, Effect.runPromise);
+
+  it("lists a command left running under the chat that started it, and stops only that one", () =>
+    withWorker("cursor-worker-background-", ({ client, create, next }) =>
+      Effect.gen(function* () {
+        const started = new Map<string, string>();
+        for (const sessionKey of ["ends", "stopped"]) {
+          yield* create(sessionKey);
+          yield* client.request("agent.send", { sessionKey, text: "BACKGROUND" });
+          const event = yield* next("background.started");
+          expect(event).toMatchObject({
+            sessionKey,
+            command: "npm run dev",
+            toolCallId: "call-dev",
+          });
+          started.set(sessionKey, event.taskId);
+          yield* next("run.completed");
+        }
+        const stop = (sessionKey: string, taskId: string) =>
+          client.request("agent.background.stop", { sessionKey, taskId });
+        const [ends, stopped] = [started.get("ends")!, started.get("stopped")!];
+        expect(yield* stop("ends", stopped)).toEqual({ stopping: false });
+
+        expect(yield* stop("stopped", stopped)).toEqual({ stopping: true });
+        expect(yield* next("background.ended")).toMatchObject({
+          sessionKey: "stopped",
+          taskId: stopped,
+          status: "stopped",
+        });
+        yield* client.request("agent.send", { sessionKey: "ends", text: "END_BACKGROUND" });
+        expect(yield* next("background.ended")).toMatchObject({
+          sessionKey: "ends",
+          taskId: ends,
+          status: "completed",
+        });
+      }),
+    ));
+
+  it("ends a stopped start at once and keeps the next message clear of it", () =>
+    withWorker("cursor-worker-stop-start-", ({ client, create, next }) =>
+      Effect.gen(function* () {
+        const sessionKey = "thread";
+        yield* create(sessionKey);
+        const start = yield* client
+          .request("agent.send", { sessionKey, text: "SLOW_START" })
+          .pipe(Effect.flip, Effect.forkScoped({ startImmediately: true }));
+        yield* client.request("ping", {});
+        expect(yield* client.request("agent.cancel", { sessionKey })).toEqual({ cancelled: true });
+        expect(yield* Fiber.join(start)).toMatchObject({ code: "start_cancelled" });
+
+        // The SDK is still starting the first message, and refuses a second one until it is done.
+        // A rewind that cannot wait that long fails now: done later, it would erase newer messages.
+        expect(
+          yield* client
+            .request("agent.rewind", {
+              sessionKey,
+              agentId: "agent",
+              targetRunId: "run",
+              startWaitMs: 1,
+            })
+            .pipe(Effect.flip),
+        ).toMatchObject({ code: "start_pending" });
+        const { runId } = yield* client.request("agent.send", { sessionKey, text: "hello" });
+        expect(yield* next("run.completed")).toMatchObject({
+          runId,
+          status: "finished",
+          result: expect.stringContaining("echo:hello"),
+        });
+      }),
+    ));
+
+  it("ends the old worker's sessions and requests when it restarts for another version", () =>
+    withWorker("cursor-worker-restart-", ({ client, create, next }) =>
+      Effect.gen(function* () {
+        yield* create("thread");
+        const waiting = yield* client
+          .request("agent.send", { sessionKey: "thread", text: "SLOW_START" })
+          .pipe(Effect.flip, Effect.forkScoped({ startImmediately: true }));
+        yield* client.request("ping", {});
+        yield* client.restart;
+        expect(yield* next("worker.exited")).toMatchObject({ planned: true });
+        expect(yield* Fiber.join(waiting)).toMatchObject({ code: "worker_exited" });
+        yield* create("thread");
+        yield* client.request("agent.send", { sessionKey: "thread", text: "hello" });
+        expect(yield* next("run.completed")).toMatchObject({ status: "finished" });
+      }),
+    ));
 
   it("starts a session on the workspace that was warmed for it", async () => {
     const tmp = await makeTempDir("cursor-worker-warm-");
@@ -856,6 +1046,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
           sessionKey: "thread-1",
           agentId,
           targetRunId: r2.runId,
+          startWaitMs: 5_000,
         }),
       );
       expect(rewind).toEqual({ rolledBack: true, clearedAll: false });
@@ -886,7 +1077,11 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
           sandboxEnabled: true,
         }),
       );
-      expect(resumed).toEqual({ resumed: true, agentId });
+      expect(resumed).toEqual({
+        resumed: true,
+        agentId,
+        sdkVersion: CURSOR_SDK_PINNED_VERSION,
+      });
       await Effect.runPromise(
         client.request("agent.close", { sessionKey: "thread-1", deleteFromStore: true }),
       );
@@ -1243,7 +1438,11 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
           sandboxEnabled: true,
         }),
       );
-      expect(resumed).toEqual({ resumed: true, agentId });
+      expect(resumed).toEqual({
+        resumed: true,
+        agentId,
+        sdkVersion: CURSOR_SDK_PINNED_VERSION,
+      });
       expect(await Effect.runPromise(client.isRunning)).toBe(true);
       expect(await Effect.runPromise(client.pid)).not.toBe(leasedPid);
     } finally {

@@ -17,6 +17,13 @@ import {
   TrimmedNonEmptyString,
   TurnId,
 } from "./baseSchemas.ts";
+import {
+  ChatReadAsker,
+  ChatReadRequestId,
+  ChatReadRequestState,
+  ChatSearchPage,
+  ChatSearchRequest,
+} from "./chatReads.ts";
 import { ComputerLinkAccess } from "./links.ts";
 import { OutsideAgentConnectionKind } from "./outsideAgents.ts";
 import { ProviderOptionSelections } from "./model.ts";
@@ -78,6 +85,11 @@ export const AgentThreadSummary = Schema.Struct({
   you: Schema.optional(Schema.Boolean),
   /** The linked computer it runs on; absent: this one. */
   computer: Schema.optional(Schema.String),
+  /** Its project's name, when it isn't the caller's. */
+  project: Schema.optional(Schema.String),
+  /** For a reply: `[title](link)` opens it. */
+  link: Schema.optional(Schema.String),
+  archived: Schema.optional(Schema.Boolean),
   /** Its project's lead chat. */
   lead: Schema.optional(Schema.Boolean),
   /** When its work last moved: its latest turn, else its last change. */
@@ -98,8 +110,33 @@ export const AgentThreadSummary = Schema.Struct({
 });
 export type AgentThreadSummary = typeof AgentThreadSummary.Type;
 
+/**
+ * Something a read left out, so an agent never takes a page for the whole
+ * chat. `messageIds`: where to read it (thread_read's `messageId`).
+ */
+export const AgentThreadReadGap = Schema.Struct({
+  kind: Schema.Literals([
+    "earlier_messages",
+    "later_messages",
+    "still_writing",
+    "plans",
+    "earlier_history",
+    "continued_elsewhere",
+    "unchecked_computers",
+  ]),
+  detail: Schema.String,
+  messageIds: Schema.optional(Schema.Array(Schema.String)),
+});
+export type AgentThreadReadGap = typeof AgentThreadReadGap.Type;
+
 export const AgentThreadReadResult = Schema.Struct({
-  outcome: Schema.Literals(["ok", "off", "not_allowed", "refused"]),
+  /**
+   * `asked_user`: the user decides first whether the caller may read it
+   * (docs/design/reading-chats.md). `not_allowed`: they said no, or the
+   * caller can't. Both are about permission; text missing from a chat that
+   * did open is `ok` with `gaps`.
+   */
+  outcome: Schema.Literals(["ok", "asked_user", "off", "not_allowed", "refused"]),
   detail: Schema.optional(Schema.String),
   thread: Schema.optional(AgentThreadSummary),
   messages: Schema.Array(
@@ -126,8 +163,11 @@ export const AgentThreadReadResult = Schema.Struct({
       streaming: Schema.optional(Schema.Boolean),
       /** It never reached that thread's agent (OrchestrationMessage.notSent): shown, never acted on. */
       notSent: Schema.optional(Schema.Boolean),
+      /** The last agent message of a turn that ended: the answer the chat shows. */
+      final: Schema.optional(Schema.Boolean),
     }),
   ),
+  gaps: Schema.optional(Schema.Array(AgentThreadReadGap)),
   /** Pass as `after` later for only newer messages; null when there are none. */
   next: Schema.NullOr(Schema.Number),
   /** More messages follow this page; read again with `after: next`. */
@@ -315,6 +355,12 @@ export const PeerDescriptor = Schema.Struct({
    * "Other computers"). Absent: an older server that can't.
    */
   outsideAgents: Schema.optional(Schema.Boolean),
+  /**
+   * Lets the caller's agents find and read chats here as its user allows
+   * (`peer.chats.*`, docs/design/reading-chats.md). Absent: an older server
+   * that can't, so it is never asked.
+   */
+  chatReads: Schema.optional(Schema.Boolean),
 });
 export type PeerDescriptor = typeof PeerDescriptor.Type;
 
@@ -1115,6 +1161,78 @@ export const PeerOutsideCallResult = Schema.Union([
 ]);
 export type PeerOutsideCallResult = typeof PeerOutsideCallResult.Type;
 
+// ----- chats ------------------------------------------------------------------------------
+
+/**
+ * Finding and reading chats here for an agent on the asking computer
+ * (docs/design/reading-chats.md). This computer checks its own setting for the
+ * link, and its user's grants, at every call. Which computer asks comes from
+ * the connection, never from `asker`.
+ */
+export const PeerChatsSearchInput = Schema.Struct({
+  asker: ChatReadAsker,
+  ...ChatSearchRequest.fields,
+});
+export type PeerChatsSearchInput = typeof PeerChatsSearchInput.Type;
+
+export const PeerChatsReadInput = Schema.Struct({
+  asker: ChatReadAsker,
+  threadId: ThreadId,
+  /** Read from the first message instead of the newest page. */
+  from: Schema.optional(Schema.Literal("start")),
+  after: Schema.optional(Schema.Number),
+  limit: Schema.optional(Schema.Number),
+  messageId: Schema.optional(TrimmedNonEmptyString),
+  offset: Schema.optional(Schema.Number),
+});
+export type PeerChatsReadInput = typeof PeerChatsReadInput.Type;
+
+export const PeerChatsReadResult = Schema.Union([
+  /**
+   * No such chat here, or one no permission can be asked for: which of the two
+   * isn't said, only why this computer can't tell (`restricted`).
+   */
+  Schema.Struct({
+    found: Schema.Literal(false),
+    restricted: Schema.optional(Schema.Literals(["off", "cannot_ask"])),
+  }),
+  Schema.Struct({
+    found: Schema.Literal(true),
+    read: AgentThreadReadResult,
+    /** With `asked_user`: the request its user has open. */
+    requestId: Schema.optional(ChatReadRequestId),
+  }),
+]);
+export type PeerChatsReadResult = typeof PeerChatsReadResult.Type;
+
+/** Which of these chats the asker could read right now, without asking anyone. */
+export const PeerChatsReadableInput = Schema.Struct({
+  asker: ChatReadAsker,
+  threadIds: Schema.Array(ThreadId).check(Schema.isMaxLength(200)),
+});
+export type PeerChatsReadableInput = typeof PeerChatsReadableInput.Type;
+export const PeerChatsReadableResult = Schema.Struct({ threadIds: Schema.Array(ThreadId) });
+export type PeerChatsReadableResult = typeof PeerChatsReadableResult.Type;
+
+/** Where the asking computer's requests stand here. */
+export const PeerChatsRequestsInput = Schema.Struct({
+  requestIds: Schema.Array(ChatReadRequestId).check(Schema.isMaxLength(200)),
+});
+export type PeerChatsRequestsInput = typeof PeerChatsRequestsInput.Type;
+export const PeerChatsRequestsResult = Schema.Struct({
+  requests: Schema.Array(
+    Schema.Struct({
+      requestId: ChatReadRequestId,
+      state: ChatReadRequestState,
+      /** Chats the user allowed. */
+      allowed: NonNegativeInt,
+      /** Chats that joined the request after its card was read, asked about on their own. */
+      carriedTo: Schema.optional(ChatReadRequestId),
+    }),
+  ),
+});
+export type PeerChatsRequestsResult = typeof PeerChatsRequestsResult.Type;
+
 export class PeerRpcError extends Schema.TaggedError<PeerRpcError>()("PeerRpcError", {
   detail: TrimmedNonEmptyString,
 }) {
@@ -1145,7 +1263,35 @@ export const PEER_METHODS = {
   outsideStatus: "peer.outside.status",
   outsideForget: "peer.outside.forget",
   outsideCall: "peer.outside.call",
+  chatsSearch: "peer.chats.search",
+  chatsRead: "peer.chats.read",
+  chatsReadable: "peer.chats.readable",
+  chatsRequests: "peer.chats.requests",
 } as const;
+
+export const PeerChatsSearchRpc = Rpc.make(PEER_METHODS.chatsSearch, {
+  payload: PeerChatsSearchInput,
+  success: ChatSearchPage,
+  error: PeerRpcError,
+});
+
+export const PeerChatsReadRpc = Rpc.make(PEER_METHODS.chatsRead, {
+  payload: PeerChatsReadInput,
+  success: PeerChatsReadResult,
+  error: PeerRpcError,
+});
+
+export const PeerChatsReadableRpc = Rpc.make(PEER_METHODS.chatsReadable, {
+  payload: PeerChatsReadableInput,
+  success: PeerChatsReadableResult,
+  error: PeerRpcError,
+});
+
+export const PeerChatsRequestsRpc = Rpc.make(PEER_METHODS.chatsRequests, {
+  payload: PeerChatsRequestsInput,
+  success: PeerChatsRequestsResult,
+  error: PeerRpcError,
+});
 
 /** Ask this computer's user to let an agent connected on the asking computer use this one too. */
 export const PeerOutsideAskRpc = Rpc.make(PEER_METHODS.outsideAsk, {
@@ -1312,4 +1458,8 @@ export const PeerRpcGroup = RpcGroup.make(
   PeerOutsideStatusRpc,
   PeerOutsideForgetRpc,
   PeerOutsideCallRpc,
+  PeerChatsSearchRpc,
+  PeerChatsReadRpc,
+  PeerChatsReadableRpc,
+  PeerChatsRequestsRpc,
 );

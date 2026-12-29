@@ -441,6 +441,29 @@ function agentLabel(
   };
 }
 
+/** An agent's label for what it did on another computer: here, no account is known for it. */
+function labelFromElsewhere(label: RoomAgentLabel): RoomAgentLabel {
+  return label.entry ? { ...label, entry: entryWithoutAccount(label.entry) } : label;
+}
+
+/** Kept per room, since every message a moved room brought reads them. */
+const labelsFromElsewhere = new WeakMap<
+  ReadonlyMap<string, RoomAgentLabel>,
+  ReadonlyMap<string, RoomAgentLabel>
+>();
+
+/** A room's labels for what its agents did before the chat moved here from another computer. */
+export function roomAgentLabelsFromElsewhere(
+  labels: ReadonlyMap<string, RoomAgentLabel>,
+): ReadonlyMap<string, RoomAgentLabel> {
+  let brought = labelsFromElsewhere.get(labels);
+  if (brought === undefined) {
+    brought = new Map([...labels].map(([key, label]) => [key, labelFromElsewhere(label)]));
+    labelsFromElsewhere.set(labels, brought);
+  }
+  return brought;
+}
+
 /**
  * Names an agent the way a message recorded it (OrchestrationMessage.agentModels):
  * by the model, number and reasoning it had then, under the name the user
@@ -499,13 +522,15 @@ export function createAgentModelLabeler(
 /**
  * The labels for one message's lines: the room's, with each agent the
  * message names as it was when the message was written. The room's own map
- * when the message names nobody that way.
+ * when the message was written here and names nobody that way.
  */
 export function messageAgentLabels(
-  labels: ReadonlyMap<string, RoomAgentLabel> | null,
-  message: Pick<ChatMessage, "agentModels">,
+  roomLabels: ReadonlyMap<string, RoomAgentLabel> | null,
+  message: Pick<ChatMessage, "agentModels" | "imported">,
   labeler: AgentModelLabeler | null,
 ): ReadonlyMap<string, RoomAgentLabel> | null {
+  const labels =
+    roomLabels && message.imported ? roomAgentLabelsFromElsewhere(roomLabels) : roomLabels;
   const stamps = message.agentModels;
   if (labels === null || stamps === undefined || labeler === null) {
     return labels;
@@ -580,10 +605,7 @@ export function buildOwnAgentLabels(
   }
   const latest = labelOf(sent.latest ?? thread.modelSelection);
   const oldest = byTurn.values().next().value ?? latest;
-  const unrecorded =
-    thread.movedHere && oldest.entry
-      ? { ...oldest, entry: entryWithoutAccount(oldest.entry) }
-      : oldest;
+  const unrecorded = thread.movedHere ? labelFromElsewhere(oldest) : oldest;
   return { byTurn, unrecorded, latest };
 }
 

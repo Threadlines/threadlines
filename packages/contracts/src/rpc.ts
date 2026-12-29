@@ -84,6 +84,7 @@ import {
   OutsideAgentsSnapshot,
   OutsideAgentUpdateInput,
 } from "./outsideAgents.ts";
+import { WsChatReadsRpcGroup } from "./chatReads.ts";
 import { AgentThreadReadResult } from "./peerRpc.ts";
 import { RelayAssistantCodeResult } from "./relayAssistants.ts";
 import {
@@ -4315,6 +4316,7 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsDeviceRpcGroup,
   WsComputerRpcGroup,
   WsLinkedThreadsRpcGroup,
+  WsChatReadsRpcGroup,
   WsSwarmRpcGroup,
   WsProjectSetupsRpcGroup,
   WsPullRequestsRpcGroup,

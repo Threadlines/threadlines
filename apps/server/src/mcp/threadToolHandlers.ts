@@ -124,11 +124,14 @@ import {
   quietPeerMessages,
 } from "../orchestration/peerMessageDecisions.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
-import type { McpInvocationScope } from "./McpSessionRegistry.ts";
+import { type McpInvocationScope, mcpSessionRegistry } from "./McpSessionRegistry.ts";
 import type { RoomRequestRegistry } from "./roomRequests.ts";
-import type { RoomToolName } from "./roomToolAccess.ts";
+import { CHAT_READ_TOOL_NAMES, type RoomToolName } from "./roomToolAccess.ts";
 import { roomAgentEntries } from "./roomAgents.ts";
 import { roomCheckoutCwd } from "./roomToolHandlers.ts";
+import type { ChatFinderShape } from "../chatReads/ChatFinder.ts";
+import { chatReadAsker } from "../chatReads/chatReadAsker.ts";
+import type { ChatReader } from "../chatReads/ChatReadGate.ts";
 import type {
   ThreadAgentsResult,
   ThreadRequestActionResult,
@@ -137,6 +140,7 @@ import type {
   ThreadMoveResult,
   PeerSendResult,
   ThreadReadResult,
+  ThreadSearchResult,
   ThreadSendResult,
   ThreadStartResult,
   ThreadStatusWord,
@@ -218,6 +222,8 @@ export interface ThreadToolDeps {
   readonly scheduleAnswerWaiting?: Effect.Effect<ReadonlySet<ThreadId>>;
   /** Moving a thread to a linked computer; absent without links. */
   readonly moves?: ThreadToolMoves;
+  /** Finding and reading chats past the caller's own project; absent on a server that can't. */
+  readonly chats?: ChatFinderShape;
 }
 
 /** What `thread_move` needs of the moves (MoveQueue.queue, which checks the target). */
@@ -271,6 +277,8 @@ const GONE = "This thread is gone.";
 const REMOTE_ORIGIN_REFUSAL =
   "This thread was started by an agent on another computer, so it has no thread tools. Do the work here; your final reply goes back to it.";
 const NOT_FOUND = "No open thread with that id is in this project. thread_list shows them.";
+const FENCED_NEIGHBOR =
+  "Another chat uses this agent in the same folder and its work came from another computer, so chats can't be read from here until that one ends.";
 const WRAPPED_DETAIL =
   "Wrapped up: it's off the user's list of active threads until it gets new work or the user reopens it.";
 /** A child its start is still setting up: its thread appears once its worktree is ready. */
@@ -532,7 +540,12 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           readonly detail: string;
         };
       }
-    | { readonly mode: "ask" | "auto"; readonly thread: OrchestrationThread };
+    | {
+        readonly mode: "ask" | "auto";
+        /** False only for a tool that reads chats, which works with agents' threads off too. */
+        readonly threadsOn: boolean;
+        readonly thread: OrchestrationThread;
+      };
 
   /** Main runtime, setting on, thread still there. */
   const gate = (
@@ -558,7 +571,11 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         };
       }
       const mode = yield* deps.threadsMode;
-      if (mode === "off") {
+      const threadsOn = mode !== "off";
+      if (
+        !threadsOn &&
+        (deps.chats === undefined || !CHAT_READ_TOOL_NAMES.some((name) => name === tool))
+      ) {
         return { refusal: { outcome: "off" as const, detail: THREADS_OFF } };
       }
       const thread = yield* deps.readThread(scope.threadId);
@@ -591,7 +608,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           },
         };
       }
-      return { mode, thread };
+      return { mode: mode === "off" ? ("ask" as const) : mode, threadsOn, thread };
     });
 
   const from = (scope: McpInvocationScope): RoomAgentRef => ({
@@ -1711,6 +1728,75 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     });
 
   // ---------------------------------------------------------------------------
+  // thread_search
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Whether a call could come from another chat than its caller. OpenCode keeps
+   * one tool connection for a whole folder, so there it could be any chat in
+   * it: none may read while one of them is behind the fence.
+   */
+  const connectionShared = (
+    scope: McpInvocationScope,
+    thread: OrchestrationThread,
+  ): Effect.Effect<
+    boolean | { readonly refusal: { readonly outcome: "not_allowed"; readonly detail: string } }
+  > =>
+    Effect.gen(function* () {
+      if (scope.toolDirectory === undefined) return false;
+      const others = new Set(
+        (yield* mcpSessionRegistry.sharingDirectory(scope.toolDirectory)).flatMap((entry) =>
+          entry.sessionKey === scope.sessionKey ? [] : [entry.threadId],
+        ),
+      );
+      const neighbors = yield* Effect.forEach(
+        [...others].filter((threadId) => threadId !== thread.id),
+        deps.readThreadShell,
+      );
+      // One that can't be read counts as fenced.
+      return neighbors.some((neighbor) => neighbor === undefined || isLinkFenced(neighbor))
+        ? { refusal: { outcome: "not_allowed" as const, detail: FENCED_NEIGHBOR } }
+        : others.size > 0;
+    });
+
+  /** The caller, as the computers it wants to read chats on know it. */
+  const chatReader = (
+    scope: McpInvocationScope,
+    thread: OrchestrationThread,
+    shared: boolean,
+  ): Effect.Effect<ChatReader> =>
+    Effect.map(deps.providers, (providers) => ({
+      asker: {
+        ...chatReadAsker(thread, scope.participantId, providers),
+        ...(shared ? { shared: true as const } : {}),
+      },
+      link: null,
+      here: { projectId: thread.projectId, limit: scope.outsideLimit ?? null },
+    }));
+
+  const threadSearch = (
+    scope: McpInvocationScope,
+    input: {
+      readonly query?: string | undefined;
+      readonly computer?: string | undefined;
+      readonly project?: string | undefined;
+      readonly since?: string | undefined;
+      readonly next?: string | undefined;
+    },
+  ): Effect.Effect<ThreadSearchResult> =>
+    Effect.gen(function* () {
+      const none = { chats: [], computers: [] };
+      const gated = yield* gate(scope, "thread_search");
+      if ("refusal" in gated) return { ...gated.refusal, ...none };
+      if (deps.chats === undefined) {
+        return { outcome: "off" as const, detail: "This server can't search chats.", ...none };
+      }
+      const shared = yield* connectionShared(scope, gated.thread);
+      if (typeof shared !== "boolean") return { ...shared.refusal, ...none };
+      return yield* deps.chats.search(yield* chatReader(scope, gated.thread, shared), input);
+    });
+
+  // ---------------------------------------------------------------------------
   // thread_read
   // ---------------------------------------------------------------------------
 
@@ -1718,6 +1804,8 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     scope: McpInvocationScope,
     input: {
       readonly threadId: string;
+      readonly computer?: string | undefined;
+      readonly from?: "start" | undefined;
       readonly after?: number | undefined;
       readonly limit?: number | undefined;
       readonly messageId?: string | undefined;
@@ -1730,8 +1818,29 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       if ("refusal" in gated) {
         return { ...gated.refusal, ...none } satisfies ThreadReadResult;
       }
-      const { thread: caller } = gated;
+      const { thread: caller, threadsOn } = gated;
+      const shared = yield* connectionShared(scope, caller);
+      if (typeof shared !== "boolean") {
+        return { ...shared.refusal, ...none } satisfies ThreadReadResult;
+      }
       const targetId = input.threadId.trim();
+      const chats = deps.chats;
+      // Any other chat, here or on a linked computer: as far as the user allows.
+      const readElsewhere = Effect.gen(function* () {
+        if (chats === undefined || targetId.length === 0) {
+          return { outcome: "refused", detail: NOT_FOUND, ...none } satisfies ThreadReadResult;
+        }
+        return yield* chats.read(yield* chatReader(scope, caller, shared), {
+          threadId: ThreadId.make(targetId),
+          computer: input.computer,
+          from: input.from,
+          after: input.after,
+          limit: input.limit,
+          messageId: input.messageId?.trim() || undefined,
+          offset: input.offset,
+        });
+      });
+      if (!threadsOn) return yield* readElsewhere;
       // Outside work never reads past this computer (outsideToolLimit.ts).
       const remoteChild =
         targetId.length > 0 && scope.outsideLimit === undefined
@@ -1744,7 +1853,8 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
             ? { unavailable: "this computer has no links" }
             : yield* deps.links.read(remoteChild.environmentId, {
                 threadId: remoteChild.threadId,
-                after: input.after,
+                // Every message comes after this, so an older computer reads from the start too.
+                after: input.after ?? (input.from === "start" ? -1 : undefined),
                 limit: input.limit,
                 messageId: input.messageId,
                 offset: input.offset,
@@ -1772,23 +1882,44 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       ) {
         return { outcome: "ok", detail: STILL_SETTING_UP, ...none } satisfies ThreadReadResult;
       }
-      if (target === undefined || target.projectId !== caller.projectId) {
-        return { outcome: "refused", detail: NOT_FOUND, ...none } satisfies ThreadReadResult;
+      if (
+        target === undefined ||
+        target.projectId !== caller.projectId ||
+        (input.computer?.trim() ?? "") !== ""
+      ) {
+        return yield* readElsewhere;
       }
       const providers = yield* deps.providers;
-      // Titles for the author lines and "started by".
+      // Titles for the author lines and "started by": a chat outside this
+      // project only when the caller may read that one too.
+      const outsideProject = (threadId: ThreadId) =>
+        Effect.gen(function* () {
+          if (chats === undefined) return true;
+          const reader = yield* chatReader(scope, caller, shared);
+          return !(yield* chats.readableHere(reader, [threadId])).has(threadId);
+        });
       const titles = yield* relatedThreadTitles(
         target,
-        deps.readThreadShell,
+        (threadId) =>
+          Effect.gen(function* () {
+            const shell = yield* deps.readThreadShell(threadId);
+            return shell === undefined ||
+              (shell.projectId !== caller.projectId && (yield* outsideProject(threadId)))
+              ? undefined
+              : shell;
+          }),
         new Map([[caller.id, caller.title]]),
       );
       const { missing, ...page } = readThreadPage(target, {
         providers,
         titles,
+        from: input.from,
         after: input.after,
         limit: input.limit,
         messageId: input.messageId,
         offset: input.offset,
+        withGaps: true,
+        finals: chats === undefined ? undefined : yield* chats.finalsHere(target.id),
       });
       if (missing) {
         return {
@@ -1803,12 +1934,15 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         outcome: "ok",
         ...(shell !== undefined
           ? {
-              thread: summarizeThread(shell, {
-                caller,
-                providers,
-                titleOf: (threadId) => titles.get(threadId),
-                scheduleAnswerWaiting,
-              }),
+              thread: {
+                ...summarizeThread(shell, {
+                  caller,
+                  providers,
+                  titleOf: (threadId) => titles.get(threadId),
+                  scheduleAnswerWaiting,
+                }),
+                ...(chats === undefined ? {} : { link: chats.linkHere(target.id) }),
+              },
             }
           : {}),
         ...page,
@@ -3034,6 +3168,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     thread_agents: threadAgents,
     thread_start: threadStart,
     thread_list: threadList,
+    thread_search: threadSearch,
     thread_read: threadRead,
     thread_send: threadSend,
     thread_peer_send: threadPeerSend,

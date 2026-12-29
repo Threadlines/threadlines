@@ -95,6 +95,19 @@ export interface VcsWorktreePathState {
   readonly fileId?: string;
 }
 
+export interface VcsUnstageRevertedPathsInput {
+  readonly cwd: string;
+  /** The snapshot from before the undone turns. */
+  readonly before: string;
+  /** Each undone turn's final snapshot, with only the paths that turn changed. */
+  readonly turns: ReadonlyArray<{
+    readonly revision: string;
+    readonly paths: ReadonlyArray<string>;
+  }>;
+  /** Paths an undone turn created. */
+  readonly created: ReadonlyArray<string>;
+}
+
 export interface VcsRestoreCheckpointPathsInput {
   readonly cwd: string;
   /** Resolved commit oid of the snapshot to restore path contents from. */
@@ -250,6 +263,9 @@ export interface VcsCheckpointOps {
   readonly hashWorktreePaths: (
     input: VcsHashWorktreePathsInput,
   ) => Effect.Effect<ReadonlyArray<VcsWorktreePathState>, VcsError>;
+  readonly unstageRevertedPaths?: (
+    input: VcsUnstageRevertedPathsInput,
+  ) => Effect.Effect<void, VcsError>;
   readonly restoreCheckpointPaths: (
     input: VcsRestoreCheckpointPathsInput,
   ) => Effect.Effect<void, VcsError>;

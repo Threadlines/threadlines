@@ -73,6 +73,7 @@ import {
   __resetComputerLinksForTests,
   type ComputerLinksClient,
 } from "../environments/links/computerLinks";
+import { __resetChatReadsForTests } from "../environments/chatReads/chatReads";
 import { __resetThreadMovesForTests } from "../environments/links/threadMoves";
 import { __resetMoveBatchProgressForTests } from "../moveBatchProgress";
 import {
@@ -3614,6 +3615,7 @@ export function registerChatViewSuiteHooks(): void {
     primarySessionRole = null;
     resetDeviceStateForTests();
     __resetComputerLinksForTests();
+    __resetChatReadsForTests();
     closeConnectComputerDialog();
     closeThreadMoveDialog();
     closeMoveThreadsDialog();

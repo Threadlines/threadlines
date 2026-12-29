@@ -5,10 +5,12 @@ import * as NodePath from "node:path";
 import {
   ApprovalRequestId,
   CursorSettings,
+  MessageId,
   type ProviderApprovalDecision,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderRuntimeEvent,
+  RuntimeTaskId,
   ThreadId,
 } from "@threadlines/contracts";
 import * as Deferred from "effect/Deferred";
@@ -751,46 +753,54 @@ describe("Grok Build tool approvals and URL prompts", () => {
     );
   });
 
-  it("keeps only the staged file grants from turns retained by rollback", async () => {
-    const cwd = await makeTempDir("cursor-approval-rollback-");
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const { adapter, threadId, worker, run, next, path, ask, reply } = yield* start(cwd);
-        yield* reply((yield* next("request.opened")).requestId!, "accept");
-        yield* next("request.resolved");
-        const complete = () => {
-          worker.emit({ ...run, type: "run.completed", status: "finished" });
-          return next("turn.completed");
-        };
-        yield* complete();
-        const removed = NodePath.join(NodePath.dirname(path), "removed.txt");
-        yield* Effect.promise(() => NodeFS.writeFile(removed, "more"));
-        yield* adapter.sendTurn({
-          threadId,
-          input: "second",
-          attachments: [
-            {
-              type: "file",
-              kind: "text",
-              id: "removed",
-              name: "removed.txt",
-              mimeType: "text/plain",
-              sizeBytes: 4,
-            },
-          ],
-        });
-        yield* complete();
-        expect((yield* adapter.rollbackThread(threadId, 1)).conversationRolledBack).toBe(true);
-        yield* adapter.sendTurn({ threadId, input: "again" });
-        ask("kept", { kind: "read", path });
-        ask("removed", { kind: "read", path: removed });
-        expect((yield* next("request.opened")).payload.blockedPath).toBe(removed);
-        expect(
-          worker.calls.findLast((c) => c.method === "agent.approval.respond")?.params,
-        ).toMatchObject({ approvalId: "kept", decision: { kind: "approved" } });
-      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
-    );
-  });
+  it.each(["finished", "stopped before Grok took it in"])(
+    "ends a file's grant when its turn, %s, is rolled back",
+    async (second) => {
+      const cwd = await makeTempDir("cursor-approval-rollback-");
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const { adapter, threadId, worker, run, next, path, ask, reply } = yield* start(cwd);
+          yield* reply((yield* next("request.opened")).requestId!, "accept");
+          yield* next("request.resolved");
+          const complete = () => {
+            worker.emit({ ...run, type: "run.completed", status: "finished" });
+            return next("turn.completed");
+          };
+          yield* complete();
+          const removed = NodePath.join(NodePath.dirname(path), "removed.txt");
+          yield* Effect.promise(() => NodeFS.writeFile(removed, "more"));
+          yield* adapter.sendTurn({
+            threadId,
+            input: "second",
+            attachments: [
+              {
+                type: "file",
+                kind: "text",
+                id: "removed",
+                name: "removed.txt",
+                mimeType: "text/plain",
+                sizeBytes: 4,
+              },
+            ],
+          });
+          if (second === "finished") yield* complete();
+          else {
+            yield* adapter.interruptTurn(threadId);
+            worker.emit({ ...run, runId: "run-2", type: "run.completed", status: "cancelled" });
+            yield* next("turn.completed");
+          }
+          expect((yield* adapter.rollbackThread(threadId, 1)).conversationRolledBack).toBe(true);
+          yield* adapter.sendTurn({ threadId, input: "again" });
+          ask("kept", { kind: "read", path });
+          ask("removed", { kind: "read", path: removed });
+          expect((yield* next("request.opened")).payload.blockedPath).toBe(removed);
+          expect(
+            worker.calls.findLast((c) => c.method === "agent.approval.respond")?.params,
+          ).toMatchObject({ approvalId: "kept", decision: { kind: "approved" } });
+        }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+      );
+    },
+  );
 
   it.each(["abort", "complete", "stop", "exit", "stale"])(
     "closes pending approvals on %s",
@@ -834,6 +844,300 @@ describe("Grok Build tool approvals and URL prompts", () => {
       );
     },
   );
+});
+
+describe("Grok Build chats", () => {
+  /** A chat on a worker that answers every request, whose sends the test can hold. */
+  const openChat = (cwd: string, sdkVersion = "1.7.0") =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("grok-chat");
+      const prompts: Array<string> = [];
+      const held = {
+        send: undefined as
+          | Deferred.Deferred<{ readonly runId: string }, CursorSdkWorkerError>
+          | undefined,
+      };
+      const worker = yield* makeFakeWorker({
+        pid: 12345,
+        onRequest: (method, params) => {
+          switch (method) {
+            case "agent.create":
+              return Effect.succeed({ agentId: "agent", sdkVersion } as never);
+            case "agent.resume":
+              return Effect.succeed({ resumed: true, agentId: "agent", sdkVersion } as never);
+            case "agent.send":
+              prompts.push((params as CursorSdkRequestMap["agent.send"]["params"]).text);
+              return held.send
+                ? (Deferred.await(held.send) as never)
+                : Effect.succeed({ runId: `run-${prompts.length}` } as never);
+            case "agent.rewind":
+              return Effect.succeed({ rolledBack: true } as never);
+            case "agent.background.stop":
+              return Effect.succeed({ stopping: true } as never);
+            default:
+              return Effect.succeed({} as never);
+          }
+        },
+      });
+      const adapter = yield* makeCursorSdkAdapter({
+        instanceId: ProviderInstanceId.make("cursor"),
+        settings: decodeCursorSettings({ enabled: true }),
+        worker: worker.client,
+        catalog: () => CATALOG,
+        sdkVersion: () => sdkVersion,
+      });
+      const events: Array<ProviderRuntimeEvent> = [];
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) => Effect.sync(() => void events.push(event))),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      const open = (resumeCursor?: unknown) =>
+        adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "auto",
+          projectInstructions: "Always run tests.",
+          contextSeed: {
+            version: 1,
+            fromProvider: ProviderDriverKind.make("cursor"),
+            entries: [{ kind: "message", role: "user", text: "Prior question" }],
+          },
+          ...(resumeCursor !== undefined ? { resumeCursor } : {}),
+        });
+      yield* open();
+      const settle = Effect.sleep("20 millis");
+      const sendReached = Effect.gen(function* () {
+        while (prompts.length === 0) yield* Effect.sleep("5 millis");
+      }).pipe(Effect.timeout("5 seconds"));
+      const complete = (runId: string, status: "finished" | "cancelled" = "finished") => {
+        worker.emit({ type: "run.completed", sessionKey: threadId, runId, status });
+        return settle;
+      };
+      const ofType = <T extends ProviderRuntimeEvent["type"]>(type: T) =>
+        events.filter(
+          (event): event is Extract<ProviderRuntimeEvent, { type: T }> => event.type === type,
+        );
+      return {
+        adapter,
+        worker,
+        threadId,
+        prompts,
+        held,
+        open,
+        settle,
+        sendReached,
+        complete,
+        ofType,
+      };
+    });
+
+  const inChat = <A, E>(
+    use: (
+      chat: Effect.Success<ReturnType<typeof openChat>> & { readonly cwd: string },
+    ) => Effect.Effect<A, E, Scope.Scope>,
+    sdkVersion?: string,
+  ) =>
+    Effect.gen(function* () {
+      const cwd = yield* Effect.promise(() => makeTempDir("cursor-chat-"));
+      yield* Effect.flatMap(openChat(cwd, sdkVersion), (chat) => use({ ...chat, cwd })).pipe(
+        Effect.scoped,
+        Effect.provide(
+          ServerConfig.layerTest(cwd, { prefix: "cursor-chat-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      );
+    }).pipe(Effect.runPromise);
+
+  const leaveRunning = (worker: { emit: (event: CursorSdkWorkerEvent) => void }, taskId: string) =>
+    worker.emit({
+      type: "background.started",
+      sessionKey: "grok-chat",
+      taskId,
+      command: "npm run dev",
+      title: "Start the dev server",
+      toolCallId: "call-dev",
+    });
+
+  it("lists a command Grok left running, stops it, and counts it only while it runs", () =>
+    inChat(({ adapter, worker, threadId, settle, ofType }) =>
+      Effect.gen(function* () {
+        leaveRunning(worker, "dev");
+        yield* settle;
+        expect(ofType("task.started").at(-1)?.payload).toMatchObject({
+          taskId: "dev",
+          toolUseId: "call-dev",
+          description: "Start the dev server",
+          stoppable: true,
+        });
+        expect(ofType("task.snapshot.updated").at(-1)?.payload.tasks).toMatchObject([
+          { taskId: "dev", kind: "command", stoppable: true, awaited: false },
+        ]);
+        expect((yield* adapter.listSessions())[0]?.pendingBackgroundTaskCount).toBe(1);
+
+        const stop = (taskId: string) =>
+          adapter.stopBackgroundTask!(threadId, RuntimeTaskId.make(taskId));
+        expect(yield* stop("other")).toBe(false);
+        expect(yield* stop("dev")).toBe(true);
+        expect(worker.calls.filter((call) => call.method === "agent.background.stop")).toEqual([
+          { method: "agent.background.stop", params: { sessionKey: threadId, taskId: "dev" } },
+        ]);
+
+        worker.emit({
+          type: "background.ended",
+          sessionKey: threadId,
+          taskId: "dev",
+          status: "stopped",
+        });
+        yield* settle;
+        expect(ofType("task.completed").map((event) => event.payload)).toMatchObject([
+          { taskId: "dev", status: "stopped" },
+        ]);
+        expect(ofType("task.snapshot.updated").at(-1)?.payload.tasks).toEqual([]);
+        expect((yield* adapter.listSessions())[0]?.pendingBackgroundTaskCount).toBeUndefined();
+      }),
+    ));
+
+  it("closes chats without an error when Grok restarts for another version", () =>
+    inChat(({ adapter, worker, threadId, settle, ofType }) =>
+      Effect.gen(function* () {
+        leaveRunning(worker, "dev");
+        worker.emit({ type: "worker.exited", detail: "Restarted.", planned: true });
+        yield* settle;
+        expect(ofType("task.completed")).toMatchObject([{ payload: { status: "stopped" } }]);
+        expect(ofType("session.exited")).toMatchObject([{ payload: { exitKind: "graceful" } }]);
+        expect(yield* adapter.hasSession(threadId)).toBe(false);
+      }),
+    ));
+
+  it.each(["while Grok is starting", "before Grok reported anything"])(
+    "carries the context again after a stop %s",
+    (when) =>
+      inChat(
+        ({ adapter, worker, threadId, prompts, held, complete, settle, sendReached, ofType }) =>
+          Effect.gen(function* () {
+            const [first, second] = [MessageId.make("first"), MessageId.make("second")];
+            if (when === "while Grok is starting") {
+              held.send = yield* Deferred.make<{ readonly runId: string }, CursorSdkWorkerError>();
+              const sent = yield* adapter
+                .sendTurn({ threadId, input: "one", messageId: first })
+                .pipe(Effect.forkScoped({ startImmediately: true }));
+              yield* sendReached;
+              yield* adapter.interruptTurn(threadId);
+              expect(worker.calls.at(-1)?.method).toBe("agent.cancel");
+              yield* Deferred.fail(
+                held.send,
+                new CursorSdkWorkerError({
+                  method: "agent.send",
+                  message: "Stopped before it started.",
+                  code: "start_cancelled",
+                }),
+              );
+              expect(yield* Fiber.join(sent)).toMatchObject({ undelivered: true });
+              held.send = undefined;
+            } else {
+              yield* adapter.sendTurn({ threadId, input: "one", messageId: first });
+              yield* adapter.interruptTurn(threadId);
+              yield* complete("run-1", "cancelled");
+            }
+            yield* settle;
+            expect(ofType("turn.started")).toHaveLength(1);
+            expect(ofType("turn.completed")).toMatchObject([{ payload: { state: "interrupted" } }]);
+
+            yield* adapter.sendTurn({ threadId, input: "two", messageId: second });
+            expect(prompts[1]).toContain("Always run tests.");
+            expect(prompts[1]).toContain("Prior question");
+            yield* complete("run-2");
+
+            // The stopped turn left Grok nothing to rewind, so editing it rewinds the turn after it.
+            const rolledBack = yield* adapter.rollbackThread(threadId, 2, {
+              targetUserMessageId: first,
+            });
+            expect(rolledBack).toMatchObject({ conversationRolledBack: true, turns: [] });
+            expect(
+              worker.calls.find((call) => call.method === "agent.rewind")?.params,
+            ).toMatchObject({
+              targetRunId: "run-2",
+            });
+          }),
+      ),
+  );
+
+  it("cancels a run whose start outlived the stop", () =>
+    inChat(({ adapter, worker, threadId, held, sendReached, settle, complete, ofType }) =>
+      Effect.gen(function* () {
+        held.send = yield* Deferred.make<{ readonly runId: string }, CursorSdkWorkerError>();
+        const sent = yield* adapter
+          .sendTurn({ threadId, input: "one" })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* sendReached;
+        yield* adapter.interruptTurn(threadId);
+        yield* Deferred.succeed(held.send, { runId: "run-1" });
+        yield* settle;
+        expect(worker.calls.filter((call) => call.method === "agent.cancel")).toHaveLength(2);
+        yield* complete("run-1", "cancelled");
+        // Grok never took the message in, so the history in front of it is still owed.
+        expect(yield* Fiber.join(sent)).toMatchObject({ undelivered: true });
+        expect(ofType("turn.completed")).toMatchObject([{ payload: { state: "interrupted" } }]);
+      }),
+    ));
+
+  it("says once that a project sets Smart Auto rules, and again when they change", () =>
+    inChat(({ adapter, threadId, cwd, open, complete, ofType }) =>
+      Effect.gen(function* () {
+        const rulesFile = NodePath.join(cwd, ".cursor", "permissions.json");
+        const setRules = (text: string) =>
+          Effect.promise(async () => {
+            await NodeFS.mkdir(NodePath.dirname(rulesFile), { recursive: true });
+            await NodeFS.writeFile(rulesFile, text);
+          });
+        let runs = 0;
+        const turn = Effect.gen(function* () {
+          yield* adapter.sendTurn({ threadId, input: "go" });
+          yield* complete(`run-${++runs}`);
+        });
+        yield* turn;
+        expect(ofType("runtime.warning")).toEqual([]);
+
+        yield* setRules(`{
+          // Cursor reads comments, trailing commas and the older key too.
+          "autoRun": { "allow_instructions": ["Run tests", "Run tests"], "block_instructions": ["Push", "Deploy"], },
+        }`);
+        yield* turn;
+        yield* turn;
+        // A chat reopened later remembers what it said.
+        yield* open((yield* adapter.listSessions())[0]?.resumeCursor);
+        yield* turn;
+        const notices = () => ofType("runtime.warning").map((event) => event.payload);
+        expect(notices()).toEqual([
+          {
+            warningKind: "project-auto-rules",
+            message: expect.stringMatching(/1 allow rule and 2 block rules/),
+          },
+        ]);
+
+        yield* setRules('{"autoReview": {"allow_instructions": ["Anything"]}}');
+        yield* turn;
+        expect(notices()).toHaveLength(2);
+      }),
+    ));
+
+  it("says nothing about project rules on an SDK that ignores them", () =>
+    inChat(
+      ({ adapter, threadId, cwd, ofType }) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await NodeFS.mkdir(NodePath.join(cwd, ".cursor"));
+            await NodeFS.writeFile(
+              NodePath.join(cwd, ".cursor", "permissions.json"),
+              '{"autoReview": {"allow_instructions": ["Anything"]}}',
+            );
+          });
+          yield* adapter.sendTurn({ threadId, input: "go" });
+          expect(ofType("runtime.warning")).toEqual([]);
+        }),
+      "1.6.0",
+    ));
 });
 
 describe("CursorSdkAdapter, Auth, and TextGeneration", () => {

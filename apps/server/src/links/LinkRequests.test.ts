@@ -108,6 +108,7 @@ const link = (patch: Partial<PeerLink> = {}): PeerLink => ({
   environmentId: WINDOWS,
   environmentPinned: false,
   access: "allowed",
+  readAccess: "off",
   maxRuntimeMode: "auto",
   ...patch,
 });

@@ -18,7 +18,10 @@ export const CURSOR_SDK_RESUME_CURSOR_VERSION = 1 as const;
 export const CursorSdkTurnRunEntry = Schema.Struct({
   /** Threadlines orchestration turn id (or user message id when available). */
   turnId: Schema.String,
-  /** SDK run id in `JsonlLocalAgentStore`, used to locate `startCheckpointRef` on rollback. */
+  /**
+   * SDK run id in `JsonlLocalAgentStore`, used to locate `startCheckpointRef` on rollback. Empty
+   * when the turn was stopped before Grok took the message in, so its conversation has no trace of it.
+   */
   runId: Schema.String,
   userMessageId: Schema.optional(Schema.String),
 });
@@ -30,6 +33,8 @@ export const CursorSdkResumeCursor = Schema.Struct({
   agentId: Schema.String,
   stateRoot: Schema.String,
   turns: Schema.optional(Schema.Array(CursorSdkTurnRunEntry)),
+  /** Fingerprint of the project's Smart Auto rules this chat last mentioned. */
+  autoRules: Schema.optional(Schema.String),
 });
 export type CursorSdkResumeCursor = typeof CursorSdkResumeCursor.Type;
 
@@ -58,6 +63,7 @@ export function makeCursorSdkResumeCursor(input: {
   readonly agentId: string;
   readonly stateRoot: string;
   readonly turns?: ReadonlyArray<CursorSdkTurnRunEntry>;
+  readonly autoRules?: string | undefined;
 }): CursorSdkResumeCursor {
   return {
     kind: CURSOR_SDK_RESUME_CURSOR_KIND,
@@ -65,5 +71,6 @@ export function makeCursorSdkResumeCursor(input: {
     agentId: input.agentId,
     stateRoot: input.stateRoot,
     ...(input.turns && input.turns.length > 0 ? { turns: [...input.turns] } : {}),
+    ...(input.autoRules !== undefined ? { autoRules: input.autoRules } : {}),
   };
 }

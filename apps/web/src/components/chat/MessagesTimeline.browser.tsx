@@ -20,6 +20,7 @@ import {
   TurnId,
   type OrchestrationAgentRequest,
 } from "@threadlines/contracts";
+import { chatReadAnswerMessageId } from "@threadlines/shared/chatReads";
 import { buildCommandOutputMessage, commandOutputMessageId } from "@threadlines/shared/commandRuns";
 import { secretAnswerMessageId } from "@threadlines/shared/secretRequests";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -312,6 +313,27 @@ describe("MessagesTimeline", () => {
       await expect.element(page.getByText("pull request update")).toBeVisible();
       await expect.element(page.getByText("Threadlines")).toBeVisible();
       await expect.element(page.getByText("Checks passed for PR #42")).toBeVisible();
+      expect(document.querySelector("[data-user-message-footer]")).toBeNull();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("shows the message that says which chats were allowed as Threadlines' own", async () => {
+    const entry = buildUserTimelineEntry("The user allowed 2 chats for the next 24 hours.");
+    const id = chatReadAnswerMessageId("request-1");
+    const screen = await renderTimeline(
+      <div style={{ width: 320 }}>
+        <MessagesTimeline
+          {...buildProps()}
+          timelineEntries={[{ ...entry, id, message: { ...entry.message, id } }]}
+        />
+      </div>,
+    );
+    try {
+      await waitForProductionStyles();
+      await expect.element(page.getByText("to the agent, about chats you allowed")).toBeVisible();
+      await expect.element(page.getByText("The user allowed 2 chats")).toBeVisible();
       expect(document.querySelector("[data-user-message-footer]")).toBeNull();
     } finally {
       await screen.unmount();
@@ -1423,6 +1445,37 @@ describe("MessagesTimeline", () => {
 
       await line.click();
       await expect.element(page.getByText("line 24")).not.toBeInTheDocument();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("opens a notice into its whole sentence, which a narrow window cuts short", async () => {
+    const notice = "This project's .cursor/permissions.json has 2 allow rules for Smart Auto.";
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-notice",
+            kind: "work",
+            createdAt: "2026-04-13T12:00:00.000Z",
+            entry: {
+              id: "work-notice",
+              createdAt: "2026-04-13T12:00:00.000Z",
+              label: notice,
+              tone: "info",
+            },
+          },
+        ]}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: notice }).click();
+      await vi.waitFor(() => {
+        const detail = document.querySelector<HTMLElement>('[data-activity-detail="true"]');
+        expect(detail?.textContent).toBe(notice);
+      });
     } finally {
       await screen.unmount();
     }

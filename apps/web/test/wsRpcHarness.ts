@@ -77,6 +77,16 @@ function asEffect(result: UnaryResolverResult): Effect.Effect<unknown, Error> {
   return Effect.succeed(result);
 }
 
+/**
+ * A failed call as the wire carries it: a list of reasons. The server hands
+ * its exits over unencoded, and a client can't read the error from a Cause.
+ */
+function withEncodedFailure(response: unknown): unknown {
+  const message = response as { readonly exit?: unknown };
+  if (!Exit.isExit(message.exit) || !Exit.isFailure(message.exit)) return response;
+  return { ...message, exit: { _tag: "Failure", cause: message.exit.cause.reasons } };
+}
+
 type StreamPubSubEntry = {
   readonly value: unknown;
   readonly match?: ((request: NormalizedWsRpcRequestBody) => boolean) | undefined;
@@ -189,7 +199,7 @@ export class BrowserWsRpcHarness {
           if (!this.client) {
             return;
           }
-          const encoded = this.parser.encode(response);
+          const encoded = this.parser.encode(withEncodedFailure(response));
           if (typeof encoded === "string") {
             this.client.send(encoded);
           }

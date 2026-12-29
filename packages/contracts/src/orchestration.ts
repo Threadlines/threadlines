@@ -4887,6 +4887,13 @@ export const RestartedTurn = Schema.Struct({
 });
 export type RestartedTurn = typeof RestartedTurn.Type;
 
+/** Where the user picked a new provider. A saved draft alone cannot authorize a handoff. */
+const ModelHandoffSource = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  turnId: Schema.NullOr(TurnId),
+});
+export type ModelHandoffSource = typeof ModelHandoffSource.Type;
+
 export const ThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
   commandId: CommandId,
@@ -4913,6 +4920,8 @@ export const ThreadTurnStartCommand = Schema.Struct({
    * client turn-start schema has no such field). See ThreadMessageOrigin.
    */
   fromThread: Schema.optional(ThreadMessageOrigin),
+  /** Only on the direct composer send that carries the user's choice. */
+  handoffFrom: Schema.optional(ModelHandoffSource),
   /** Server only. See MessageAccessFields. */
   ...MessageAccessFields,
   /**
@@ -5046,6 +5055,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
     skills: Schema.optional(ChatSkillReferenceList),
   }),
   modelSelection: Schema.optional(ModelSelection),
+  handoffFrom: Schema.optional(ModelHandoffSource),
   /** The agent this turn is for, in a room. Null or absent: the thread's own agent. */
   participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   titleSeed: Schema.optional(TrimmedNonEmptyString),
@@ -8296,6 +8306,8 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
       accountPick: Schema.optionalKey(Schema.Literals(["send", "retry", "return"])),
       /** The account the user picked. Until a turn starts, Fable retries decide from it. */
       pickedInstanceId: Schema.optionalKey(ProviderInstanceId),
+      /** Original account for a direct handoff that may need to retry before its first turn. */
+      manualHandoffFrom: Schema.optionalKey(ProviderInstanceId),
       /** The target is a listed backup, which starts from a recap instead of the history. */
       handoff: Schema.optionalKey(Schema.Literal(true)),
     }),

@@ -52,6 +52,7 @@ import {
   useContext,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -171,6 +172,7 @@ import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { failureNotice, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { ExtensionAccountPicker, useAccountChoice } from "./ExtensionAccountPicker";
 import { InstallPluginSourceDialog, McpServerDialog } from "./ExtensionsMcpDialogs";
 import {
   SETTINGS_GROUP_ROW_CLASS,
@@ -345,6 +347,19 @@ const extensionInventoryCache =
     maxEntries: EXTENSION_INVENTORY_CACHE_MAX_ENTRIES,
     ttlMs: EXTENSION_INVENTORY_CACHE_TTL_MS,
   });
+interface ExtensionInventoryRequest {
+  readonly key: string;
+  outdated: boolean;
+}
+/** Those lists being asked for now, oldest first. */
+const extensionInventoryRequests = new Set<ExtensionInventoryRequest>();
+/** Keeps a list's answers still on their way, or those asked for before `newer`, out of the cache. */
+function outdateInventoryRequests(key: string, newer?: ExtensionInventoryRequest) {
+  for (const request of extensionInventoryRequests) {
+    if (request === newer) return;
+    if (request.key === key) request.outdated = true;
+  }
+}
 
 const extensionsSettingsPanelMemoryState: ExtensionsSettingsPanelMemoryState = {};
 
@@ -1233,7 +1248,11 @@ function actionOutputPreview(value: string | null | undefined): string | undefin
   return trimmed.length > 320 ? `${trimmed.slice(0, 317).trimEnd()}...` : trimmed;
 }
 
-function ExtensionActionSummary({ entry }: { entry?: ExtensionActionHistoryEntry | undefined }) {
+function ExtensionActionSummary({
+  entry,
+}: {
+  entry?: ExtensionActionHistoryEntry | null | undefined;
+}) {
   if (!entry) return null;
   const variant =
     entry.status === "success" ? "success" : entry.status === "error" ? "error" : "outline";
@@ -1709,8 +1728,8 @@ function ExtensionDetailDialog({
   machineLabel: string;
   providerThreadId: string;
   onInventoryMutated: (change: ExtensionInventoryChange) => Promise<void>;
-  lastAction?: ExtensionActionHistoryEntry | undefined;
-  onActionHistoryChange: (itemKey: string, entry: ExtensionActionHistoryEntry) => void;
+  lastAction?: ExtensionActionHistoryEntry | null | undefined;
+  onActionHistoryChange: (itemKey: string, entry: ExtensionActionHistoryEntry | null) => void;
 }) {
   const providersApi = useScopedProvidersApi();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -1735,7 +1754,6 @@ function ExtensionDetailDialog({
   const [pluginDetail, setPluginDetail] = useState<PluginDetailState>({ status: "idle" });
   const [pluginDetailAttempt, setPluginDetailAttempt] = useState(0);
   const [skillContents, setSkillContents] = useState<SkillContentsState>({ status: "idle" });
-  const pollRef = useRef(0);
   const busyActionRef = useRef<number | null>(null);
   const nextActionTokenRef = useRef(0);
   const managedClaudePlugin = useMemo(() => findManagedClaudePluginForMcp(item), [item]);
@@ -1763,7 +1781,6 @@ function ExtensionDetailDialog({
     setPluginDetailAttempt(0);
     setSkillContents({ status: "idle" });
     busyActionRef.current = null;
-    pollRef.current += 1;
   }, [item?.kind, item?.id, item?.provider.instanceId]);
 
   // A plugin's component inventory needs a provider round trip, so it loads with the dialog rather
@@ -1858,11 +1875,17 @@ function ExtensionDetailDialog({
   );
 
   const runDialogAction = useCallback(
-    async (label: string, action: () => Promise<string | null | undefined>) => {
+    async (
+      label: string,
+      /** `isShown` turns false once the dialog closes or shows another item. Resolves to null
+       *  when it stopped before the outcome was known, which leaves no result to show. */
+      action: (isShown: () => boolean) => Promise<string | null>,
+    ) => {
       if (busyActionRef.current !== null) return;
       const actionToken = nextActionTokenRef.current + 1;
       nextActionTokenRef.current = actionToken;
       busyActionRef.current = actionToken;
+      const isShown = () => busyActionRef.current === actionToken;
       const itemKey = item ? extensionItemActionKey(item) : null;
       const startedAt = new Date().toISOString();
       const startedMs = performance.now();
@@ -1876,20 +1899,25 @@ function ExtensionDetailDialog({
         });
       }
       try {
-        const output = await action();
-        if (output) setActionOutput(output);
+        const output = await action(isShown);
+        if (output && isShown()) setActionOutput(output);
         if (itemKey) {
-          onActionHistoryChange(itemKey, {
-            label,
-            status: "success",
-            startedAt,
-            durationMs: performance.now() - startedMs,
-            ...(actionOutputPreview(output) ? { output: actionOutputPreview(output) } : {}),
-          });
+          onActionHistoryChange(
+            itemKey,
+            output === null
+              ? null
+              : {
+                  label,
+                  status: "success",
+                  startedAt,
+                  durationMs: performance.now() - startedMs,
+                  ...(actionOutputPreview(output) ? { output: actionOutputPreview(output) } : {}),
+                },
+          );
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : "An error occurred.";
-        setActionOutput(message);
+        if (isShown()) setActionOutput(message);
         if (itemKey) {
           onActionHistoryChange(itemKey, {
             label,
@@ -1906,10 +1934,10 @@ function ExtensionDetailDialog({
           }),
         );
       } finally {
-        if (busyActionRef.current === actionToken) {
+        if (isShown()) {
           busyActionRef.current = null;
+          setBusyAction(null);
         }
-        setBusyAction((current) => (current === label ? null : current));
       }
     },
     [item, onActionHistoryChange],
@@ -1921,7 +1949,7 @@ function ExtensionDetailDialog({
 
   const startMcpOAuth = useCallback(() => {
     if (!item || item.kind !== "mcp") return;
-    void runDialogAction(mcpOAuthActionLabel, async () => {
+    void runDialogAction(mcpOAuthActionLabel, async (isShown) => {
       const providers = providersApi();
       const result = await providers.startExtensionMcpOAuth({
         ...actionBaseInput(item, cwd),
@@ -1934,8 +1962,7 @@ function ExtensionDetailDialog({
       if (openedAuthorizationUrl) {
         await ensureLocalApi().shell.openExternal(openedAuthorizationUrl);
       }
-      const pollId = pollRef.current + 1;
-      pollRef.current = pollId;
+      if (!isShown()) return null;
       setActionOutput(
         openedAuthorizationUrl
           ? `Opened OAuth for ${item.server.name}.\n\nFallback:\n${result.terminalCommand}`
@@ -1943,19 +1970,22 @@ function ExtensionDetailDialog({
       );
 
       const expiresAt = Date.parse(result.expiresAt);
-      while (pollRef.current === pollId && Date.now() < expiresAt + 15_000) {
+      while (Date.now() < expiresAt + 15_000) {
         await wait(1_500);
-        if (pollRef.current !== pollId) return null;
+        if (!isShown()) return null;
         const status = await providers.getExtensionOperationStatus({
           operationId: result.operationId,
         });
+        if (status.status === "running" && !isShown()) return null;
         if (!openedAuthorizationUrl && status.authorizationUrl) {
           openedAuthorizationUrl = status.authorizationUrl;
           await ensureLocalApi().shell.openExternal(openedAuthorizationUrl);
         }
-        setActionOutput(
-          `${status.message ?? status.status}\n\nFallback:\n${result.terminalCommand}`,
-        );
+        if (isShown()) {
+          setActionOutput(
+            `${status.message ?? status.status}\n\nFallback:\n${result.terminalCommand}`,
+          );
+        }
         if (status.status !== "running") {
           if (status.status === "completed") {
             toastManager.add({
@@ -2090,7 +2120,7 @@ function ExtensionDetailDialog({
 
   const removeMcpServer = useCallback(() => {
     if (!item || item.kind !== "mcp") return;
-    void runDialogAction("Remove connection", async () => {
+    void runDialogAction("Remove connection", async (isShown) => {
       const api = providersApi();
       if (!api.removeExtensionMcpServer) {
         throw new Error("This server does not support removing MCP connections.");
@@ -2104,7 +2134,7 @@ function ExtensionDetailDialog({
         serverName: item.server.configuredName ?? item.server.name,
       });
       await onInventoryMutated(inventoryChangeFor(item, true));
-      onClose();
+      if (isShown()) onClose();
       return "Connection removed.";
     });
   }, [cwd, item, onClose, onInventoryMutated, providersApi, runDialogAction]);
@@ -2148,7 +2178,7 @@ function ExtensionDetailDialog({
   const deleteSkill = useCallback(() => {
     if (!item || item.kind !== "skill") return;
     const folder = skillFolderPath(item.skill.path);
-    void runDialogAction("Delete skill", async () => {
+    void runDialogAction("Delete skill", async (isShown) => {
       const confirmed = await ensureLocalApi().dialogs.confirm(
         `Delete ${item.title}? Deletes the folder ${folder} on ${machineLabel}.`,
       );
@@ -2159,7 +2189,7 @@ function ExtensionDetailDialog({
       });
       await onInventoryMutated({ affectsConnections: false });
       // The item this dialog is bound to no longer exists, so there is nothing left to show.
-      onClose();
+      if (isShown()) onClose();
       return "Skill deleted.";
     });
   }, [cwd, item, machineLabel, onClose, onInventoryMutated, providersApi, runDialogAction]);
@@ -5074,6 +5104,7 @@ function NewSkillDialog({
   cwd,
   onClose,
   onCreated,
+  onFailure,
 }: {
   open: boolean;
   /** Providers in scope that can hold a new skill. The picker is hidden when there is only one. */
@@ -5081,11 +5112,12 @@ function NewSkillDialog({
   cwd: string;
   onClose: () => void;
   onCreated: (change: ExtensionInventoryChange) => Promise<void>;
+  onFailure: (error: unknown) => void;
 }) {
   const providersApi = useScopedProvidersApi();
+  const choice = useAccountChoice(open, providers);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [providerInstanceId, setProviderInstanceId] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -5095,12 +5127,11 @@ function NewSkillDialog({
     setDescription("");
     setError(null);
     setIsSaving(false);
-    setProviderInstanceId(String(providers[0]?.instanceId ?? ""));
-  }, [open, providers]);
+  }, [open]);
 
   const trimmedName = name.trim();
   const nameIsValid = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(trimmedName) && trimmedName.length <= 64;
-  const canSave = nameIsValid && providerInstanceId.length > 0 && !isSaving;
+  const canSave = nameIsValid && choice.account !== null && !isSaving;
 
   const save = useCallback(async () => {
     if (!canSave) return;
@@ -5109,7 +5140,7 @@ function NewSkillDialog({
     try {
       const result = await providersApi().createExtensionSkill({
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        providerInstanceId: providerInstanceId as ProviderInstanceId,
+        providerInstanceId: choice.id as ProviderInstanceId,
         name: trimmedName,
         ...(description.trim() ? { description: description.trim() } : {}),
       });
@@ -5122,17 +5153,19 @@ function NewSkillDialog({
       });
       onClose();
     } catch (createError) {
+      onFailure(createError);
       setError(createError instanceof Error ? createError.message : "The skill was not created.");
     } finally {
       setIsSaving(false);
     }
   }, [
     canSave,
+    choice.id,
     cwd,
     description,
     onClose,
     onCreated,
-    providerInstanceId,
+    onFailure,
     providersApi,
     trimmedName,
   ]);
@@ -5149,32 +5182,7 @@ function NewSkillDialog({
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
-            {providers.length > 1 ? (
-              <label className="block space-y-1">
-                <span className="text-[11.5px] font-medium text-muted-foreground">Provider</span>
-                <Select
-                  value={providerInstanceId}
-                  onValueChange={(value) => setProviderInstanceId(String(value))}
-                >
-                  <SelectTrigger className="w-full" aria-label="Provider">
-                    <SelectValue>
-                      {providerTitle(
-                        providers.find(
-                          (provider) => String(provider.instanceId) === providerInstanceId,
-                        ) ?? providers[0]!,
-                      )}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup align="start" alignItemWithTrigger={false}>
-                    {providers.map((provider) => (
-                      <SelectItem key={provider.instanceId} value={String(provider.instanceId)}>
-                        {providerTitle(provider)}
-                      </SelectItem>
-                    ))}
-                  </SelectPopup>
-                </Select>
-              </label>
-            ) : null}
+            <ExtensionAccountPicker label="Provider" providers={providers} choice={choice} />
             <label className="block space-y-1">
               <span className="text-[11.5px] font-medium text-muted-foreground">Name</span>
               <Input
@@ -5430,7 +5438,8 @@ export function ExtensionsSettingsPanel() {
   // once the page lists them (waiting, bounded, while they load). A computer
   // it never lists is left alone rather than shown as this one
   // (resolveExtensionScope would fall back to it).
-  usePlaceScopeArrival((scope) => {
+  const [placeArrival, setPlaceArrival] = useState<{ key: string; click: string } | null>(null);
+  const cancelScopeArrival = usePlaceScopeArrival((scope) => {
     const group = scopeGroups.find((entry) => entry.environmentId === scope.environmentId);
     if (group === undefined) return false;
     const selection = { environmentId: scope.environmentId, cwd: scope.project };
@@ -5441,8 +5450,9 @@ export function ExtensionsSettingsPanel() {
       return false;
     }
     setRememberedScope(selection);
+    setPlaceArrival({ key: extensionScopeKey(selection), click: scope.click });
     return true;
-  });
+  }, "settings.plugins");
   const [rememberedScope, setRememberedScope] = useState<ExtensionScopeSelection | null>(
     () => extensionsSettingsPanelMemoryState.scope ?? null,
   );
@@ -5634,6 +5644,7 @@ export function ExtensionsSettingsPanel() {
   );
   const [selectedItem, setSelectedItem] = useState<ExtensionItem | null>(null);
   const [isBrowsingCatalog, setIsBrowsingCatalog] = useState(false);
+  const [isBrowsingApps, setIsBrowsingApps] = useState(false);
   const [isInstallingPluginSource, setIsInstallingPluginSource] = useState(false);
   const [mcpDialogState, setMcpDialogState] = useState<
     | { readonly open: false }
@@ -5652,12 +5663,17 @@ export function ExtensionsSettingsPanel() {
     readonly afterGeneratedAt?: string | undefined;
   } | null>(null);
   const [actionHistoryByItem, setActionHistoryByItem] = useState<
-    Record<string, ExtensionActionHistoryEntry>
+    Record<string, ExtensionActionHistoryEntry | null>
   >({});
   const [isLoading, setIsLoading] = useState(false);
   // The request key of the last load this panel applied, as opposed to one read from the cache.
   const [appliedInventoryKey, setAppliedInventoryKey] = useState<string | null>(null);
-  const [mcpLoadingProviderId, setMcpLoadingProviderId] = useState<string | null>(null);
+  const [mcpCheck, setMcpCheck] = useState<{
+    readonly requestKey: string;
+    readonly providerId: string;
+  } | null>(null);
+  const mcpLoadingProviderId =
+    mcpCheck?.requestKey === inventoryRequestKey ? mcpCheck.providerId : null;
   const [appsLoadingProviderId, setAppsLoadingProviderId] = useState<string | null>(null);
   const [pluginCatalogLoadingProviderId, setPluginCatalogLoadingProviderId] = useState<
     string | null
@@ -5671,17 +5687,20 @@ export function ExtensionsSettingsPanel() {
   // Not restored from the cache: the store costs seconds, so each visit starts without it and
   // only Browse brings it back.
   const pluginCatalogRequestedRef = useRef(false);
+  // The check of connections that follows a load, once per view.
+  const autoMcpCheckRef = useRef<{ readonly requestKey: string | null } | null>(null);
 
   const clearInventory = useCallback((options?: { readonly loading?: boolean }) => {
     refreshRequestRef.current += 1;
     mcpInventoryRequestedRef.current = false;
     appsInventoryRequestedRef.current = false;
     pluginCatalogRequestedRef.current = false;
+    autoMcpCheckRef.current = null;
     setInventory(null);
     setLastInventoryLoadMs(null);
     setError(null);
     setSelectedItem(null);
-    setMcpLoadingProviderId(null);
+    setMcpCheck(null);
     setAppsLoadingProviderId(null);
     setPluginCatalogLoadingProviderId(null);
     setIsLoading(options?.loading ?? false);
@@ -5691,7 +5710,7 @@ export function ExtensionsSettingsPanel() {
     refreshRequestRef.current += 1;
     setError(null);
     setSelectedItem(null);
-    setMcpLoadingProviderId(null);
+    setMcpCheck(null);
     setAppsLoadingProviderId(null);
     setPluginCatalogLoadingProviderId(null);
   }, []);
@@ -5747,10 +5766,56 @@ export function ExtensionsSettingsPanel() {
     setSelectedItem(null);
   }, [providerInstanceId, scopeKey]);
 
+  // Another scope starts the page over, whatever opened it: the picker, a link,
+  // or a computer that left.
+  const [shownScope, setShownScope] = useState({ key: scopeKey, restarts: 0 });
+  if (shownScope.key !== scopeKey) {
+    // The first scope to resolve leaves what the last visit remembered.
+    const restarts = shownScope.key === "" ? 0 : 1;
+    setShownScope({ key: scopeKey, restarts: shownScope.restarts + restarts });
+    // Adjusting state while rendering: one computer's plugins are never drawn under another's
+    // name, which would also ask that computer for their icons.
+    if (restarts > 0) {
+      setInventory(null);
+      setSelectedItem(null);
+      // What is open belongs to the computer it was opened on, and would save to this one.
+      setIsBrowsingCatalog(false);
+      setIsBrowsingApps(false);
+      setIsCreatingSkill(false);
+      setIsInstallingPluginSource(false);
+      setMcpDialogState({ open: false });
+    }
+  }
+  const restartsRef = useRef<number | null>(0);
+  useLayoutEffect(() => {
+    restartsRef.current = shownScope.restarts;
+    return () => {
+      restartsRef.current = null;
+    };
+  }, [shownScope.restarts]);
+  useLayoutEffect(() => {
+    if (shownScope.restarts === 0) return;
+    pendingSelectMcpRef.current = null;
+    setShowAdvancedContext(false);
+    clearInventory({ loading: true });
+  }, [clearInventory, shownScope.restarts]);
+  /** Does what follows a form's save, unless the page has started over since: a slow save would close
+   *  the form open for the next computer, or open that one's connection of the same name. */
+  const unlessMoved = (act: () => void) => {
+    if (restartsRef.current === shownScope.restarts) act();
+  };
+  // After a switch the original form is gone. Name the computer without
+  // showing its error details in the next computer's form.
+  const reportFailureAfterMove = (title: `Couldn't ${string}`, error: unknown) => {
+    if (restartsRef.current !== shownScope.restarts) {
+      toastManager.add(failureNotice({ title: `${title} (${scopeMachineLabel})`, error }));
+    }
+  };
+
   useEffect(() => {
     mcpInventoryRequestedRef.current = false;
     appsInventoryRequestedRef.current = false;
-    setMcpLoadingProviderId(null);
+    setMcpCheck(null);
     setAppsLoadingProviderId(null);
     invalidateInventoryRefresh();
   }, [effectiveProviderThreadId, invalidateInventoryRefresh]);
@@ -5771,9 +5836,7 @@ export function ExtensionsSettingsPanel() {
     setError(null);
   }, [clearInventory, inventoryRequestKey]);
 
-  // A one-provider reload lands on whatever inventory is on screen by the time it answers, and a
-  // view showing an error always reloads rather than reusing a recent answer. Both are read from
-  // async callbacks, after this has run.
+  // Async callbacks need the list on screen and whether an error rules out reusing a recent answer.
   const inventoryRef = useRef(inventory);
   const errorRef = useRef(error);
   useEffect(() => {
@@ -5790,19 +5853,41 @@ export function ExtensionsSettingsPanel() {
       // Section loads (connections, apps, the store) show their own progress, so the page-wide
       // "Loading" label and load time stay with the load that brought the page.
       readonly background?: boolean;
-      // A change to one provider reloads only that one and merges it into the page.
+      // A change to one provider can reuse the other providers from a current list.
       readonly onlyProviderInstanceId?: string;
     }): Promise<boolean> => {
+      const requestKey = inventoryRequestKey;
+      // All visits share the cache. Only merge into the exact list it still holds. Another
+      // change may have cleared or replaced it, even while this page was closed.
+      const mergeBase = options?.onlyProviderInstanceId
+        ? extensionInventoryCache.peek(requestKey)?.value
+        : undefined;
+      const onlyProviderInstanceId =
+        mergeBase && mergeBase === inventoryRef.current
+          ? options?.onlyProviderInstanceId
+          : undefined;
+      if (options?.invalidateCache) {
+        if (requestKey) {
+          extensionInventoryCache.delete(requestKey);
+          outdateInventoryRequests(requestKey);
+        }
+        void queryClient.invalidateQueries({ queryKey: ["provider-skills"] });
+      }
+      // A change can finish after the page moved on. Its reload must not take the
+      // place of the one the new view waits for.
+      if (inventoryRequestKeyRef.current !== requestKey) return false;
       const requestId = refreshRequestRef.current + 1;
       refreshRequestRef.current = requestId;
-      const requestKey = inventoryRequestKey;
       const requestCwd = scopeCwd?.trim() ?? "";
       const requestEnvironmentId = scopeEnvironmentId;
-      const includeMcpServers = options?.includeMcpServers ?? mcpInventoryRequestedRef.current;
+      // A full reload also replaces the connections a one-provider skill change could skip.
+      const includeMcpServers =
+        options?.onlyProviderInstanceId && !onlyProviderInstanceId
+          ? options.includeMcpServers === true || mcpInventoryRequestedRef.current
+          : (options?.includeMcpServers ?? mcpInventoryRequestedRef.current);
       const includeApps = options?.includeApps ?? appsInventoryRequestedRef.current;
       const includePluginCatalog =
         options?.includePluginCatalog ?? pluginCatalogRequestedRef.current;
-      const onlyProviderInstanceId = options?.onlyProviderInstanceId;
       const requestProviderInstanceId = onlyProviderInstanceId ?? providerInstanceId;
       // A machine scope has no cwd and is still a request; nothing to ask means no
       // scope resolved yet, or a machine this client cannot currently reach.
@@ -5826,10 +5911,8 @@ export function ExtensionsSettingsPanel() {
       if (includePluginCatalog) {
         pluginCatalogRequestedRef.current = true;
       }
-      if (options?.invalidateCache) {
-        if (requestKey) extensionInventoryCache.delete(requestKey);
-        void queryClient.invalidateQueries({ queryKey: ["provider-skills"] });
-      }
+      const request = { key: requestKey, outdated: false };
+      extensionInventoryRequests.add(request);
       const startedMs = performance.now();
       try {
         const response = await providersApi.getExtensions({
@@ -5851,14 +5934,14 @@ export function ExtensionsSettingsPanel() {
           refreshRequestRef.current === requestId && inventoryRequestKeyRef.current === requestKey;
         // A one-provider reload only means something merged into the page it was issued from.
         if (onlyProviderInstanceId && !isCurrent) return false;
-        const result = onlyProviderInstanceId
-          ? mergeRefreshedProviders(inventoryRef.current, response)
-          : response;
-        // A full response is correct for the key it was issued under no matter what the user
-        // switched to while it was in flight, so it is always worth keeping. Dropping it made
-        // switching back to a provider a cold miss, which showed "No plugins installed" on return.
-        if (requestKey) {
+        const result =
+          onlyProviderInstanceId && mergeBase
+            ? mergeRefreshedProviders(mergeBase, response)
+            : response;
+        // A full answer can warm another view unless a change or a newer answer superseded it.
+        if (requestKey && !request.outdated) {
           extensionInventoryCache.set(requestKey, result, loadDurationMs);
+          outdateInventoryRequests(requestKey, request);
         }
         if (isCurrent) {
           // An unfiltered load is the only one that sees every provider, so it is
@@ -5900,6 +5983,7 @@ export function ExtensionsSettingsPanel() {
         }
         return false;
       } finally {
+        extensionInventoryRequests.delete(request);
         if (
           refreshRequestRef.current === requestId &&
           inventoryRequestKeyRef.current === requestKey
@@ -5931,7 +6015,13 @@ export function ExtensionsSettingsPanel() {
       ) {
         // Counts as this view's load, so deferred sections still fill in behind it. A load still
         // running for the previous view can no longer land here or clear its own spinner.
+        // It may have been cached since this view last looked, so it is shown from here too, and
+        // later reloads ask for the sections it holds.
         refreshRequestRef.current += 1;
+        setInventory(recent.value);
+        mcpInventoryRequestedRef.current ||= inventoryHasLoadedMcpServers(recent.value);
+        appsInventoryRequestedRef.current ||= inventoryHasLoadedApps(recent.value);
+        setLastInventoryLoadMs(recent.loadDurationMs);
         setIsLoading(false);
         setAppliedInventoryKey(inventoryRequestKey);
         return;
@@ -5954,18 +6044,17 @@ export function ExtensionsSettingsPanel() {
   });
   const isInitialInventoryLoading =
     (scopeIsReachable && !hasInventory && error === null) || (providerCoverageMissing && isLoading);
-  const selectedItemActionKey = selectedItem ? extensionItemActionKey(selectedItem) : null;
-  const selectedItemLastAction = selectedItemActionKey
-    ? actionHistoryByItem[selectedItemActionKey]
+  // Computers and projects can hold the same item, and each keeps its own results.
+  const selectedItemLastAction = selectedItem
+    ? actionHistoryByItem[`${scopeKey}:${extensionItemActionKey(selectedItem)}`]
     : undefined;
   const recordItemActionHistory = useCallback(
-    (itemKey: string, entry: ExtensionActionHistoryEntry) => {
-      setActionHistoryByItem((current) => ({ ...current, [itemKey]: entry }));
+    (itemKey: string, entry: ExtensionActionHistoryEntry | null) => {
+      setActionHistoryByItem((current) => ({ ...current, [`${scopeKey}:${itemKey}`]: entry }));
     },
-    [],
+    [scopeKey],
   );
-  // A change that names its provider reloads only that one. One that cannot touch connections (a
-  // skill) skips the MCP check and keeps the connections already on screen.
+  // Prefer a one-provider reload. A skill change can then keep the connections already on screen.
   const refreshAfterMutation = useCallback(
     async (change?: ExtensionInventoryChange) => {
       await refresh({
@@ -5973,7 +6062,9 @@ export function ExtensionsSettingsPanel() {
         ...(change?.providerInstanceId
           ? { onlyProviderInstanceId: change.providerInstanceId }
           : {}),
-        ...(change && !change.affectsConnections ? { includeMcpServers: false } : {}),
+        // A provider can supply connections before the page has requested them.
+        // Ask for them when they change, without making skill toggles check every provider.
+        ...(change ? { includeMcpServers: change.affectsConnections } : {}),
       });
     },
     [refresh],
@@ -5982,15 +6073,16 @@ export function ExtensionsSettingsPanel() {
     async (provider: ProviderExtensionProviderInventory) => {
       const providerId = String(provider.instanceId);
       if (mcpLoadingProviderId === providerId) return false;
-      setMcpLoadingProviderId(providerId);
+      const check = { requestKey: inventoryRequestKey, providerId };
+      setMcpCheck(check);
       mcpInventoryRequestedRef.current = true;
       try {
         return await refresh({ includeMcpServers: true, invalidateCache: true, background: true });
       } finally {
-        setMcpLoadingProviderId((current) => (current === providerId ? null : current));
+        setMcpCheck((current) => (current === check ? null : current));
       }
     },
-    [mcpLoadingProviderId, refresh],
+    [inventoryRequestKey, mcpLoadingProviderId, refresh],
   );
   const loadApps = useCallback(
     async (provider: ProviderExtensionProviderInventory) => {
@@ -6285,7 +6377,6 @@ export function ExtensionsSettingsPanel() {
     deferredPageQuery,
     loadApps,
   ]);
-  const [isBrowsingApps, setIsBrowsingApps] = useState(false);
   // Browse is the moment the catalog is actually wanted, so opening it starts the fetch and the
   // dialog shows its own loading state rather than an empty list behind a dead button.
   const browseApps = useCallback(() => {
@@ -6414,19 +6505,19 @@ export function ExtensionsSettingsPanel() {
   const mcpDeferredProvider = providerScopedInventory.find(
     (provider) => provider.mcpServersStatus === "deferred",
   );
-  const autoMcpRequestKeyRef = useRef<string | null>(null);
   const [autoMcpRetry, setAutoMcpRetry] = useState(0);
   useEffect(() => {
     if (tab !== "plugins" || isLoading || error !== null || !mcpDeferredProvider) return;
+    if (mcpLoadingProviderId !== null) return;
     if (appliedInventoryKey !== inventoryRequestKey) return;
-    if (autoMcpRequestKeyRef.current === inventoryRequestKey) return;
-    const requestKey = inventoryRequestKey;
-    autoMcpRequestKeyRef.current = requestKey;
+    if (autoMcpCheckRef.current?.requestKey === inventoryRequestKey) return;
+    const check = { requestKey: inventoryRequestKey };
+    autoMcpCheckRef.current = check;
     void loadMcpServers(mcpDeferredProvider).then((applied) => {
       // A change reloaded first and superseded the check, so connections are still unchecked.
       // Clear the once-per-scope mark and nudge the effect to run it again.
-      if (applied || autoMcpRequestKeyRef.current !== requestKey) return;
-      autoMcpRequestKeyRef.current = null;
+      if (applied || autoMcpCheckRef.current !== check) return;
+      autoMcpCheckRef.current = null;
       setAutoMcpRetry((count) => count + 1);
     });
   }, [
@@ -6437,6 +6528,7 @@ export function ExtensionsSettingsPanel() {
     isLoading,
     loadMcpServers,
     mcpDeferredProvider,
+    mcpLoadingProviderId,
     tab,
   ]);
 
@@ -6524,7 +6616,10 @@ export function ExtensionsSettingsPanel() {
 
   return (
     <ExtensionsScopeContext.Provider value={scopeContextValue}>
-      <SettingsPageContainer wide>
+      <SettingsPageContainer
+        wide
+        placeScopeClick={placeArrival?.key === scopeKey ? placeArrival.click : ""}
+      >
         {isInitialInventoryLoading ? (
           <span className="sr-only" role="status">
             Loading plugins and connections
@@ -6587,10 +6682,10 @@ export function ExtensionsSettingsPanel() {
               <ExtensionScopePicker
                 groups={scopeGroups}
                 scope={scope}
-                onScopeChange={(next) => {
-                  setRememberedScope(next);
-                  setShowAdvancedContext(false);
-                  clearInventory({ loading: true });
+                onScopeChange={(selection) => {
+                  cancelScopeArrival();
+                  setPlaceArrival(null);
+                  setRememberedScope(selection);
                 }}
               />
             ) : null}
@@ -7041,14 +7136,18 @@ export function ExtensionsSettingsPanel() {
             setSelectedItem(item);
           }}
         />
+        {/* Each computer gets its own forms, so a save that fails late shows in no other's. */}
         <NewSkillDialog
+          key={`skill-${shownScope.restarts}`}
           open={isCreatingSkill}
           providers={skillCreateProviders}
           cwd={cwd}
-          onClose={() => setIsCreatingSkill(false)}
+          onClose={() => unlessMoved(() => setIsCreatingSkill(false))}
           onCreated={refreshAfterMutation}
+          onFailure={(error) => reportFailureAfterMove("Couldn't create the skill", error)}
         />
         <McpServerDialog
+          key={`connection-${shownScope.restarts}`}
           open={mcpDialogState.open}
           editing={mcpDialogState.open ? mcpDialogState.editing : null}
           providers={mcpManageProviders}
@@ -7058,14 +7157,17 @@ export function ExtensionsSettingsPanel() {
             if (!api) throw new Error("This machine is not connected.");
             return api;
           }}
-          onClose={() => setMcpDialogState({ open: false })}
+          onClose={() => unlessMoved(() => setMcpDialogState({ open: false }))}
+          onFailure={(error) => reportFailureAfterMove("Couldn't save the connection", error)}
           onSaved={async (saved) => {
             if (saved.isOAuth) {
-              pendingSelectMcpRef.current = {
-                providerInstanceId: saved.providerInstanceId,
-                serverName: saved.serverName,
-                afterGeneratedAt: inventory?.generatedAt,
-              };
+              unlessMoved(() => {
+                pendingSelectMcpRef.current = {
+                  providerInstanceId: saved.providerInstanceId,
+                  serverName: saved.serverName,
+                  afterGeneratedAt: inventory?.generatedAt,
+                };
+              });
             }
             await refreshAfterMutation({
               providerInstanceId: saved.providerInstanceId,
@@ -7074,6 +7176,7 @@ export function ExtensionsSettingsPanel() {
           }}
         />
         <InstallPluginSourceDialog
+          key={`source-${shownScope.restarts}`}
           open={isInstallingPluginSource}
           providers={pluginSourceInstallProviders}
           cwd={cwd}
@@ -7082,7 +7185,8 @@ export function ExtensionsSettingsPanel() {
             if (!api) throw new Error("This machine is not connected.");
             return api;
           }}
-          onClose={() => setIsInstallingPluginSource(false)}
+          onClose={() => unlessMoved(() => setIsInstallingPluginSource(false))}
+          onFailure={(error) => reportFailureAfterMove("Couldn't install the plugin", error)}
           onInstalled={async (targetProviderId) => {
             await refreshAfterMutation({
               providerInstanceId: targetProviderId,

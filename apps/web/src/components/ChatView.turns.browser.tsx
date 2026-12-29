@@ -27,7 +27,6 @@ import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { appendTerminalContextBlockToPrompt } from "../lib/terminalContext";
 import { useRoomRecipientStore } from "../rooms";
-import { selectThreadByRef, useStore } from "../store";
 
 import {
   THREAD_ID,
@@ -1526,6 +1525,128 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
   }
   const pickTeamAccount = () => pickModel("GPT-5", /Team/);
 
+  const pickedClaude = createModelSelection(
+    ProviderInstanceId.make("claude-team"),
+    "claude-opus-4-7",
+  );
+  const confirmClaudeHandoff = () =>
+    page.getByRole("button", { name: /^Switch to Claude/ }).click();
+
+  /** Both accounts are enrolled for automatic switching, with no backup provider. */
+  function withHandoffAccounts(next: TestFixture) {
+    withEffortModel(next);
+    const codex = next.serverConfig.providers[0]!;
+    next.serverConfig = {
+      ...next.serverConfig,
+      settings: {
+        ...next.serverConfig.settings,
+        enableRooms: true,
+        usageSwitchAccounts: [
+          { instanceId: codex.instanceId },
+          { instanceId: pickedClaude.instanceId },
+        ],
+        usageSwitchBackups: [],
+      },
+      providers: [
+        codex,
+        {
+          ...codex,
+          instanceId: pickedClaude.instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude Team",
+          models: [
+            { slug: pickedClaude.model, name: "Opus 4.7", isCustom: false, capabilities: null },
+          ],
+        },
+      ],
+    };
+  }
+
+  /** Existing manual routes need no one-time permission. */
+  function withoutSwitching(next: TestFixture) {
+    withHandoffAccounts(next);
+    next.serverConfig = {
+      ...next.serverConfig,
+      settings: { ...next.serverConfig.settings, usageSwitchAccounts: [] },
+    };
+  }
+
+  function mountHandoffChat(
+    latestTurn: TestFixture["snapshot"]["threads"][number]["latestTurn"],
+    session: Partial<NonNullable<TestFixture["snapshot"]["threads"][number]["session"]>> = {},
+    options: Pick<Parameters<typeof mountChatView>[0], "configureFixture" | "resolveRpc"> = {},
+  ) {
+    const base = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("before-pick"),
+      targetText: "Check the changes.",
+    });
+    const thread = base.threads[0]!;
+    const source = thread.modelSelection.instanceId;
+    return mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: [
+          {
+            ...thread,
+            latestTurn,
+            session: { ...thread.session!, providerInstanceId: source, ...session },
+          },
+        ],
+      },
+      configureFixture: withHandoffAccounts,
+      ...options,
+    });
+  }
+
+  // A pick can be confirmed now or covered by "Don't ask again", even without a turn ID.
+  it.each([
+    {
+      suppress: false,
+      latestTurn: {
+        turnId: TurnId.make("before-handoff"),
+        state: "completed" as const,
+        requestedAt: isoAt(1),
+        startedAt: isoAt(1),
+        completedAt: isoAt(2),
+        assistantMessageId: null,
+      },
+      handleWarning: confirmClaudeHandoff,
+    },
+    {
+      suppress: true,
+      latestTurn: null,
+      handleWarning: () => expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument(),
+    },
+  ])(
+    "sends a new message to the provider picked without a backup (warning suppressed: $suppress)",
+    async ({ suppress, latestTurn, handleWarning }) => {
+      const mounted = await mountHandoffChat(latestTurn);
+      const previous = getClientSettings().suppressCrossProviderSwitchWarning;
+      try {
+        updateSettings({ suppressCrossProviderSwitchWarning: suppress });
+        await pickModel("Opus", /Claude/);
+        await handleWarning();
+        await page.getByTestId("composer-editor").fill("Explain the changes.");
+        await userEvent.keyboard("{Enter}");
+
+        await vi.waitFor(() => {
+          const start = wsRequests.find((request) => request.type === "thread.turn.start");
+          expect(start).toMatchObject({
+            threadId: THREAD_ID,
+            message: { text: "Explain the changes." },
+            modelSelection: pickedClaude,
+            handoffFrom: { instanceId: "codex", turnId: latestTurn?.turnId ?? null },
+          });
+          expect(start).not.toHaveProperty("trigger");
+        });
+      } finally {
+        updateSettings({ suppressCrossProviderSwitchWarning: previous });
+        await mounted.cleanup();
+      }
+    },
+  );
+
   it("retries on another model picked on the same account", async () => {
     const mounted = await mountFailedTurnWithTwoAccounts();
     try {
@@ -1742,6 +1863,424 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     session: NonNullable<TestFixture["snapshot"]["threads"][number]["session"]>,
   ) => emitThreadEvent(step, "thread.session-set", { threadId: session.threadId, session });
 
+  it.each(["queue", "steer"] as const)(
+    "keeps %s delivery for a pick during a turn with automatic switching off",
+    async (delivery) => {
+      const running = turnOf(THREAD_ID, "running");
+      const mounted = await mountHandoffChat(running.latestTurn, running.session, {
+        configureFixture: withoutSwitching,
+      });
+      const previous = getClientSettings().followUpDelivery;
+      try {
+        updateSettings({ followUpDelivery: delivery });
+        await pickModel("Opus", /Claude/);
+        await confirmClaudeHandoff();
+
+        await page.getByTestId("composer-editor").fill("Review this when ready.");
+        await userEvent.keyboard("{Enter}");
+
+        await vi.waitFor(() => {
+          const followUp = wsRequests.find((request) => request.type === "thread.follow-up.submit");
+          expect(followUp).toMatchObject({
+            turnId: running.latestTurn.turnId,
+            delivery,
+            message: { text: "Review this when ready." },
+            modelSelection: pickedClaude,
+          });
+        });
+        expect(wsRequests.some((request) => request.type === "thread.turn.start")).toBe(false);
+      } finally {
+        updateSettings({ followUpDelivery: previous });
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  const handoffStarts = () => wsRequests.filter((request) => request.type === "thread.turn.start");
+
+  it.each(["queue", "steer"] as const)(
+    "holds a direct switch during a turn instead of using %s and sends it once idle",
+    async (delivery) => {
+      const running = turnOf(THREAD_ID, "running");
+      const mounted = await mountHandoffChat(running.latestTurn, running.session);
+      const previous = getClientSettings().followUpDelivery;
+      try {
+        updateSettings({ followUpDelivery: delivery });
+        await pickModel("Opus", /Claude/);
+        await confirmClaudeHandoff();
+        const editor = page.getByTestId("composer-editor");
+        await editor.fill("Review this when ready.");
+
+        await userEvent.keyboard("{Enter}");
+
+        await expect.element(page.getByText("Wait for this turn to finish")).toBeVisible();
+        await expect.element(editor).toHaveTextContent("Review this when ready.");
+        expect(wsRequests.some((r) => r.type === "thread.follow-up.submit")).toBe(false);
+        expect(handoffStarts()).toHaveLength(0);
+
+        emitSession(1, turnOf(THREAD_ID, "interrupted").session);
+        await page.getByRole("button", { name: "Send message", exact: true }).click();
+        await vi.waitFor(() =>
+          expect(handoffStarts()[0]).toMatchObject({
+            modelSelection: pickedClaude,
+            handoffFrom: { instanceId: "codex", turnId: running.latestTurn.turnId },
+            message: { text: "Review this when ready." },
+          }),
+        );
+      } finally {
+        updateSettings({ followUpDelivery: previous });
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("retains the draft and original pick after the server refuses a direct send", async () => {
+    let refused = false;
+    const mounted = await mountHandoffChat(
+      null,
+      {},
+      {
+        resolveRpc(body) {
+          if (
+            body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand ||
+            body.type !== "thread.turn.start" ||
+            refused
+          )
+            return undefined;
+          refused = true;
+          return Effect.fail(
+            new OrchestrationDispatchCommandError({ message: "Account unavailable." }),
+          );
+        },
+      },
+    );
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      const editor = page.getByTestId("composer-editor");
+      await editor.fill("Check the results.");
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("Couldn't send the message"),
+      );
+      await expect.element(editor).toHaveTextContent("Check the results.");
+
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
+
+      await vi.waitFor(() =>
+        expect(handoffStarts()[1]).toMatchObject({
+          message: { text: "Check the results." },
+          modelSelection: pickedClaude,
+          handoffFrom: { instanceId: "codex", turnId: null },
+        }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("accepts a fresh pick of the same provider shown in a restored draft", async () => {
+    const mounted = await mountHandoffChat(null);
+    try {
+      useComposerDraftStore.getState().setModelSelection(THREAD_REF, pickedClaude);
+      await waitForLayout();
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      await page.getByTestId("composer-editor").fill("Try again.");
+
+      await userEvent.keyboard("{Enter}");
+
+      await vi.waitFor(() =>
+        expect(handoffStarts()[0]).toMatchObject({
+          modelSelection: pickedClaude,
+          handoffFrom: { instanceId: "codex", turnId: null },
+        }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("lets a room recipient choice replace a provider picked before the room formed", async () => {
+    const mounted = await mountHandoffChat(null);
+    const chosen = useRoomRecipientStore.getState().chosen;
+    const id = ThreadParticipantId.make("joined");
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      emitThreadEvent(1, "thread.participant-added", {
+        threadId: THREAD_ID,
+        participant: {
+          id,
+          handle: "Sol",
+          modelSelection: pickedClaude,
+          joinedAt: NOW_ISO,
+          leftAt: null,
+        },
+        updatedAt: NOW_ISO,
+      });
+      (await waitForElement(findComposerProviderModelPicker, "Missing model picker.")).click();
+      const agent = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-room-agent-row="joined"]'),
+        "Missing room recipient.",
+      );
+      agent.click();
+      await userEvent.keyboard("{Escape}");
+      await page.getByTestId("composer-editor").fill("Review this.");
+
+      await userEvent.keyboard("{Enter}");
+
+      await vi.waitFor(() => expect(handoffStarts()).toHaveLength(1));
+      expect(handoffStarts()[0]).toMatchObject({ participantId: id, modelSelection: pickedClaude });
+      expect(handoffStarts()[0]).not.toHaveProperty("handoffFrom");
+    } finally {
+      useRoomRecipientStore.setState({ chosen });
+      await mounted.cleanup();
+    }
+  });
+
+  it.each(["queue", "steer"] as const)(
+    "keeps the draft instead of using %s if a turn starts after the provider pick",
+    async (delivery) => {
+      const mounted = await mountHandoffChat(null);
+      const previous = getClientSettings().followUpDelivery;
+      try {
+        updateSettings({ followUpDelivery: delivery });
+        await pickModel("Opus", /Claude/);
+        await confirmClaudeHandoff();
+        emitSession(1, turnOf(THREAD_ID, "running").session);
+        await waitForButtonByAriaLabel("Stop generation");
+        const editor = page.getByTestId("composer-editor");
+        await editor.fill("Explain the changes.");
+
+        await userEvent.keyboard("{Enter}");
+
+        await expect.element(page.getByText("Pick the provider again")).toBeVisible();
+        await expect.element(editor).toHaveTextContent("Explain the changes.");
+        expect(wsRequests.some((request) => request.type === "thread.follow-up.submit")).toBe(
+          false,
+        );
+        expect(handoffStarts()).toHaveLength(0);
+      } finally {
+        updateSettings({ followUpDelivery: previous });
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  /** The mock accepts the first send. A new session timestamp acknowledges it in the UI. */
+  function reportClaudeReady() {
+    emitSession(1, {
+      ...fixture.snapshot.threads[0]!.session!,
+      status: "ready",
+      providerName: "claudeAgent",
+      providerInstanceId: pickedClaude.instanceId,
+      lastError: null,
+      lastErrorAt: null,
+      updatedAt: isoAt(1_020),
+    });
+  }
+
+  async function expectNextMessageWithoutHandoff(previousStarts = 1) {
+    await page.getByTestId("composer-editor").fill("Explain the changes.");
+    await page.getByRole("button", { name: "Send message", exact: true }).click();
+
+    await vi.waitFor(() => expect(handoffStarts()).toHaveLength(previousStarts + 1));
+    const next = handoffStarts()[previousStarts];
+    expect(next).toMatchObject({
+      message: { text: "Explain the changes." },
+      modelSelection: pickedClaude,
+    });
+    expect(next).not.toHaveProperty("handoffFrom");
+    expect(next).not.toHaveProperty("trigger");
+  }
+
+  it("sends the next typed message without repeating the handoff from Implement", async () => {
+    const snapshot = createSnapshotWithPlanFollowUpPrompt();
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot,
+      configureFixture: withoutSwitching,
+    });
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      (await waitForButtonByText("Implement")).click();
+      await vi.waitFor(() => {
+        expect(handoffStarts()[0]).toMatchObject({
+          threadId: THREAD_ID,
+          modelSelection: pickedClaude,
+          sourceProposedPlan: { planId: snapshot.threads[0]!.proposedPlans[0]!.id },
+        });
+      });
+      expect(handoffStarts()[0]).not.toHaveProperty("composer");
+      expect(handoffStarts()[0]).not.toHaveProperty("handoffFrom");
+      reportClaudeReady();
+
+      await expectNextMessageWithoutHandoff();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("sends the next typed message without repeating the provider handoff from Retry", async () => {
+    const mounted = await mountHandoffChat(null, {
+      status: "error",
+      lastError: "Can't reach the API server (ENOTFOUND)",
+      lastErrorAt: NOW_ISO,
+    });
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      const retry = page.getByRole("button", { name: "Retry last message" });
+      await retry.click();
+      await vi.waitFor(() => {
+        expect(handoffStarts()[0]).toMatchObject({
+          trigger: "accountSwitch",
+          modelSelection: pickedClaude,
+        });
+      });
+      await expect.element(retry).toBeEnabled();
+      reportClaudeReady();
+      await expect.element(retry).not.toBeInTheDocument();
+
+      await expectNextMessageWithoutHandoff();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("clears a repeat pick when Retry reaches the provider that failed to start", async () => {
+    const mounted = await mountHandoffChat(
+      null,
+      {
+        status: "error",
+        lastError: "Can't reach the API server (ENOTFOUND)",
+        lastErrorAt: NOW_ISO,
+      },
+      {
+        configureFixture(next) {
+          withHandoffAccounts(next);
+          // The last message was sent to Claude, but the session is still on Codex.
+          const thread = next.snapshot.threads[0]!;
+          next.snapshot = {
+            ...next.snapshot,
+            threads: [{ ...thread, messages: attempts(pickedClaude, null).messages }],
+          };
+        },
+      },
+    );
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      const retry = page.getByRole("button", { name: "Retry last message" });
+      await retry.click();
+      await vi.waitFor(() =>
+        expect(wsRequests.find((r) => r.type === "thread.turn.retry")).toMatchObject({
+          retryModel: pickedClaude,
+        }),
+      );
+      await expect.element(retry).toBeEnabled();
+      reportClaudeReady();
+      await expect.element(retry).not.toBeInTheDocument();
+
+      await expectNextMessageWithoutHandoff(0);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  const secondClaude = { ...pickedClaude, instanceId: ProviderInstanceId.make("claude-home") };
+
+  /** The last message went to one of two Claude accounts, which never started. */
+  const mountFailedSwitchToClaude = (
+    overrides: Partial<TestFixture["snapshot"]["threads"][number]> = {},
+  ) =>
+    mountHandoffChat(
+      null,
+      {
+        status: "error",
+        lastError: "Can't reach the API server (ENOTFOUND)",
+        lastErrorAt: NOW_ISO,
+      },
+      {
+        configureFixture(next) {
+          withHandoffAccounts(next);
+          // Two Claude accounts share history. The chat's own is still on Codex.
+          const [codex, claude] = next.serverConfig.providers;
+          const team = { ...claude!, continuation: { groupKey: "claude" } };
+          next.serverConfig = {
+            ...next.serverConfig,
+            providers: [
+              { ...codex!, continuation: { groupKey: "codex" } },
+              team,
+              { ...team, instanceId: secondClaude.instanceId, displayName: "Claude Home" },
+            ],
+          };
+          const thread = next.snapshot.threads[0]!;
+          next.snapshot = {
+            ...next.snapshot,
+            threads: [{ ...thread, messages: attempts(pickedClaude, null).messages, ...overrides }],
+          };
+        },
+      },
+    );
+
+  it("retries on the second account picked after a switch to the first one failed to start", async () => {
+    const mounted = await mountFailedSwitchToClaude();
+    try {
+      await pickModel("Opus", /Claude Home/);
+      await confirmClaudeHandoff();
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await vi.waitFor(() =>
+        expect(handoffStarts()[0]).toMatchObject({
+          trigger: "accountSwitch",
+          modelSelection: secondClaude,
+        }),
+      );
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("says so instead of retrying on the first account when a goal keeps Retry from moving", async () => {
+    const mounted = await mountFailedSwitchToClaude({ goal: { ...retryGoal, status: "active" } });
+    try {
+      await pickModel("Opus", /Claude Home/);
+      await confirmClaudeHandoff();
+      await page
+        .getByRole("button", { name: /^Retry/ })
+        .first()
+        .click();
+
+      await expect
+        .element(page.getByText(/Retry can't move this chat to Claude Home/))
+        .toBeVisible();
+      expect(handoffStarts()).toHaveLength(0);
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("asks for a new pick if that second account is turned off before Retry", async () => {
+    const mounted = await mountFailedSwitchToClaude();
+    try {
+      await pickModel("Opus", /Claude Home/);
+      await confirmClaudeHandoff();
+      await disableAccount(secondClaude.instanceId);
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await expect.element(page.getByText(/That account is off or missing/)).toBeVisible();
+      expect(handoffStarts()).toHaveLength(0);
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   /** The server takes the Stop at once. The turn ends later, with its session. */
   const pressStop = async (threadId: ThreadId) => {
     await page.getByRole("button", { name: "Stop generation" }).click();
@@ -1847,21 +2386,42 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  async function disableAccount(instanceId: ProviderInstanceId) {
+    rpcHarness.emitStreamValue(WS_METHODS.subscribeServerConfig, {
+      version: 1,
+      type: "snapshot",
+      config: encodeServerConfig({
+        ...fixture.serverConfig,
+        providers: fixture.serverConfig.providers.map((entry) =>
+          entry.instanceId === instanceId ? { ...entry, enabled: false } : entry,
+        ),
+      }),
+    });
+    await waitForLayout();
+  }
+
+  it("asks for a new pick without sending if the selected provider is turned off", async () => {
+    const mounted = await mountHandoffChat(null);
+    try {
+      await pickModel("Opus", /Claude/);
+      await confirmClaudeHandoff();
+      await disableAccount(pickedClaude.instanceId);
+
+      await page.getByTestId("composer-editor").fill("Explain the changes.");
+      await userEvent.keyboard("{Enter}");
+
+      await expect.element(page.getByText("Pick the provider again")).toBeVisible();
+      expect(wsRequests.some((request) => request.type === "thread.turn.start")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("asks for a new pick if the chosen account is turned off before Retry", async () => {
     const mounted = await mountFailedTurnWithTwoAccounts({ id: ThreadId.make("retry-disabled") });
     try {
       await pickTeamAccount();
-      rpcHarness.emitStreamValue(WS_METHODS.subscribeServerConfig, {
-        version: 1,
-        type: "snapshot",
-        config: encodeServerConfig({
-          ...fixture.serverConfig,
-          providers: fixture.serverConfig.providers.map((entry) =>
-            entry.instanceId === alternate.instanceId ? { ...entry, enabled: false } : entry,
-          ),
-        }),
-      });
-      await waitForLayout();
+      await disableAccount(alternate.instanceId);
       await page.getByRole("button", { name: "Retry last message" }).click();
 
       await expect.element(page.getByText(/Pick an available account/)).toBeVisible();
@@ -1886,480 +2446,6 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await mounted.cleanup();
     }
   });
-
-  const current = gpt5On("codex");
-  /** A first Retry already moved the same message off the original switch account. */
-  function mountRetriedSwitch(
-    threadId: ThreadId,
-    { saved = true, firstSwitch = alternate, stoppedTurn = false } = {},
-  ) {
-    const ref = threadRefFor(threadId);
-    const history = attempts(firstSwitch, current);
-    if (saved) useComposerDraftStore.getState().setModelSelection(ref, current);
-    return mountFailedTurnWithTwoAccounts({
-      ...history,
-      id: threadId,
-      latestTurn: stoppedTurn ? turnOf(threadId, "interrupted").latestTurn : null,
-      messages: [
-        {
-          ...createUserMessage({ id: MessageId.make("switched"), text: "Check", offsetSeconds: 0 }),
-          agentModels: {
-            primary: {
-              modelSelection: firstSwitch,
-              nameIndex: 1,
-              automaticSwitchFrom: ProviderInstanceId.make("third"),
-            },
-          },
-        },
-      ],
-    });
-  }
-
-  async function retryCurrentAccount(name = "Retry last message") {
-    await page.getByRole("button", { name }).click();
-    await vi.waitFor(() =>
-      expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
-        retryModel: current,
-      }),
-    );
-  }
-
-  it("uses the new account on the next Retry even without a saved pick or a new session", async () => {
-    const threadId = ThreadId.make("retry-default");
-    const mounted = await mountRetriedSwitch(threadId, { saved: false });
-    try {
-      await retryCurrentAccount();
-      await reportRetryTargets(threadId, [alternate]);
-      emitSession(2, {
-        ...turnOf(threadId, "interrupted").session,
-        providerInstanceId: current.instanceId,
-        status: "error",
-        lastError: "Could not start",
-        lastErrorAt: isoAt(2),
-      });
-      await vi.waitFor(() =>
-        expect(
-          selectThreadByRef(useStore.getState(), threadRefFor(threadId))?.session?.lastError,
-        ).toBe("Could not start"),
-      );
-      await page.getByRole("button", { name: "Retry last message" }).click();
-      await vi.waitFor(() =>
-        expect(
-          wsRequests.filter((request) => request.type === "thread.turn.retry")[1],
-        ).toMatchObject({
-          retryModel: alternate,
-        }),
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it.each([
-    { when: "during", expected: current },
-    { when: "after", expected: alternate },
-  ])(
-    "handles a return to the previous account $when the same Retry",
-    async ({ when, expected }) => {
-      const threadId = ThreadId.make(`retry-return-${when}`);
-      const ref = threadRefFor(threadId);
-      const mounted = await mountRetriedSwitch(threadId, { firstSwitch: gpt5On("earlier") });
-      try {
-        await retryCurrentAccount();
-        await reportRetryTargets(threadId, [alternate]);
-        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
-          alternate.instanceId,
-        );
-        if (when === "after") {
-          emitSession(2, {
-            ...turnOf(threadId, "interrupted").session,
-            providerInstanceId: alternate.instanceId,
-          });
-          await vi.waitFor(() =>
-            expect(selectThreadByRef(useStore.getState(), ref)?.session?.orchestrationStatus).toBe(
-              "interrupted",
-            ),
-          );
-          await waitForLayout();
-        }
-        await reportRetryTargets(threadId, [current], when === "after" ? 2 : 1);
-        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
-          expected.instanceId,
-        );
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
-  it("follows a Retry switch when Stop clears the active turn before we see it run", async () => {
-    const threadId = ThreadId.make("retry-settled-stop");
-    const ref = threadRefFor(threadId);
-    const mounted = await mountRetriedSwitch(threadId);
-    try {
-      await retryCurrentAccount();
-      const attempt = turnOf(threadId, "interrupted");
-      emitSession(1, {
-        ...attempt.session,
-        status: "starting",
-        lastError: "Limit reached",
-        lastErrorAt: isoAt(1),
-        updatedAt: isoAt(2),
-      });
-      await vi.waitFor(() =>
-        expect(selectThreadByRef(useStore.getState(), ref)?.session?.updatedAt).toBe(isoAt(2)),
-      );
-      await reportRetryTargets(threadId, [alternate], 1);
-      const pick = () => useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider;
-      expect(pick()).toBe(current.instanceId);
-
-      fixture.snapshot = {
-        ...fixture.snapshot,
-        snapshotSequence: fixture.snapshot.snapshotSequence + 3,
-        threads: fixture.snapshot.threads.map((thread) =>
-          thread.id !== threadId
-            ? thread
-            : {
-                ...thread,
-                modelSelection: alternate,
-                latestTurn: { ...attempt.latestTurn, startedAt: isoAt(3), completedAt: isoAt(4) },
-                session: {
-                  ...attempt.session,
-                  providerInstanceId: alternate.instanceId,
-                  status: "ready",
-                  activeTurnId: null,
-                  updatedAt: isoAt(4),
-                },
-              },
-        ),
-      };
-      sendShellThreadUpsert(threadId);
-      await vi.waitFor(() => expect(pick()).toBe(alternate.instanceId));
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it.each([
-    { notice: "session", next: "pending", expected: alternate },
-    { notice: "with turn", next: "startup", expected: alternate },
-    { notice: "missed", next: "startup", expected: alternate },
-    { notice: "missed", next: "previous error", expected: alternate },
-    { notice: "missed", next: "new error", expected: current },
-    { notice: "missed", next: "previous error before turn", expected: alternate },
-    { notice: "missed", next: "new error before turn", expected: current },
-    { notice: "session", next: "startup", expected: alternate },
-    { notice: "session", next: "startup before turn", expected: alternate },
-    { notice: "with turn", next: "previous error", expected: alternate },
-    { notice: "with turn", next: "replay then startup", expected: alternate },
-    { notice: "session", next: "cancelled", expected: current },
-  ] as const)(
-    "handles an automatic switch after Retry hits a limit ($notice, $next)",
-    async ({ notice, next, expected }) => {
-      const threadId = ThreadId.make(`retry-limit-${notice}-${next}`);
-      const ref = threadRefFor(threadId);
-      const mounted = await mountRetriedSwitch(threadId);
-      try {
-        await retryCurrentAccount();
-        const attempt = turnOf(threadId, "interrupted");
-        const limit = {
-          ...attempt.session,
-          status: "error" as const,
-          updatedAt: isoAt(1),
-          lastError: "You've hit your weekly limit",
-          lastErrorAt: isoAt(1),
-          lastErrorUsageLimit: {
-            window: "weekly",
-            resetsAt: isoAt(3600),
-            pendingSwitch: "orReset",
-          } as const,
-        };
-        let events = 0;
-        const showAttempt = async (
-          session: Parameters<typeof emitSession>[1],
-          turnId = attempt.latestTurn.turnId,
-        ) => {
-          const latestTurn = { ...attempt.latestTurn, turnId, state: "error" as const };
-          fixture.snapshot = {
-            ...fixture.snapshot,
-            snapshotSequence: fixture.snapshot.snapshotSequence + events + 1,
-            threads: fixture.snapshot.threads.map((thread) =>
-              thread.id === threadId ? { ...thread, session, latestTurn } : thread,
-            ),
-          };
-          events = 0;
-          sendShellThreadUpsert(threadId);
-          await vi.waitFor(() => {
-            const thread = selectThreadByRef(useStore.getState(), ref);
-            expect(thread?.latestTurn?.turnId).toBe(turnId);
-            expect(thread?.session?.updatedAt).toBe(session.updatedAt);
-          });
-          await waitForLayout();
-        };
-        const cancel = page.getByRole("button", { name: "Cancel automatic switch" });
-        if (notice !== "missed") {
-          if (notice === "with turn") {
-            await showAttempt(limit);
-          } else {
-            emitSession(++events, limit);
-          }
-          await expect.element(cancel).toBeVisible();
-        }
-        if (next !== "pending" && next !== "cancelled") {
-          const starting = {
-            ...attempt.session,
-            status: "starting" as const,
-            updatedAt: isoAt(2),
-            ...(next.startsWith("previous error")
-              ? { lastError: limit.lastError, lastErrorAt: limit.lastErrorAt }
-              : {}),
-            ...(next.startsWith("new error")
-              ? { lastError: "Could not start", lastErrorAt: isoAt(2) }
-              : {}),
-          };
-          if (next === "replay then startup") {
-            await showAttempt({ ...limit, updatedAt: isoAt(0) }, TurnId.make("earlier"));
-            await showAttempt(starting);
-          } else if (notice !== "with turn") {
-            if (next.endsWith("before turn")) {
-              emitSession(++events, starting);
-              await vi.waitFor(() => {
-                const thread = selectThreadByRef(useStore.getState(), ref);
-                expect(thread?.session?.updatedAt).toBe(starting.updatedAt);
-                expect(thread?.latestTurn).toBeNull();
-              });
-              await expect.element(cancel).not.toBeInTheDocument();
-              await waitForLayout();
-            }
-            await showAttempt(starting);
-          } else {
-            emitSession(++events, starting);
-          }
-          await expect.element(cancel).not.toBeInTheDocument();
-          expect(selectThreadByRef(useStore.getState(), ref)?.latestTurn?.state).toBe("error");
-          await waitForLayout();
-        }
-        if (next === "cancelled") {
-          emitThreadEvent(++events, "thread.continue-at-reset-set", {
-            threadId,
-            lastErrorAt: isoAt(1),
-            continueAtReset: null,
-            updatedAt: isoAt(2),
-          });
-          await expect.element(cancel).not.toBeInTheDocument();
-        }
-        await reportRetryTargets(threadId, [alternate], events);
-        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
-          expected.instanceId,
-        );
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
-  it.each([
-    {
-      name: "follows a second Retry back to the account on the original switch",
-      visit: waitForLayout,
-      expected: alternate,
-    },
-    {
-      name: "does not follow a later account change after leaving the chat during Retry",
-      visit: visitUsage,
-      expected: current,
-    },
-  ])("$name", async ({ visit, expected }) => {
-    const threadId = ThreadId.make(`retry-back-${expected.instanceId}`);
-    const ref = threadRefFor(threadId);
-    const mounted = await mountRetriedSwitch(threadId);
-    try {
-      await retryCurrentAccount();
-
-      await visit(mounted);
-      await vi.waitFor(() => expect(findComposerProviderModelPicker()).not.toBeNull());
-      await reportRetryTargets(threadId, [alternate]);
-
-      await vi.waitFor(() =>
-        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
-          expected.instanceId,
-        ),
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it.each([
-    { states: ["starting", "interrupted"] },
-    { states: ["starting", "stopped"] },
-    { states: ["stopped"] },
-    { states: ["starting", "error"] },
-    { states: ["error"] },
-    { states: ["error"], repeatError: true },
-  ] as const)(
-    "ignores later account changes when Retry ends during startup (%j)",
-    async (outcome) => {
-      const { states } = outcome;
-      const repeat = "repeatError" in outcome;
-      const threadId = ThreadId.make(`retry-${states.join("-")}${repeat ? "-again" : ""}`);
-      const ref = threadRefFor(threadId);
-      const mounted = await mountRetriedSwitch(threadId);
-      try {
-        const currentSession = () => selectThreadByRef(useStore.getState(), ref)?.session;
-        const error = repeat ? currentSession()?.lastError : "Could not start";
-        expect(error).toBeTruthy();
-        expect(currentSession()?.lastErrorAt).toBe(NOW_ISO);
-        await retryCurrentAccount();
-        const { session } = turnOf(threadId, "interrupted");
-        for (const [index, status] of states.entries()) {
-          emitSession(index + 1, {
-            ...session,
-            status,
-            lastError: status === "error" ? (error ?? null) : null,
-          });
-          await vi.waitFor(() => {
-            expect(currentSession()?.orchestrationStatus).toBe(status);
-            expect(currentSession()?.lastErrorAt ?? null).toBeNull();
-          });
-          await waitForLayout();
-        }
-
-        await reportRetryTargets(threadId, [gpt5On("other")], states.length);
-
-        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
-          current.instanceId,
-        );
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
-  it.each([
-    { status: "error", update: "unchanged", expected: alternate },
-    { status: "error", update: "newer", expected: current },
-    { status: "interrupted", update: "unchanged", expected: alternate },
-    { status: "interrupted", update: "replayed", expected: alternate },
-    { status: "interrupted", update: "newer", expected: current },
-    { status: "stopped", update: "unchanged", expected: alternate },
-    { status: "stopped", update: "newer", expected: current },
-  ] as const)(
-    "handles repeated $status when the session is $update after Retry",
-    async ({ status, update, expected }) => {
-      const threadId = ThreadId.make(`retry-${status}-${update}`);
-      const ref = threadRefFor(threadId);
-      const mounted = await mountRetriedSwitch(threadId, { stoppedTurn: status === "stopped" });
-      try {
-        const session = () => selectThreadByRef(useStore.getState(), ref)?.session;
-        const initial = {
-          ...turnOf(threadId, "interrupted").session,
-          status,
-          lastError: status === "error" ? "Could not start" : null,
-          updatedAt: isoAt(1),
-        };
-        emitSession(1, initial);
-        await vi.waitFor(() => expect(session()?.updatedAt).toBe(initial.updatedAt));
-        expect(session()?.orchestrationStatus).toBe(status);
-        expect(session()?.lastErrorAt ?? null).toBeNull();
-        await retryCurrentAccount("Retry this message");
-
-        const step = update === "replayed" ? 3 : 2;
-        if (update === "replayed") {
-          emitSession(2, { ...initial, updatedAt: isoAt(0) });
-          await waitForLayout();
-        }
-        const updatedAt = update === "newer" ? isoAt(2) : initial.updatedAt;
-        emitSession(step, { ...initial, updatedAt });
-        await vi.waitFor(() => expect(session()?.updatedAt).toBe(updatedAt));
-        await waitForLayout();
-        await reportRetryTargets(threadId, [alternate], step);
-
-        expect(useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider).toBe(
-          expected.instanceId,
-        );
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
-  const picked = { ...alternate, model: "gpt-5.5" };
-  const retried = { ...picked, instanceId: ProviderInstanceId.make("codex") };
-  it.each([
-    { order: "together", updates: [retried] },
-    { order: "separately", updates: [picked, retried] },
-  ])(
-    "follows a switched message when Retry changes model and account $order",
-    async ({ order, updates }) => {
-      const threadId = ThreadId.make(`retry-moves-${order}`);
-      const ref = threadRefFor(threadId);
-      const draft = () => useComposerDraftStore.getState().getComposerDraft(ref);
-      const original = gpt5On("codex");
-      // The draft keeps a saved effort even though the new model doesn't send it.
-      useComposerDraftStore.getState().setModelSelection(ref, {
-        ...alternate,
-        options: [{ id: "reasoningEffort", value: "high" }],
-      });
-      useComposerDraftStore.getState().setModelSelection(ref, original);
-      const mounted = await mountFailedTurnWithTwoAccounts({
-        id: threadId,
-        modelSelection: alternate,
-        messages: [
-          {
-            ...createUserMessage({ id: MessageId.make("moved"), text: "Check", offsetSeconds: 0 }),
-            agentModels: {
-              primary: {
-                modelSelection: alternate,
-                nameIndex: 1,
-                automaticSwitchFrom: original.instanceId,
-              },
-            },
-          },
-        ],
-      });
-      try {
-        await vi.waitFor(() => expect(draft()?.activeProvider).toBe(alternate.instanceId));
-        await pickModel("GPT-5.5", /Team/);
-        await page.getByRole("button", { name: "Retry last message" }).click();
-        await vi.waitFor(() =>
-          expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
-            retryModel: picked,
-          }),
-        );
-
-        await reportRetryTargets(threadId, updates);
-
-        await vi.waitFor(() => {
-          expect(draft()?.activeProvider).toBe(retried.instanceId);
-          expect(draft()?.modelSelectionByProvider[retried.instanceId]).toMatchObject(retried);
-        });
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
-  /** The view may observe the model update before the server switches accounts. */
-  async function reportRetryTargets(
-    threadId: ThreadId,
-    updates: readonly ModelSelection[],
-    priorEvents = 0,
-  ) {
-    for (const [index, modelSelection] of updates.entries()) {
-      emitThreadEvent(priorEvents + index + 1, "thread.meta-updated", {
-        threadId,
-        modelSelection,
-        updatedAt: isoAt(priorEvents + index + 1),
-      });
-      await vi.waitFor(() =>
-        expect(
-          selectThreadByRef(useStore.getState(), threadRefFor(threadId))?.modelSelection,
-        ).toMatchObject(modelSelection),
-      );
-      await waitForLayout();
-    }
-  }
 
   it.each(["running", "completed"] as const)(
     "keeps the picked account when reopening a %s retry",

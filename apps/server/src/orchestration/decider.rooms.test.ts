@@ -31,6 +31,7 @@ import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
 import { agentTextsAt } from "@threadlines/shared/agentTexts";
+import { chatReadAnswerMessageId } from "@threadlines/shared/chatReads";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
 
 import { ServerConfig } from "../config.ts";
@@ -1485,7 +1486,9 @@ describe("decider rooms", () => {
         ...queued,
         messageId: MessageId.make(id),
       }));
-      const model = readModel({ queuedFollowUps: [queued, other, ...bound] });
+      // Threadlines' word on chats this agent asked to read: nobody else's.
+      const chatsAllowed = { ...queued, messageId: chatReadAnswerMessageId("request") };
+      const model = readModel({ queuedFollowUps: [queued, other, ...bound, chatsAllowed] });
       const remove = {
         type: "thread.participant.remove",
         commandId: CommandId.make("remove"),
@@ -1888,6 +1891,27 @@ describe("decider rooms", () => {
       ).not.toHaveProperty("notSent");
       // A request from before Stop is refused even once the hold is gone.
       expect(Exit.isFailure(await decide(request("ask"), model))).toBe(true);
+
+      // Telling an agent it may read chats isn't the user writing.
+      const answered = await decideEvents(
+        {
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("cmd-chats-allowed"),
+          threadId,
+          turnId: callerTurn,
+          message: {
+            messageId: chatReadAnswerMessageId("request"),
+            role: "user",
+            text: "The user said yes.",
+            attachments: [],
+          },
+          delivery: "steer",
+          participantId: null,
+          createdAt: now,
+        },
+        readModel({ ...threadOf(model), session: session() }),
+      );
+      expect(answered.map((event) => event.type)).toEqual(["thread.follow-up-queued"]);
 
       const userTurn = await decideEvents(
         turnStart(null),

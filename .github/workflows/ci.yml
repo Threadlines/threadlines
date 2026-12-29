@@ -520,7 +520,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [desktop, browsers, native, packages, server-git, providers-cleanup, builds, index]
+        suite:
+          - desktop
+          - browsers
+          - native
+          - packages
+          - server-git
+          - providers-cleanup
+          - builds
+          - index
+          - git-driver
         include:
           - { suite: desktop, scope: desktop }
           - { suite: browsers, scope: desktop }
@@ -529,6 +538,7 @@ jobs:
           - { suite: providers-cleanup, scope: server }
           - { suite: builds, scope: server }
           - { suite: index, scope: server }
+          - { suite: git-driver, scope: server }
     steps:
       - *reuse-app-tests
       - *checkout-app-tests

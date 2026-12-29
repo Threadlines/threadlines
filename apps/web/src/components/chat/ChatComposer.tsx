@@ -180,6 +180,7 @@ import { ComposerSecretRequestPanel } from "./ComposerSecretRequestPanel";
 import { dockedSecretRequest } from "./secretRequestCard.logic";
 import { useScheduledTaskRequestsForThread } from "../../lib/scheduledTasksState";
 import { ComposerRemoteStartPanel } from "./ComposerRemoteStartPanel";
+import { useHasChatReadCard } from "../../environments/chatReads/chatReads";
 import { usePendingLinkRequests } from "../sidebar/linkedComputers";
 import { pendingChildThreads } from "../../childThreads";
 import { ComposerPendingApprovalPanel } from "./ComposerPendingApprovalPanel";
@@ -194,6 +195,7 @@ import { ComposerPlanFollowUpBanner } from "./ComposerPlanFollowUpBanner";
 import { NEW_THEME_PROMPT, NewThemeHint } from "../theme/ui/NewThemeHint";
 
 const PeerChatPicker = lazy(() => import("./PeerChatPicker"));
+const LazyChatReadCard = lazy(() => import("../chatReads/ChatReadCard"));
 
 const LazyThemePickerStrip = lazy(() =>
   import("../theme/ui/ThemePickerStrip").then((module) => ({
@@ -1403,6 +1405,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         : null,
     [activeThread, pendingLinkRequests],
   );
+  const hasChatReadCard = useHasChatReadCard(routeThreadRef);
   // The agents "@" offers in a room, first in the menu above files. Picking
   // one sends the message to it, like the agent picker.
   const roomMentionAgents = useMemo(() => {
@@ -4409,6 +4412,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   pending={pendingRemoteStart}
                 />
               </div>
+            ) : hasChatReadCard ? (
+              <Suspense fallback={null}>
+                <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
+                  <LazyChatReadCard key={scopedThreadKey(routeThreadRef)} chat={routeThreadRef} />
+                </div>
+              </Suspense>
             ) : showPlanFollowUpPrompt && activeProposedPlan ? (
               <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
                 <ComposerPlanFollowUpBanner

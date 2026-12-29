@@ -14,6 +14,8 @@ import {
   AuthSessionId,
   AgentPageReadError,
   ApprovalRequestId,
+  CHAT_READS_WS_METHODS,
+  ChatReadRequestId,
   CommandRunError,
   CommandId,
   DEFAULT_SERVER_SETTINGS,
@@ -130,6 +132,9 @@ import { ThemeShowcase } from "./themes/ThemeShowcase.ts";
 import { ThemeVsCode } from "./themes/ThemeVsCode.ts";
 import { LinkMoves } from "./links/LinkMoves.ts";
 import { LinkRequests, type LinkRequestsShape } from "./links/LinkRequests.ts";
+import { ChatReadAnswers } from "./chatReads/ChatReadAnswers.ts";
+import { ChatReadGate, type ChatReadGateShape } from "./chatReads/ChatReadGate.ts";
+import { ALLOW_FROM_ANOTHER_APP } from "./chatReads/trustedReadClient.ts";
 import { MoveQueue } from "./moves/MoveQueue.ts";
 import { ThreadMoves } from "./moves/ThreadMoves.ts";
 import { ProjectSetups } from "./projectSetup/ProjectSetups.ts";
@@ -674,6 +679,7 @@ const buildAppUnderTest = (options?: {
     themeLibrary?: Partial<ThemeLibraryShape>;
     pullRequests?: Partial<PullRequestServiceShape>;
     linkRequests?: Partial<LinkRequestsShape>;
+    chatReadGate?: Partial<ChatReadGateShape>;
     checkpointDiffQuery?: Partial<CheckpointDiffQueryShape>;
     projectMedia?: Partial<ProjectMediaShape>;
     checkpointRevert?: Partial<CheckpointRevertShape>;
@@ -1029,6 +1035,8 @@ const buildAppUnderTest = (options?: {
           }),
           Layer.mock(ThreadMoves)({}),
           Layer.mock(MoveQueue)({}),
+          Layer.mock(ChatReadGate)({ ...options?.layers?.chatReadGate }),
+          Layer.mock(ChatReadAnswers)({}),
           Layer.mock(ComputerLinkClient)({
             cachedDescribe: () => null,
             noteRemoteLabel: () => undefined,
@@ -3518,6 +3526,72 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.isUndefined(exitBeforeRevoke, "the paired session stream ended before it was revoked");
       assertTrue(exitAfterRevoke, "revoked session websocket stayed open");
+    }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
+  );
+
+  it.effect("lets agents read chats only from an app they can't use, never a browser tab", () =>
+    Effect.gen(function* () {
+      const answers: Array<ReadonlyArray<string>> = [];
+      let settings = DEFAULT_SERVER_SETTINGS;
+      yield* buildAppUnderTest({
+        layers: {
+          chatReadGate: {
+            respond: ({ allowedIds }) => Effect.sync(() => void answers.push(allowedIds)),
+          },
+          serverSettings: {
+            updateSettingsWith: (makePatch) =>
+              makePatch(settings).pipe(
+                Effect.map((patch) => {
+                  settings = { ...settings, ...patch } as typeof settings;
+                  return settings;
+                }),
+              ),
+          },
+        },
+      });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+        headers: { cookie: ownerCookie },
+      });
+      const { credential } = (yield* pairing.json) as { credential: string };
+      const tab = yield* bootstrapBrowserSession(credential, {
+        headers: {
+          "user-agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+        },
+      });
+      const url = yield* getWsServerUrl("/ws", { authenticated: false });
+      const threadId = ThreadId.make("chat-private");
+      const request = { requestId: ChatReadRequestId.make("request-1"), seenIds: [threadId] };
+      yield* Effect.scoped(
+        withWsRpcClient(appendSessionCookieToWsUrl(url, ownerCookie), (window) =>
+          withWsRpcClient(
+            appendSessionCookieToWsUrl(url, tab.cookie?.split(";")[0] ?? ""),
+            (browser) =>
+              Effect.gen(function* () {
+                const respond = CHAT_READS_WS_METHODS.respond;
+                const refused = yield* Effect.flip(
+                  browser[respond]({ ...request, allowedIds: [threadId] }),
+                );
+                assert.equal(refused.message, ALLOW_FROM_ANOTHER_APP);
+                assert.deepEqual(answers, []);
+                yield* browser[respond]({ ...request, allowedIds: [] });
+                yield* window[respond]({ ...request, allowedIds: [threadId] });
+                assert.deepEqual(answers, [[], [threadId]]);
+
+                const allow = { patch: { agentChatReading: "allowed" as const } };
+                const update = WS_METHODS.serverUpdateSettings;
+                const kept = yield* Effect.flip(browser[update](allow));
+                assert.include(kept.message, ALLOW_FROM_ANOTHER_APP);
+                assert.equal(settings.agentChatReading, "ask");
+                yield* window[update](allow);
+                assert.equal(settings.agentChatReading, "allowed");
+                yield* browser[update]({ patch: { agentChatReading: "off" } });
+                assert.equal(settings.agentChatReading, "off");
+              }),
+          ),
+        ),
+      );
     }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 

@@ -3428,7 +3428,9 @@ function toDerivedWorkLogEntry(
         : activity.kind === "thinking.progress"
           ? "thinking"
           : activity.kind === "runtime.warning"
-            ? "warning"
+            ? asTrimmedString(payload?.warningKind) === "project-auto-rules"
+              ? "info" // Nothing went wrong: the project brought rules along.
+              : "warning"
             : activity.tone === "approval"
               ? "info"
               : activity.tone,
@@ -4444,6 +4446,12 @@ function normalizeWorkLogExecutionStatus(
   return undefined;
 }
 
+/** Warnings whose message is the whole line, with nothing more to unfold. */
+const WARNING_KINDS_SAID_IN_FULL: ReadonlySet<string> = new Set([
+  "sign-in-resend",
+  "project-auto-rules",
+]);
+
 function deriveRuntimeWarningDisplay(
   activity: OrchestrationThreadActivity,
   payload: Record<string, unknown> | null,
@@ -4464,7 +4472,7 @@ function deriveRuntimeWarningDisplay(
     additionalDetails,
   });
 
-  if (warningKind === "sign-in-resend" && message) {
+  if (warningKind !== null && WARNING_KINDS_SAID_IN_FULL.has(warningKind) && message) {
     return { label: message };
   }
 
@@ -4657,7 +4665,7 @@ function extractRuntimeActivityDetail(
 
   if (
     activity.kind === "runtime.warning" &&
-    asTrimmedString(payload?.warningKind) === "sign-in-resend"
+    WARNING_KINDS_SAID_IN_FULL.has(asTrimmedString(payload?.warningKind) ?? "")
   ) {
     return null;
   }

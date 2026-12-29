@@ -2,6 +2,7 @@ import {
   CheckpointRef,
   ChildRequestBatchId,
   ChildRequestId,
+  ClientOrchestrationCommand,
   CommandId,
   EnvironmentId,
   EventId,
@@ -14,6 +15,7 @@ import {
   ThreadId,
   ThreadMoveId,
   TurnId,
+  type UsageSwitchAccount,
   type OrchestrationCommand,
   type OrchestrationEvent,
   ProviderInstanceId,
@@ -35,6 +37,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
@@ -68,7 +71,9 @@ import {
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
+import { normalizeDispatchCommand } from "../Normalizer.ts";
 import { ServerConfig } from "../../config.ts";
+import { WorkspacePathsLive } from "../../workspace/Layers/WorkspacePaths.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { SystemWake } from "../../power/Services/SystemWake.ts";
@@ -79,11 +84,16 @@ const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
 const asCheckpointRef = (value: string): CheckpointRef => CheckpointRef.make(value);
+const decodeClientCommand = Schema.decodeUnknownEffect(ClientOrchestrationCommand);
 
 async function createOrchestrationSystem(
   usage?: readonly ServerProvider[],
-  /** With `backups`, no account is listed for switching inside one provider. */
-  options?: { readonly dbPath?: string; readonly backups?: readonly ModelSelection[] },
+  options?: {
+    readonly dbPath?: string;
+    readonly accounts?: readonly UsageSwitchAccount[];
+    /** With backups alone, no account is listed for switching inside one provider. */
+    readonly backups?: readonly ModelSelection[];
+  },
 ) {
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-orchestration-engine-test-",
@@ -92,9 +102,9 @@ async function createOrchestrationSystem(
   const usageLayer = Layer.merge(
     Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(usage ?? []), refreshInstance }),
     ServerSettingsService.layerTest({
-      usageSwitchAccounts: options?.backups
-        ? []
-        : (usage ?? []).map(({ instanceId }) => ({ instanceId })),
+      usageSwitchAccounts:
+        options?.accounts ??
+        (options?.backups ? [] : (usage ?? []).map(({ instanceId }) => ({ instanceId }))),
       usageSwitchBackups: options?.backups ?? [],
     }),
   );
@@ -135,6 +145,14 @@ async function createOrchestrationSystem(
     sweep: () => runtime.runPromise(sweeper.sweepNow()),
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
     readCommandModel: () => runtime.runPromise(snapshotQuery.getCommandReadModel()),
+    dispatchClient: (command: ClientOrchestrationCommand) =>
+      runtime.runPromise(
+        decodeClientCommand(command).pipe(
+          Effect.flatMap(normalizeDispatchCommand),
+          Effect.provide(WorkspacePathsLive),
+          Effect.flatMap(engine.dispatch),
+        ),
+      ),
     run: <A, E>(effect: Effect.Effect<A, E>) => runtime.runPromise(effect),
     dispose: () => runtime.dispose(),
   };
@@ -395,7 +413,8 @@ describe("OrchestrationEngine", () => {
     expect(result.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom).toBe(sooner);
   });
 
-  it("moves a stopped chat to a listed backup when no account is listed for switching", async () => {
+  /** Enroll the same two providers either as backups or for automatic account switching. */
+  async function startClaudeThread(routing: "backups" | "accounts") {
     const createdAt = new Date().toISOString();
     const login = (driver: string, model: string, usedPercent: number): ServerProvider => ({
       instanceId: ProviderInstanceId.make(driver),
@@ -428,9 +447,19 @@ describe("OrchestrationEngine", () => {
     const picked = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-fable-5" };
     const backup = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
     const providers = [login("claudeAgent", picked.model, 10), login("codex", backup.model, 10)];
-    const system = await createOrchestrationSystem(providers, { backups: [picked, backup] });
+    const system = await createOrchestrationSystem(
+      providers,
+      routing === "backups"
+        ? { backups: [picked, backup] }
+        : {
+            accounts: [
+              { instanceId: picked.instanceId },
+              { instanceId: backup.instanceId, capPercent: 80 },
+            ],
+          },
+    );
     onTestFinished(() => system.dispose());
-    const { engine, run, readModel, sweep } = system;
+    const { engine, run } = system;
     const projectId = asProjectId("backup-project");
     const threadId = ThreadId.make("backup-thread");
     const commandId = CommandId.make("start-backup");
@@ -482,7 +511,14 @@ describe("OrchestrationEngine", () => {
       }),
     );
 
-    providers[0] = login("claudeAgent", picked.model, 100);
+    return { system, providers, login, createdAt, threadId, modes, claude: picked, codex: backup };
+  }
+
+  it("moves a stopped chat to a listed backup when no account is listed for switching", async () => {
+    const { system, providers, login, createdAt, threadId, claude, codex } =
+      await startClaudeThread("backups");
+    const { engine, run, readModel, sweep } = system;
+    providers[0] = login("claudeAgent", claude.model, 100);
     await run(
       engine.dispatch({
         type: "thread.session.set",
@@ -506,7 +542,83 @@ describe("OrchestrationEngine", () => {
 
     expect(await sweep()).toBe(1);
 
-    expect((await readModel()).threads[0]?.modelSelection).toEqual(backup);
+    expect((await readModel()).threads[0]?.modelSelection).toEqual(codex);
+  });
+
+  /** The provider fails to start before it can replace the original Claude session. */
+  async function failManualHandoff() {
+    const { system, providers, login, createdAt, threadId, modes, claude, codex } =
+      await startClaudeThread("accounts");
+    const { engine, run, readModel } = system;
+    const session = (await readModel()).threads[0]!.session!;
+    await run(
+      engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("claude-ready"),
+        threadId,
+        session: { ...session, providerName: "claudeAgent", status: "ready" },
+        createdAt,
+      }),
+    );
+
+    // Only the fresh composer send supplies the source of the handoff.
+    const sentAt = new Date(Date.parse(createdAt) + 1_000).toISOString();
+    const messageId = asMessageId("handoff");
+    await system.dispatchClient({
+      type: "thread.turn.start",
+      commandId: CommandId.make("pick-codex"),
+      threadId,
+      modelSelection: codex,
+      handoffFrom: { instanceId: claude.instanceId, turnId: null },
+      ...modes,
+      composer: "typed",
+      message: { messageId, role: "user", text: "Check the results.", attachments: [] },
+      createdAt: sentAt,
+    });
+    const { sequence } = await run(
+      engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("handoff-failed"),
+        threadId,
+        session: {
+          ...(await readModel()).threads[0]!.session!,
+          status: "error",
+          lastError: "Could not start Codex",
+          updatedAt: sentAt,
+        },
+        createdAt: sentAt,
+      }),
+    );
+    const retry = () =>
+      system.dispatchClient({
+        type: "thread.turn.retry",
+        commandId: CommandId.make("retry-handoff"),
+        threadId,
+        createdAt: sentAt,
+      });
+    return { engine, run, retry, sequence, messageId, claude, codex, providers, login };
+  }
+
+  it("recovers the manual handoff from SQLite when retrying a failed start", async () => {
+    const { engine, run, retry, sequence, messageId, claude, codex } = await failManualHandoff();
+
+    await retry();
+
+    const events = Array.from(await run(Stream.runCollect(engine.readEvents(sequence))));
+    const start = events.find((event) => event.type === "thread.turn-start-requested");
+    expect(start?.payload).toMatchObject({
+      messageId,
+      modelSelection: codex,
+      usageBinding: { sourceInstanceId: codex.instanceId, manualHandoffFrom: claude.instanceId },
+    });
+    expect(start?.payload).not.toHaveProperty("requireSharedHistory");
+  });
+
+  it("refuses a manual handoff retry once the chosen account hits its cap", async () => {
+    const { retry, providers, login, codex } = await failManualHandoff();
+    providers[1] = login("codex", codex.model, 80);
+
+    await expect(retry()).rejects.toThrow("usage cap");
   });
 
   it("bootstraps command handling from persisted projections without reading the full snapshot", async () => {
@@ -2378,7 +2490,7 @@ describe("OrchestrationEngine", () => {
           HEAVY_TABLES.some((table) => sql.includes(table)),
       );
 
-    it("boots from shell without querying heavy child tables and skips hydration on shell-only commands", async () => {
+    async function seedParentAndChild() {
       const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-boot-"));
       onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
       const dbPath = path.join(dir, "state.sqlite");
@@ -2388,7 +2500,6 @@ describe("OrchestrationEngine", () => {
         model: "gpt-5-codex",
       };
 
-      // Seed a parent + attached child with messages and plans, then shut down.
       const seed = await createOrchestrationSystem(undefined, { dbPath });
       await seed.run(
         seed.engine.dispatch({
@@ -2449,6 +2560,11 @@ describe("OrchestrationEngine", () => {
           createdAt,
         }),
       );
+      return { seed, dbPath, createdAt };
+    }
+
+    it("boots from shell without querying heavy child tables and skips hydration on shell-only commands", async () => {
+      const { seed, dbPath, createdAt } = await seedParentAndChild();
       await seed.dispose();
 
       // Restart with SQL probe: boot must execute ZERO reads from the 5 heavy child tables.
@@ -2545,6 +2661,197 @@ describe("OrchestrationEngine", () => {
         }),
       );
       expect(heavyReadsFrom(probed.queries)).toEqual([]);
+    });
+
+    it("unarchives a parent and its child after restart without loading their histories", async () => {
+      const { seed, dbPath } = await seedParentAndChild();
+      const threadId = ThreadId.make("thread-parent");
+      const archived = await seed.run(
+        seed.engine.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("cmd-lazy-archive"),
+          threadId,
+        }),
+      );
+      await seed.dispose();
+
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      probed.clearQueries();
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make("cmd-lazy-unarchive"),
+          threadId,
+        }),
+      );
+
+      expect(heavyReadsFrom(probed.queries)).toEqual([]);
+      const events = await restarted.run(
+        Stream.runCollect(restarted.engine.readEvents(archived.sequence)),
+      );
+      expect(events.map((event) => [event.type, event.aggregateId])).toEqual([
+        ["thread.unarchived", "thread-parent"],
+        ["thread.unarchived", "thread-child"],
+      ]);
+    });
+
+    function bindTurn(
+      threadId: ThreadId,
+      turnId: TurnId,
+      messageId: MessageId,
+      createdAt: string,
+    ): OrchestrationCommand {
+      return {
+        type: "thread.session.set",
+        commandId: CommandId.make(`cmd-bind-${threadId}`),
+        threadId,
+        turnStartedBy: { messageId, turnId },
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      };
+    }
+
+    it("runs a turn in a child after restart without loading the parent's history", async () => {
+      const { seed, dbPath, createdAt } = await seedParentAndChild();
+      await seed.dispose();
+
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      probed.clearQueries();
+      const threadId = ThreadId.make("thread-child");
+      const turnId = asTurnId("turn-child");
+      const messageId = asMessageId("msg-child");
+      const reply = { threadId, turnId, messageId: asMessageId("reply-child"), createdAt };
+      const send = (command: OrchestrationCommand) =>
+        restarted.run(restarted.engine.dispatch(command));
+      await send({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-child-turn"),
+        threadId,
+        message: { messageId, role: "user", text: "Continue", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      });
+      await send(bindTurn(threadId, turnId, messageId, createdAt));
+      await send({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make("cmd-child-delta"),
+        ...reply,
+        delta: "Finished",
+      });
+      await send({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-child-diff"),
+        threadId,
+        turnId,
+        checkpointTurnCount: 1,
+        checkpointRef: asCheckpointRef("refs/threadlines/checkpoints/thread-child/turn/1"),
+        status: "ready",
+        files: [],
+        completedAt: createdAt,
+        completesTurn: false,
+        createdAt,
+      });
+      await send({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make("cmd-child-reply"),
+        ...reply,
+        completesTurn: true,
+      });
+      await send({
+        type: "thread.turn.complete",
+        commandId: CommandId.make("cmd-child-finish"),
+        threadId,
+        turnId,
+        state: "completed",
+        completedAt: createdAt,
+        createdAt,
+      });
+
+      const reads = heavyReadsFrom(probed.queries);
+      expect(reads.some(({ params }) => params.includes(threadId))).toBe(true);
+      expect(reads.filter(({ params }) => params.includes("thread-parent"))).toEqual([]);
+      const model = await restarted.run(restarted.snapshotQuery.getCommandReadModel());
+      expect(model.threads.find((t) => t.id === threadId)?.messages.map((m) => m.text)).toEqual([
+        "Continue",
+        "Finished",
+      ]);
+    });
+
+    it("loads the parent for a request that a new child turn settles after restart", async () => {
+      const { seed, dbPath, createdAt } = await seedParentAndChild();
+      const parentId = ThreadId.make("thread-parent");
+      const childId = ThreadId.make("thread-child");
+      const callerTurnId = asTurnId("parent-turn");
+      const requestId = ChildRequestId.make("child-request");
+      const send = (command: OrchestrationCommand) => seed.run(seed.engine.dispatch(command));
+      await send(bindTurn(parentId, callerTurnId, asMessageId("msg-parent-1"), createdAt));
+      await send({
+        type: "thread.child.send",
+        commandId: CommandId.make("cmd-parent-send"),
+        threadId: parentId,
+        childThreadId: childId,
+        childMessageId: asMessageId("child-message"),
+        requestId,
+        callerTurnId,
+        from: { participantId: null },
+        text: "Check the tests",
+        createdAt,
+      });
+      await send({
+        type: "thread.child-request.update",
+        commandId: CommandId.make("cmd-parent-wait"),
+        threadId: parentId,
+        requestId,
+        status: "awaiting_background",
+        candidateTurnId: asTurnId("previous-turn"),
+        createdAt,
+      });
+      await seed.dispose();
+
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      probed.clearQueries();
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-next-turn"),
+          threadId: childId,
+          message: {
+            messageId: asMessageId("msg-next"),
+            role: "user",
+            text: "Next",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        }),
+      );
+      expect(heavyReadsFrom(probed.queries).some(({ params }) => params.includes(parentId))).toBe(
+        true,
+      );
+      const model = await restarted.run(restarted.snapshotQuery.getCommandReadModel());
+      const parent = model.threads.find((t) => t.id === parentId);
+      expect(parent?.childRequests.open).toEqual([]);
+      expect(parent?.messages).toMatchObject([
+        { text: "hello parent" },
+        { fromThread: { kind: "report", requestId } },
+      ]);
     });
 
     /** Restart with an accepted child request so the parent has only its shell in memory. */

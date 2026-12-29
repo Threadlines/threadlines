@@ -81,6 +81,7 @@ import { peerDestinationPreview } from "@threadlines/shared/peerDestination";
 import { type GoalWaitMark, goalWaitOf, turnAboutToStart } from "@threadlines/shared/goalWaitPause";
 import { LEAD_WITHOUT_TOOLS_TEXT, leadRoleText } from "@threadlines/shared/projectLead";
 import {
+  agentChatReadingMode,
   agentInvitesMode,
   agentThreadsMode,
   resolveEffectiveSourceControlSettings,
@@ -2329,14 +2330,14 @@ const make = Effect.gen(function* () {
     // Every other local thread still gets the app guide, alone: asked why
     // it can't start threads, its agent can say where that is turned on.
     const guideTools = !fencedOff && !roomToolsWanted;
-    const [hasLinkedComputers, hasAssistantReceivers] = yield* Effect.all(
+    const [linkedComputers, hasAssistantReceivers] = yield* Effect.all(
       [
-        !fencedOff && threadsOn && Option.isSome(computerLinkRepository)
+        !fencedOff && Option.isSome(computerLinkRepository)
           ? computerLinkRepository.value.list.pipe(
               Effect.map((rows) => rows.some(isUsableLink)),
               Effect.orElseSucceed(() => true),
             )
-          : Effect.succeed(true),
+          : Effect.succeed(undefined),
         project?.kind === "general-chat"
           ? Effect.succeed(false)
           : !fencedOff && Option.isSome(assistantAlertRepository)
@@ -2370,6 +2371,10 @@ const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded" },
     );
+    const hasLinkedComputers = !threadsOn || (linkedComputers ?? true);
+    // As the room endpoint lists them (McpRoomServer's resolveRoomListing).
+    const readsChats =
+      threadsOn || agentChatReadingMode(toolSettings) !== "off" || linkedComputers === true;
     // ACP negotiates native suggestions only at startup. Avoid requesting
     // them where replies go to someone else (shouldSuggestNextMessage). Local
     // samplers and Claude gate each turn.
@@ -2388,6 +2393,7 @@ const make = Effect.gen(function* () {
           inRoom: threadInRoom,
           invitesOn,
           threadsOn,
+          readsChats,
           hasLinkedComputers,
           hasAssistantReceivers,
           hasProjectNotes,
@@ -3154,6 +3160,7 @@ const make = Effect.gen(function* () {
         (yield* mcpSessionRegistry.lastListedRoomScope(sessionKey)) ??
         sessionsStartedRoomScope.get(sessionKey);
       const appToolsExpanded =
+        (readsChats && startedRoomScope?.readsChats === false) ||
         (hasAssistantReceivers && startedRoomScope?.hasAssistantReceivers === false) ||
         (hasProjectNotes && startedRoomScope?.hasProjectNotes === false) ||
         (noteWriteOn && startedRoomScope?.noteWriteOn === false);
@@ -11622,15 +11629,14 @@ const make = Effect.gen(function* () {
    * `startupAt`: startup itself writes on the thread from then on.
    */
   const cutTurnRecord = Effect.fn("cutTurnRecord")(function* (
-    threadId: ThreadId,
+    thread: OrchestrationThread | undefined,
     session: OrchestrationSession,
     cutAt: string,
     startupAt: string,
     continueAfterRestart: boolean,
   ) {
-    const turnId = session.activeTurnId;
+    const { threadId, activeTurnId: turnId } = session;
     const participantId = sessionSlotParticipantId(session);
-    const thread = yield* resolveThreadWithAllMessages(threadId);
     const activities = thread?.activities ?? [];
     const latest = thread && latestTurnStartFor(withoutUnsent(thread), null);
     // The message the cut turn was started with, from its turn record: a
@@ -11795,6 +11801,15 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => false),
   );
 
+  // Startup settles sessions before processSessionSet is listening. Close the
+  // old runtime's prompts here, leaving questions answered by message open.
+  const expirePromptsFromPreviousProcess = (thread: OrchestrationThread) =>
+    expireOpenPendingRequests({
+      threadId: thread.id,
+      activities: thread.activities,
+      detail: "The provider session restarted before the request was answered.",
+    }).pipe(Effect.ignoreCause({ log: true }));
+
   const settleSessionsFromPreviousProcess = Effect.fn("settleSessionsFromPreviousProcess")(
     function* (startupAt: string) {
       const settlement = projectionSnapshotQuery.listStartupSessionSettlementState
@@ -11955,9 +11970,10 @@ const make = Effect.gen(function* () {
           session.activeTurnId === null && (yield* takeBackReportCutByRestart(thread.id));
         // Kept before the session is settled: from then on nothing else says
         // this turn was cut off.
+        const previous = reportPutBack ? undefined : yield* resolveThreadWithAllMessages(thread.id);
         const cut = reportPutBack
           ? null
-          : yield* cutTurnRecord(thread.id, session, createdAt, startupAt, continueAfterRestart);
+          : yield* cutTurnRecord(previous, session, createdAt, startupAt, continueAfterRestart);
         if (cut !== null) {
           yield* restartContinues.put(cut).pipe(Effect.ignoreCause({ log: true }));
           turnsCutByRestart.push({ record: cut, leftOver: false });
@@ -11976,6 +11992,8 @@ const make = Effect.gen(function* () {
           },
           createdAt,
         });
+        // Settle first: another crash must not make a waiting turn look safe to resume.
+        if (cut?.waitingOnUser && previous) yield* expirePromptsFromPreviousProcess(previous);
         yield* takeBackOutsideQueued(thread.id, createdAt);
       }
       // Cut off by a restart whose own startup never got to them.
@@ -11992,6 +12010,9 @@ const make = Effect.gen(function* () {
         const thread = yield* resolveThreadWithAllMessages(left.threadId).pipe(
           Effect.orElseSucceed(() => undefined),
         );
+        if (left.waitingOnUser && thread?.session?.status === "interrupted") {
+          yield* expirePromptsFromPreviousProcess(thread);
+        }
         const scheduledRun =
           thread === undefined ? null : yield* holdScheduledRun(thread, left, continueAfterRestart);
         const { scheduledTaskId: _task, sendTaskAgain: _again, source, ...rest } = left;

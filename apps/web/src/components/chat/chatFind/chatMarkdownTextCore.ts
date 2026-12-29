@@ -10,6 +10,7 @@ import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 
 import { placeIdFromHref } from "@threadlines/shared/appPlaces";
+import { parseChatHref } from "@threadlines/shared/chatReads";
 import {
   parseAzureDevOpsPullRequestUrl,
   parseBitbucketPullRequestUrl,
@@ -20,6 +21,7 @@ import {
 
 import {
   buildFileLinkLabel,
+  chatLinkLabel,
   CHAT_MARKDOWN_REMARK_PLUGINS,
   chatMarkdownUrlTransform,
   collectWrittenFilePaths,
@@ -264,6 +266,10 @@ function walkAnchor(element: HastElement, context: WalkContext) {
       placeLinkLabel(hastText(element.children), placeId),
       "chip",
     );
+    return;
+  }
+  if (href && parseChatHref(href) !== null) {
+    document.collector.add(context.block, chatLinkLabel(hastText(element.children)), "chip");
     return;
   }
   const normalizedHref = href ? normalizeMarkdownLinkHrefKey(href) : "";

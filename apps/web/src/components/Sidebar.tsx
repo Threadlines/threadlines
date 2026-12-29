@@ -8,7 +8,16 @@ import {
   SearchIcon,
   SquarePenIcon,
 } from "lucide-react";
-import React, { Suspense, useCallback, useEffect, memo, useMemo, useRef, useState } from "react";
+import React, {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  memo,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { shallow } from "zustand/vanilla/shallow";
 import { useKept, useStableHandlers } from "../hooks/useStableIdentity";
 import type { ScopedThreadRef } from "@threadlines/contracts";
@@ -152,6 +161,7 @@ import {
   type RemoteParentLine,
 } from "./sidebar/InboxRows";
 import { linkedRefOf } from "./chat/familyTabs.logic";
+import { useUnlistedChatReads } from "../environments/chatReads/chatReads";
 import { useConnectedComputerCapabilityCheck } from "../environments/computerCapabilities";
 import {
   linkedThreadRouteParams,
@@ -502,6 +512,8 @@ function InboxWrappedShelf({
     </div>
   );
 }
+
+const LazyChatReadInboxRow = lazy(() => import("./chatReads/ChatReadInboxRow"));
 
 /**
  * The General chats section, a chunk of its own: only a device that lists
@@ -1537,6 +1549,14 @@ export default function Sidebar() {
       ),
     [moveGroupable, pendingLinkRequests, scopedEnvironmentIdValue],
   );
+  // An asking chat this app lists says so on its own row; these have none.
+  const allUnlistedChatReads = useUnlistedChatReads();
+  const unlistedChatReads =
+    scopedEnvironmentIdValue === null
+      ? allUnlistedChatReads
+      : allUnlistedChatReads.filter(({ requests }) =>
+          requests.some((request) => request.environmentId === scopedEnvironmentIdValue),
+        );
   const shownLinkRequests = useHeldRequests(scopedLinkRequests, linkRequestRowKey, turnHold);
   const toggleChildThreadFamily = useCallback(
     (parentThreadKey: string) => {
@@ -2602,6 +2622,11 @@ export default function Sidebar() {
     };
   }, [clearSelection]);
 
+  const chatReadRows = unlistedChatReads.map(({ key, requests }) => (
+    <Suspense key={key} fallback={null}>
+      <LazyChatReadInboxRow requests={requests} />
+    </Suspense>
+  ));
   const linkRequestRows = shownLinkRequests.map((item) =>
     item.kind === "single" ? (
       <InboxLinkRequestRow
@@ -2626,8 +2651,9 @@ export default function Sidebar() {
     ),
   );
 
+  const requestCount = shownLinkRequests.length + chatReadRows.length;
   const waitingCount =
-    shownLinkRequests.length +
+    requestCount +
     (liveSections.find((section) => section.turn?.key === "yours")?.turn?.count ?? 0);
   const yourTurnFolded = collapsedInboxGroups[inboxTurnGroupKey("yours")] === true;
 
@@ -2855,8 +2881,11 @@ export default function Sidebar() {
                     {/* Threads another computer asked to start lead the list:
                       each waits for the user's Allow, and expires unanswered.
                       Sorted by turn, they lead "Your turn" instead. */}
-                    {shownLinkRequests.length > 0 && !sortsByTurn ? (
-                      <ul data-testid="inbox-link-requests">{linkRequestRows}</ul>
+                    {requestCount > 0 && !sortsByTurn ? (
+                      <ul data-testid="inbox-link-requests">
+                        {linkRequestRows}
+                        {chatReadRows}
+                      </ul>
                     ) : null}
 
                     {/* Unsent drafts sit above the inbox: an interrupted "new
@@ -2873,7 +2902,7 @@ export default function Sidebar() {
 
                     {liveEntries.length === 0 &&
                     visibleDraftSessionCount === 0 &&
-                    !(sortsByTurn && shownLinkRequests.length > 0) ? (
+                    !(sortsByTurn && requestCount > 0) ? (
                       !bootstrapComplete ? (
                         <SidebarInboxLoadingSkeleton />
                       ) : (
@@ -2917,6 +2946,7 @@ export default function Sidebar() {
                             <NothingWaitingLine />
                           ) : null}
                           {yourTurnFolded ? null : linkRequestRows}
+                          {yourTurnFolded ? null : chatReadRows}
                         </ul>
                         <InboxLiveList
                           threadDrag={inboxThreadDrag}

@@ -1,0 +1,712 @@
+'use strict';
+
+// Everything you see is drawn here with code. game.js holds the rules of the game.
+//
+// How the night works: the garden is painted once in daylight colors. Each frame a small
+// "light map" is built from the moon, the lamp, the bugs and the shots, and the garden is
+// multiplied by it. Whatever has no light on it stays dark.
+
+const INK = '#0b1420';
+const GOLD = '#ffc95c';
+const LAMP_REACH = 350;       // how far the lamp shines
+const LIGHT_CELL = 7;         // one light map pixel covers this many game units
+
+const BUG_LOOKS = [
+  { main: '#ff4796', light: '#ffc4de', deep: '#9c1259', leg: '#d63c80' },   // ladybird
+  { main: '#8cf23c', light: '#f1ffc0', deep: '#2f7d1d', leg: '#6dbb35' },   // firefly
+  { main: '#2fdcff', light: '#d3fbff', deep: '#0c6a9c', leg: '#2ba6c9' },   // stag beetle
+  { main: '#a86bff', light: '#e6d2ff', deep: '#4d1fa8', leg: '#8a58d6' },   // thorn bug
+];
+
+let ground = null, ambient = null, lightMap = null, light = null, vines = null;
+let bugSprites = [], boltSprite = null, plantSprites = [], plants = [], motes = [];
+const TAU = Math.PI * 2;
+
+// ---------- Small helpers ----------
+function layer(w, h, k) {     // a hidden canvas measured in game units
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.ceil(w * k));
+  c.height = Math.max(1, Math.ceil(h * k));
+  const g = c.getContext('2d');
+  g.scale(k, k);
+  g.lineCap = g.lineJoin = 'round';
+  return [c, g];
+}
+
+function seeded(seed) {       // the same garden grows every time
+  return (a = 0, b = 1) => a + (seed = (seed * 16807) % 2147483647) / 2147483647 * (b - a);
+}
+
+const glows = new Map();
+function glow(color, core = false) {   // a soft round light, painted once per color
+  const key = color + core;
+  if (!glows.has(key)) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 96;
+    const g = c.getContext('2d');
+    const fade = g.createRadialGradient(48, 48, 0, 48, 48, 48);
+    const steps = [[0, 'ff'], [0.15, 'cc'], [0.3, '85'], [0.45, '4c'], [0.6, '25'], [0.8, '0a'], [1, '00']];
+    for (const [at, alpha] of steps) fade.addColorStop(at, color + alpha);
+    g.fillStyle = fade;
+    g.fillRect(0, 0, 96, 96);
+    if (core) {
+      const hot = g.createRadialGradient(48, 48, 0, 48, 48, 20);
+      hot.addColorStop(0, '#ffffff');
+      hot.addColorStop(0.5, '#ffffffcc');
+      hot.addColorStop(1, '#ffffff00');
+      g.fillStyle = hot;
+      g.fillRect(0, 0, 96, 96);
+    }
+    glows.set(key, c);
+  }
+  return glows.get(key);
+}
+
+function stampGlow(g, color, x, y, r, alpha, core) {
+  g.globalAlpha = alpha;
+  g.drawImage(glow(color, core), x - r, y - r, r * 2, r * 2);
+}
+
+function leaf(g, x, y, length, width, angle, fill, vein) {
+  g.save();
+  g.translate(x, y);
+  g.rotate(angle);
+  g.beginPath();
+  g.moveTo(0, 0);
+  g.bezierCurveTo(length * 0.25, -width, length * 0.7, -width * 0.8, length, 0);
+  g.bezierCurveTo(length * 0.7, width * 0.8, length * 0.25, width, 0, 0);
+  g.fillStyle = fill;
+  g.fill();
+  if (vein) {
+    g.strokeStyle = vein;
+    g.lineWidth = Math.max(0.8, length * 0.03);
+    g.beginPath();
+    g.moveTo(0, 0);
+    g.lineTo(length * 0.92, 0);
+    if (length > 30) {
+      for (let i = 1; i < 5; i++) {
+        const at = length * (0.12 + i * 0.15), w = width * (0.4 - Math.abs(i - 2) * 0.09);
+        g.moveTo(at, 0); g.lineTo(at + length * 0.13, -w);
+        g.moveTo(at, 0); g.lineTo(at + length * 0.13, w);
+      }
+    }
+    g.stroke();
+  }
+  g.restore();
+}
+
+function fern(g, x, y, length, angle, color, vein) {   // a frond that curls toward its tip
+  const parts = 17, stride = length / parts, bend = 0.055 * (Math.sin(x + y + angle * 5) > 0 ? 1 : -1);
+  let px = x, py = y, a = angle;
+  g.strokeStyle = vein;
+  g.lineWidth = 1.8;
+  for (let i = 0; i < parts; i++) {
+    const nx = px + Math.cos(a) * stride, ny = py + Math.sin(a) * stride;
+    g.beginPath(); g.moveTo(px, py); g.lineTo(nx, ny); g.stroke();
+    const size = length * 0.2 * Math.sin(Math.PI * (0.22 + 0.76 * i / parts));
+    if (i > 1) for (const s of [-1, 1]) leaf(g, nx, ny, size, stride * 0.42, a + s * 1.25, color);
+    px = nx; py = ny;
+    a += bend * (1 + i * 0.12);
+  }
+}
+
+function roundBox(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+function dot(g, x, y, r, color) {
+  g.fillStyle = color;
+  g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+}
+
+// ---------- Painting everything that only needs painting once ----------
+function paintArt() {
+  const k = scale * dpr;
+  paintGround(k);
+  paintLight();
+  paintVines(k);
+  paintPlants(k);
+  bugSprites = BUG_LOOKS.map((look, i) => paintBug(look, i, k));
+  paintBolt(k);
+}
+
+function paintGround(k) {
+  let g;
+  [ground, g] = layer(W, H, k);
+  const r = seeded(11), area = W * H;
+  g.fillStyle = '#56753f';
+  g.fillRect(0, 0, W, H);
+
+  for (let i = 0; i < area / 9000; i++) {              // moss and bare soil
+    const color = ['#6b8a46', '#4a6a3b', '#6a6a42', '#5d8450'][i % 4];
+    stampGlow(g, color, r(0, W), r(0, H), r(50, 130), 0.75);
+  }
+  g.globalAlpha = 1;
+
+  const greens = ['#5f8a45', '#4b7440', '#73984c', '#4f8256', '#658f3f'];
+  for (let i = 0; i < area / 620; i++) {               // a carpet of small leaves
+    leaf(g, r(0, W), r(0, H), r(9, 19), r(3, 6), r(0, TAU), greens[Math.floor(r(0, 5))], '#42633766');
+  }
+
+  // A stepping stone path winds through the garden.
+  const long = Math.max(W, H), wide = Math.min(W, H), across = W >= H;
+  for (let d = 20, n = 0; d < long + 40; d += r(76, 94), n++) {
+    const side = wide * (0.5 + 0.24 * Math.sin(d / long * 5.4 + 0.5)) + (n % 2 ? 13 : -13);
+    const x = across ? d : side, y = across ? side : d;
+    const a = r(28, 36), b = r(22, 28), turn = r(-0.5, 0.5), bumps = r(0, 6);
+    const stone = (ox, oy, s, color) => {
+      g.fillStyle = color;
+      g.beginPath();
+      for (let i = 0; i <= 26; i++) {
+        const t = i / 26 * TAU, m = s * (1 + 0.05 * Math.sin(t * 3 + bumps) + 0.03 * Math.sin(t * 5 + bumps * 2));
+        const sx = Math.cos(t) * a * m, sy = Math.sin(t) * b * m;
+        g.lineTo(x + ox + sx * Math.cos(turn) - sy * Math.sin(turn), y + oy + sx * Math.sin(turn) + sy * Math.cos(turn));
+      }
+      g.fill();
+    };
+    stone(2, 6, 1.06, '#33472f');
+    stone(0, 0, 1, '#8b9484');
+    stone(-1, -2, 0.9, '#a3ab99');
+    for (let i = 0; i < 7; i++) dot(g, x + r(-18, 18), y + r(-13, 13), r(0.8, 2.2), '#8a9382');
+    for (let i = 0; i < 6; i++) {                      // moss creeping over the rim
+      const t = r(0, TAU);
+      leaf(g, x + Math.cos(t) * a, y + Math.sin(t) * b, r(10, 17), r(3, 5), t + Math.PI + r(-0.9, 0.9), greens[i % 5], '#42633766');
+    }
+  }
+
+  const spot = margin => {                             // more plants near the walls than in the middle
+    const x = r(0, W), y = r(0, H);
+    const wall = Math.min(x, y, W - x, H - y);
+    return wall < margin || r() < 0.22 ? [x, y] : null;
+  };
+  for (let i = 0; i < area / 9000; i++) {              // big leafy plants and ferns
+    const at = spot(95);
+    if (!at) continue;
+    const [x, y] = at, size = r(30, 62), turn = r(0, TAU);
+    stampGlow(g, '#1c3022', x + 3, y + 8, size * 1.35, 0.7);
+    g.globalAlpha = 1;
+    if (i % 3) {
+      const tone = i % 2 ? ['#3f7a4c', '#549460', '#9ccf86'] : ['#4f7f38', '#6da048', '#b9d977'];
+      for (let ring = 0; ring < 2; ring++) {
+        const count = 7 - ring * 2, len = size * (1 - ring * 0.35);
+        for (let n = 0; n < count; n++) {
+          leaf(g, x, y, len * r(0.88, 1.1), len * 0.36, turn + ring * 0.5 + n / count * TAU, tone[ring], tone[2] + '90');
+        }
+      }
+    } else {
+      for (let n = 0; n < 8; n++) fern(g, x, y, size * r(0.95, 1.35), turn + n / 8 * TAU + r(-0.15, 0.15), n % 2 ? '#5b9a55' : '#4a8550', '#3b6a3e');
+    }
+  }
+
+  for (let i = 0; i < area / 21000; i++) {             // flowers in little groups
+    const cx = r(0, W), cy = r(0, H);
+    const petal = ['#f4f0ff', '#ffb3cf', '#a9b8ff', '#ffe3a3'][i % 4];
+    for (let n = 0; n < 4; n++) {
+      const x = cx + r(-26, 26), y = cy + r(-20, 20), size = r(4, 6.5), turn = r(0, TAU);
+      dot(g, x + 1, y + 4, size * 1.3, '#25392a99');
+      for (let p = 0; p < 5; p++) leaf(g, x, y, size * 1.7, size * 0.75, turn + p / 5 * TAU, petal);
+      dot(g, x, y, size * 0.42, '#f2a93b');
+    }
+  }
+
+  for (let i = 0; i < area / 48000; i++) {             // toadstools
+    const cx = r(30, W - 30), cy = r(30, H - 30);
+    for (let n = 0; n < 3; n++) {
+      const x = cx + (n - 1) * 15 + r(-3, 3), y = cy + (n === 1 ? -5 : 4), s = n === 1 ? 11 : r(6, 8.5);
+      g.fillStyle = '#22352a99';
+      g.beginPath(); g.ellipse(x + 2, y + s * 0.95, s * 1.1, s * 0.45, 0, 0, TAU); g.fill();
+      roundBox(g, x - s * 0.3, y - s * 0.2, s * 0.6, s * 1.2, s * 0.25);
+      g.fillStyle = '#efe3c8'; g.fill();
+      g.fillStyle = '#d9533f';
+      g.beginPath(); g.ellipse(x, y, s, s * 0.78, 0, Math.PI, 0); g.quadraticCurveTo(x, y + s * 0.42, x - s, y); g.fill();
+      dot(g, x - s * 0.4, y - s * 0.3, s * 0.17, '#fff0dc');
+      dot(g, x + s * 0.15, y - s * 0.5, s * 0.15, '#fff0dc');
+      dot(g, x + s * 0.5, y - s * 0.15, s * 0.14, '#fff0dc');
+    }
+  }
+}
+
+function paintLight() {       // moonlight falling through the branches
+  let g;
+  [ambient, g] = layer(W, H, 1 / LIGHT_CELL);
+  const r = seeded(29);
+  g.fillStyle = '#34487c';
+  g.fillRect(0, 0, W + LIGHT_CELL, H + LIGHT_CELL);
+  for (let i = 0; i < W * H / 42000; i++) stampGlow(g, '#7f9fe0', r(0, W), r(0, H), r(60, 150), 0.42);
+  for (let i = 0; i < W * H / 60000; i++) stampGlow(g, '#141d3c', r(0, W), r(0, H), r(90, 180), 0.8);
+  g.globalAlpha = 1;
+  const edge = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.hypot(W, H) * 0.56);
+  edge.addColorStop(0, '#0a102400');
+  edge.addColorStop(1, '#0a1024b0');
+  g.fillStyle = edge;
+  g.fillRect(0, 0, W + LIGHT_CELL, H + LIGHT_CELL);
+  [lightMap, light] = layer(W, H, 1 / LIGHT_CELL);
+}
+
+function paintVines(k) {      // dark leaves hanging over the four walls, which the bugs crawl out from under
+  const r = seeded(53), deep = 46;
+  const strip = length => {
+    const [c, g] = layer(length, deep, k);
+    for (let x = -10; x < length + 10; x += r(9, 17)) {
+      const size = r(17, 40) * (0.75 + 0.25 * Math.sin(x * 0.021));
+      leaf(g, x, -5, size, size * 0.3, Math.PI / 2 + r(-0.6, 0.6), r() < 0.5 ? '#0c1f27' : '#0f2a2e', '#2c5a5f80');
+    }
+    return c;
+  };
+  vines = { top: strip(W), bottom: strip(W), left: strip(H), right: strip(H), deep };
+}
+
+function paintPlants(k) {     // taller plants that sway and lean away from the robot
+  const r = seeded(71);
+  plantSprites = [0, 1, 2].map(kind => {
+    const [c, g] = layer(60, 60, k);
+    g.translate(30, 57);
+    for (let i = 0; i < (kind === 0 ? 13 : 8); i++) {
+      const lean = r(-1, 1), tall = r(26, 48) * (1 - Math.abs(lean) * 0.3);
+      const tipX = lean * 23, tipY = -tall;
+      g.strokeStyle = ['#6ea04e', '#8bbb5a', '#558a4c'][i % 3];
+      g.lineWidth = kind === 0 ? 2.6 : 1.8;
+      g.beginPath(); g.moveTo(lean * 4, 0); g.quadraticCurveTo(lean * 5, -tall * 0.6, tipX, tipY); g.stroke();
+      if (kind === 1 && i % 2) for (let n = 0; n < 4; n++) dot(g, tipX * (1 - n * 0.09), tipY + n * 5, 2.9 - n * 0.2, n % 2 ? '#c3a5ff' : '#a685f0');
+      if (kind === 2) leaf(g, tipX * 0.9, tipY + 6, 12, 3, -Math.PI / 2 + lean, '#d8d49a');
+    }
+    return c;
+  });
+  plants = [];
+  for (let i = 0; i < W * H / 19000; i++) {
+    plants.push({ x: r(10, W - 10), y: r(30, H), kind: i % 3, size: r(0.7, 1.15), phase: r(0, 7), lean: 0 });
+  }
+  plants.sort((a, b) => a.y - b.y);
+  motes = Array.from({ length: 34 }, () => ({ a: r(0, TAU), d: r(30, 230), s: r(0.1, 0.35), r: r(2.5, 5), p: r(0, 7) }));
+}
+
+const BUG_BOX = 84, BUG_R = 20;
+function paintBug(look, kind, k) {
+  const [c, g] = layer(BUG_BOX, BUG_BOX, k * 1.2);
+  g.translate(BUG_BOX / 2, BUG_BOX / 2);
+  const shine = g.createRadialGradient(-3, -4, 1, -3, 0, 25);
+  shine.addColorStop(0, look.light);
+  shine.addColorStop(0.35, look.main);
+  shine.addColorStop(1, look.deep);
+  const outline = () => { g.strokeStyle = INK; g.lineWidth = 2.4; g.stroke(); };
+  const rim = () => { g.strokeStyle = look.light; g.lineWidth = 1.5; g.stroke(); };
+
+  g.strokeStyle = look.main;                           // feelers
+  g.lineWidth = 2;
+  g.beginPath();
+  g.moveTo(20, -4); g.quadraticCurveTo(28, -6, 31, -13);
+  g.moveTo(20, 4); g.quadraticCurveTo(28, 6, 31, 13);
+  g.stroke();
+  dot(g, 31, -13, 2.6, look.light);
+  dot(g, 31, 13, 2.6, look.light);
+
+  if (kind === 2) {                                    // stag beetle pincers
+    g.fillStyle = look.main;
+    for (const s of [-1, 1]) {
+      g.beginPath();
+      g.moveTo(19, s * 3); g.quadraticCurveTo(30, s * 16, 38, s * 3); g.quadraticCurveTo(31, s * 9, 24, s * 1);
+      g.fill(); outline();
+    }
+  }
+  dot(g, 16, 0, 10.5, '#1b1838'); g.strokeStyle = look.main; g.lineWidth = 1.6; g.stroke();   // head
+
+  g.fillStyle = shine;
+  if (kind === 0) {                                    // ladybird: round with dark spots
+    g.beginPath(); g.ellipse(-4, 0, 20, 17.5, 0, 0, TAU); outline(); g.fill(); rim();
+    for (const [x, y, s] of [[3, -9, 3.6], [3, 9, 3.6], [-9, -8, 4], [-9, 8, 4], [-17, -3.5, 2], [-17, 3.5, 2]]) dot(g, x, y, s, '#3d0a2b');
+    g.strokeStyle = '#3d0a2b'; g.lineWidth = 2.2;
+    g.beginPath(); g.moveTo(-23, 0); g.lineTo(15, 0); g.stroke();
+  } else if (kind === 1) {                             // firefly: dark wings, a blazing tail
+    g.beginPath(); g.ellipse(-9, 0, 20, 12.5, 0, 0, TAU); outline(); g.fill(); rim();
+    const tail = g.createRadialGradient(-20, 0, 0, -20, 0, 15);
+    tail.addColorStop(0, '#ffffff'); tail.addColorStop(0.5, '#eaffa0'); tail.addColorStop(1, '#b8ff5a00');
+    g.fillStyle = tail; g.beginPath(); g.ellipse(-16, 0, 13, 10.5, 0, 0, TAU); g.fill();
+    for (const s of [-1, 1]) {
+      g.save(); g.translate(10, s * 3); g.rotate(s * -0.2);
+      g.beginPath(); g.ellipse(-12, s * 3.5, 15, 6.5, 0, 0, TAU);
+      g.fillStyle = '#1c4a26'; g.fill(); g.strokeStyle = look.main; g.lineWidth = 1.6; g.stroke();
+      g.restore();
+    }
+  } else if (kind === 2) {                             // stag beetle: long striped shell
+    g.beginPath(); g.ellipse(-5, 0, 21, 15.5, 0, 0, TAU); outline(); g.fill(); rim();
+    g.strokeStyle = '#063a5c'; g.lineWidth = 2.6;
+    g.beginPath();
+    for (const s of [-1, 1]) for (const y of [5, 10]) { g.moveTo(10 - y * 0.5, s * y); g.quadraticCurveTo(-8, s * (y + 1.5), -21 + y * 0.6, s * y * 0.7); }
+    g.moveTo(-25, 0); g.lineTo(15, 0);
+    g.stroke();
+  } else {                                             // thorn bug: a spiky shield
+    g.beginPath();
+    for (let i = 0; i < 18; i++) {
+      const a = i / 18 * TAU + TAU / 36, d = i % 2 ? 24 : 16.5;
+      g.lineTo(-4 + Math.cos(a) * d, Math.sin(a) * d * 0.9);
+    }
+    g.closePath(); outline(); g.fill(); rim();
+    g.strokeStyle = '#2c0f66'; g.lineWidth = 2.4;
+    for (const d of [6, 11.5]) { g.beginPath(); g.arc(-4, 0, d, 0, TAU); g.stroke(); }
+    dot(g, -4, 0, 3, '#ffffff');
+  }
+  g.fillStyle = '#ffffff55';                           // a wet highlight
+  if (kind !== 1) { g.beginPath(); g.ellipse(-4, -10, 9, 2.6, -0.1, 0, TAU); g.fill(); }
+  for (const s of [-1, 1]) { dot(g, 20, s * 5, 4, '#ffffff'); dot(g, 21.4, s * 4.6, 1.9, INK); }   // eyes
+  return c;
+}
+
+const BOLT_LONG = 92, BOLT_WIDE = 34;
+function paintBolt(k) {
+  let g;
+  [boltSprite, g] = layer(BOLT_LONG, BOLT_WIDE, k);
+  const mid = BOLT_WIDE / 2, head = BOLT_LONG - 20;
+  const streak = (half, back, color) => {
+    const fade = g.createLinearGradient(back, 0, head, 0);
+    fade.addColorStop(0, color + '00');
+    fade.addColorStop(1, color);
+    g.fillStyle = fade;
+    g.beginPath();
+    g.moveTo(back, mid);
+    g.lineTo(head, mid - half);
+    g.arc(head, mid, half, -Math.PI / 2, Math.PI / 2);
+    g.closePath();
+    g.fill();
+  };
+  stampGlow(g, '#ffb02e', head, mid, 17, 1);
+  g.globalAlpha = 0.28; streak(10, 6, '#ff9d1e');
+  g.globalAlpha = 0.75; streak(6, 0, '#ffc23d');
+  g.globalAlpha = 1; streak(3.4, 14, '#ffffff');
+}
+
+// ---------- Painting one frame ----------
+function drawLight() {
+  const g = light;
+  g.globalCompositeOperation = 'copy';
+  g.globalAlpha = 1;
+  g.drawImage(ambient, 0, 0, ambient.width * LIGHT_CELL, ambient.height * LIGHT_CELL);
+  g.globalCompositeOperation = 'lighter';
+  const [lx, ly] = lampSpot();
+  if (robot.lamp > 0.01) {
+    const flicker = 1 + (calm.matches ? 0 : 0.012 * Math.sin(tick * 11) + 0.01 * Math.sin(tick * 17.3));
+    stampGlow(g, '#ffd9a0', lx, ly, LAMP_REACH * flicker, Math.min(1, robot.lamp));
+    stampGlow(g, '#ffc583', lx, ly, LAMP_REACH * 0.75 * flicker, 0.8 * Math.min(1, robot.lamp));
+  }
+  for (const b of bugs) stampGlow(g, BUG_LOOKS[b.look].main, b.x, b.y, b.r * 4.6, 0.6);
+  for (const s of shots) stampGlow(g, GOLD, s.x, s.y, 105, 0.75);
+  for (const f of flashes) stampGlow(g, f.color, f.x, f.y, f.r, Math.min(1, f.life / f.max));
+  g.globalAlpha = 1;
+}
+
+function lampSpot() {
+  return [robot.x - robot.side * 22, robot.y + 6];
+}
+
+function drawPlants() {
+  for (const p of plants) {
+    const dx = p.x - robot.x, dy = p.y - 14 - robot.y, d = Math.hypot(dx, dy);
+    const push = robot.lamp > 0.1 && d < 62 ? (dx < 0 ? -1 : 1) * (1 - d / 62) * 1.1 : 0;
+    p.lean += (push - p.lean) * 0.16;
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(Math.sin(tick * 1.3 + p.phase + p.x * 0.01) * 0.07 + p.lean);
+    ctx.scale(p.size, p.size);
+    ctx.drawImage(plantSprites[p.kind], -30, -57, 60, 60);
+    ctx.restore();
+  }
+}
+
+function drawAir() {          // lamp haze and drifting pollen
+  if (robot.lamp < 0.02) return;
+  const [lx, ly] = lampSpot(), power = Math.min(1, robot.lamp);
+  ctx.globalCompositeOperation = 'lighter';
+  stampGlow(ctx, '#ff9d45', lx, ly, 230, 0.15 * power);
+  for (const m of motes) {
+    const a = m.a + tick * m.s * 0.5, d = m.d + Math.sin(tick * m.s * 2 + m.p) * 26;
+    const twinkle = 0.55 + 0.45 * Math.sin(tick * 2 + m.p);
+    stampGlow(ctx, '#ffe6a8', lx + Math.cos(a) * d, ly + Math.sin(a) * d * 0.8, m.r, 0.7 * power * twinkle * (1 - d / 270));
+  }
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawBugs() {
+  const [lx, ly] = lampSpot();
+  ctx.fillStyle = 'rgba(3,8,16,0.42)';                 // shadows stretch away from the lamp
+  ctx.beginPath();
+  for (const b of bugs) {
+    const dx = b.x - lx, dy = b.y - ly, d = Math.hypot(dx, dy) || 1;
+    const near = robot.lamp * Math.max(0, 1 - d / LAMP_REACH), a = Math.atan2(dy, dx), long = b.r * (1 + near * 0.9);
+    const x = b.x + dx / d * near * b.r * 1.5, y = b.y + dy / d * near * b.r * 1.5 + 4;
+    ctx.moveTo(x + Math.cos(a) * long, y + Math.sin(a) * long);
+    ctx.ellipse(x, y, long, b.r * 0.95, a, 0, TAU);
+  }
+  ctx.fill();
+
+  ctx.globalCompositeOperation = 'lighter';
+  for (const b of bugs) {
+    const pulse = 0.5 + 0.13 * Math.sin(tick * 5 + b.phase);
+    stampGlow(ctx, BUG_LOOKS[b.look].main, b.x, b.y, b.r * 3.1, pulse);
+  }
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  ctx.lineWidth = 3;
+  for (let look = 0; look < BUG_LOOKS.length; look++) {   // all legs of one color in one go
+    ctx.strokeStyle = BUG_LOOKS[look].leg;
+    ctx.beginPath();
+    for (const b of bugs) {
+      if (b.look !== look) continue;
+      const c = Math.cos(b.angle), s = Math.sin(b.angle), r = b.r;
+      for (let i = -1; i <= 1; i++) {
+        for (let side = -1; side <= 1; side += 2) {
+          const swing = Math.sin(b.step * 2 + i * 2.1 + (side > 0 ? Math.PI : 0)) * 0.28;
+          const kx = (i * 0.62 + swing * 0.5) * r, ky = side * r * 1.12;
+          const fx = (i * 0.95 + swing) * r, fy = side * r * 1.5;
+          const hx = i * 0.45 * r, hy = side * r * 0.5;
+          ctx.moveTo(b.x + hx * c - hy * s, b.y + hx * s + hy * c);
+          ctx.lineTo(b.x + kx * c - ky * s, b.y + kx * s + ky * c);
+          ctx.lineTo(b.x + fx * c - fy * s, b.y + fx * s + fy * c);
+        }
+      }
+    }
+    ctx.stroke();
+  }
+
+  for (const b of bugs) {
+    const box = BUG_BOX * b.r / BUG_R;
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    ctx.rotate(b.angle);
+    ctx.drawImage(bugSprites[b.look], -box / 2, -box / 2, box, box);
+    ctx.restore();
+  }
+}
+
+function drawShots() {
+  ctx.globalCompositeOperation = 'lighter';
+  for (const s of shots) {
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.rotate(Math.atan2(s.vy, s.vx));
+    ctx.scale(Math.min(1, 0.35 + s.age * 9), 1);       // the bolt stretches out as it leaves the blaster
+    ctx.drawImage(boltSprite, 20 - BOLT_LONG, -BOLT_WIDE / 2, BOLT_LONG, BOLT_WIDE);
+    ctx.restore();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawVines() {
+  const d = vines.deep;
+  ctx.drawImage(vines.top, 0, 0, W, d);
+  ctx.save(); ctx.translate(W, H); ctx.rotate(Math.PI); ctx.drawImage(vines.bottom, 0, 0, W, d); ctx.restore();
+  ctx.save(); ctx.translate(0, H); ctx.rotate(-Math.PI / 2); ctx.drawImage(vines.left, 0, 0, H, d); ctx.restore();
+  ctx.save(); ctx.translate(W, 0); ctx.rotate(Math.PI / 2); ctx.drawImage(vines.right, 0, 0, H, d); ctx.restore();
+}
+
+// ---------- The robot ----------
+function drawLantern(f) {
+  const hx = -f * 35, hy = -31;
+  ctx.beginPath();                                     // pole from the backpack
+  ctx.moveTo(-f * 10, 13);
+  ctx.quadraticCurveTo(-f * 25, 4, -f * 24, -20);
+  ctx.quadraticCurveTo(-f * 24, -40, -f * 31, -39);
+  ctx.quadraticCurveTo(hx, -38, hx, hy);
+  ctx.strokeStyle = INK; ctx.lineWidth = 5.5; ctx.stroke();
+  ctx.strokeStyle = '#c98a4b'; ctx.lineWidth = 2.6; ctx.stroke();
+
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.rotate(robot.swing);
+  ctx.globalCompositeOperation = 'lighter';
+  stampGlow(ctx, '#ffb84a', 0, 11, 40, 0.85 * Math.min(1, robot.lamp));
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  roundBox(ctx, -6.5, 4, 13, 15, 4.5);
+  ctx.fillStyle = '#ffd870'; ctx.fill();
+  ctx.strokeStyle = INK; ctx.lineWidth = 2.2; ctx.stroke();
+  ctx.fillStyle = '#fffbe6';
+  ctx.beginPath(); ctx.ellipse(0, 12, 3.4, 5.2, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#b8733a';
+  roundBox(ctx, -7.5, 0.5, 15, 5, 2); ctx.fill(); ctx.stroke();
+  roundBox(ctx, -7.5, 17.5, 15, 4, 2); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function drawArm() {
+  ctx.save();
+  ctx.translate(0, 9);
+  ctx.rotate(robot.aim);
+  const out = 12 - robot.kick * 6;
+  ctx.strokeStyle = INK; ctx.lineWidth = 2.4;
+  roundBox(ctx, out, -5.5, 15, 11, 4);
+  ctx.fillStyle = '#e8924a'; ctx.fill(); ctx.stroke();
+  roundBox(ctx, out + 12, -7, 7, 14, 3);
+  ctx.fillStyle = '#ffc56b'; ctx.fill(); ctx.stroke();
+  dot(ctx, out + 6, 0, 2.2, '#fff3c4');
+  if (robot.kick > 0.3) {
+    ctx.globalCompositeOperation = 'lighter';
+    stampGlow(ctx, GOLD, out + 24, 0, 30 * robot.kick, 1, true);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  ctx.restore();
+}
+
+function drawLegs(moving) {
+  const dx = clamp(robot.vx / ROBOT_SPEED, -1, 1), dy = clamp(robot.vy / ROBOT_SPEED, -1, 1);
+  for (const i of [-1, 1]) {
+    const p = robot.step * 1.5 + (i > 0 ? Math.PI : 0);
+    const swing = Math.sin(p) * moving, lift = Math.max(0, Math.cos(p)) * moving;
+    const hipX = i * 6.5, hipY = 17;
+    const footX = i * 8 + dx * swing * 11, footY = 29 + dy * swing * 5 - lift * 8;
+    const kneeX = (hipX + footX) / 2 + i * 1.5 + dx * lift * 5, kneeY = (hipY + footY) / 2 - lift * 2;
+    ctx.beginPath(); ctx.moveTo(hipX, hipY); ctx.lineTo(kneeX, kneeY); ctx.lineTo(footX, footY - 1);
+    ctx.strokeStyle = INK; ctx.lineWidth = 8; ctx.stroke();
+    ctx.strokeStyle = '#a9bcc4'; ctx.lineWidth = 3.8; ctx.stroke();
+    dot(ctx, kneeX, kneeY, 2.4, '#e9f3f2');
+    ctx.fillStyle = '#f0964a'; ctx.strokeStyle = INK; ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.ellipse(footX + dx * 2.5, footY + 1, 7.6, 4.8, dx * lift * -0.35, 0, TAU); ctx.fill(); ctx.stroke();
+  }
+}
+
+function drawFace() {
+  roundBox(ctx, -16.5, -21, 33, 21.5, 9);
+  ctx.fillStyle = '#0f2233'; ctx.fill();
+  ctx.strokeStyle = '#8f8a78'; ctx.lineWidth = 1.6; ctx.stroke();
+  const x = robot.lookX, y = -12.5 + robot.lookY, mint = '#86ffe6';
+  ctx.globalCompositeOperation = 'lighter';
+  stampGlow(ctx, '#38d8c0', x, y + 2, 20, 0.38);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.strokeStyle = ctx.fillStyle = mint;
+  ctx.lineWidth = 2.4;
+  const hurt = safe > SAFE_TIME - 0.7, scared = robot.fear > 0.5;
+  ctx.beginPath();
+  if (hurt) {                                          // > <
+    ctx.moveTo(x - 9.5, y - 4); ctx.lineTo(x - 4.5, y - 0.5); ctx.lineTo(x - 9.5, y + 3);
+    ctx.moveTo(x + 9.5, y - 4); ctx.lineTo(x + 4.5, y - 0.5); ctx.lineTo(x + 9.5, y + 3);
+    ctx.stroke();
+  } else {
+    const open = robot.blink < 0 ? 0.7 : scared ? 5.2 : 4.4, wide = scared ? 3.9 : 3.3;
+    ctx.ellipse(x - 7, y - 0.5, wide, open, 0, 0, TAU);
+    ctx.moveTo(x + 7 + wide, y - 0.5);
+    ctx.ellipse(x + 7, y - 0.5, wide, open, 0, 0, TAU);
+    ctx.fill();
+    if (robot.blink >= 0) { dot(ctx, x - 6, y - 2.4, 1.2, '#ffffff'); dot(ctx, x + 8, y - 2.4, 1.2, '#ffffff'); }
+  }
+  ctx.lineWidth = 1.9;
+  ctx.beginPath();                                     // mouth
+  if (hurt) { ctx.moveTo(x - 3.5, y + 7.5); ctx.quadraticCurveTo(x, y + 4.5, x + 3.5, y + 7.5); }
+  else if (scared) ctx.ellipse(x, y + 6.5, 1.8, 2.1, 0, 0, TAU);
+  else ctx.arc(x, y + 3.6, 3.4, 0.35, Math.PI - 0.35);
+  ctx.stroke();
+  if (!hurt) { dot(ctx, x - 11.5, y + 5, 1.9, '#ff7f9db0'); dot(ctx, x + 11.5, y + 5, 1.9, '#ff7f9db0'); }
+}
+
+function drawRobot() {
+  if (state === 'dying' || state === 'over') return;
+  const moving = Math.min(1, Math.hypot(robot.vx, robot.vy) / ROBOT_SPEED);
+  const bob = Math.abs(Math.cos(robot.step * 1.5)) * 3.2 * moving + Math.sin(tick * 2.4) * 0.7 * (1 - moving);
+  const f = robot.side;
+
+  ctx.fillStyle = 'rgba(3,8,16,0.5)';
+  ctx.beginPath(); ctx.ellipse(robot.x + f * 5, robot.y + 34, 23, 8, 0, 0, TAU); ctx.fill();
+
+  if (safe > 0) {             // a ring of light shows how long the safety lasts
+    ctx.beginPath();
+    ctx.arc(robot.x, robot.y, 45, -Math.PI / 2, -Math.PI / 2 + TAU * safe / SAFE_TIME);
+    ctx.strokeStyle = '#86ffe640'; ctx.lineWidth = 10; ctx.stroke();
+    ctx.strokeStyle = '#d6fff6'; ctx.lineWidth = 3; ctx.stroke();
+  }
+
+  ctx.save();
+  ctx.translate(robot.x, robot.y);
+  ctx.scale(1.1, 1.1);
+  drawLegs(moving);
+  ctx.translate(0, -bob);
+  ctx.rotate(clamp(robot.vx / ROBOT_SPEED, -1, 1) * 0.12);
+  drawLantern(f);
+  const armBehind = Math.sin(robot.aim) < -0.25;
+  if (armBehind) drawArm();
+
+  ctx.strokeStyle = INK; ctx.lineWidth = 2.6;
+  roundBox(ctx, -12.5, 2, 25, 18, 7.5);                // body
+  ctx.fillStyle = '#d9c9a5'; ctx.fill(); ctx.stroke();
+  roundBox(ctx, -6, 9, 12, 6, 3);
+  ctx.fillStyle = '#4fae9f'; ctx.fill();
+
+  for (const s of [-1, 1]) { dot(ctx, s * 21.5, -10, 5, '#e8924a'); ctx.stroke(); }   // ears
+  roundBox(ctx, -21.5, -27, 43, 32, 13.5);             // head, warm on the side of the lamp
+  const metal = ctx.createLinearGradient(-f * 22, -20, f * 22, 6);
+  metal.addColorStop(0, '#fff4d2');
+  metal.addColorStop(0.55, '#efe2c2');
+  metal.addColorStop(1, '#a9a9ab');
+  ctx.fillStyle = metal; ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = 2.6; ctx.stroke();
+  const sway = clamp(-robot.vx / ROBOT_SPEED, -1, 1) * 0.45 + Math.sin(tick * 2) * 0.06;   // a sprout growing on top
+  ctx.save();
+  ctx.translate(0, -27);
+  ctx.rotate(sway);
+  ctx.strokeStyle = '#5fae4c'; ctx.lineWidth = 2.6;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -8); ctx.stroke();
+  leaf(ctx, 0, -7, 13, 5, -0.55, '#93dc62', '#4f9440');
+  leaf(ctx, 0, -7, 11, 4.4, Math.PI + 0.6, '#7bc955', '#4f9440');
+  ctx.restore();
+  drawFace();
+  if (!armBehind) drawArm();
+  ctx.restore();
+}
+
+function drawEffects() {
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of bits) {
+    const left = p.life / p.max;
+    stampGlow(ctx, p.color, p.x, p.y, p.r * 2.8 * Math.min(1, left * 1.5), Math.min(1, left * 2), true);
+  }
+  for (const r of rings) {
+    const left = r.life / r.max;
+    ctx.globalAlpha = left;
+    ctx.strokeStyle = r.color;
+    ctx.lineWidth = 1 + 6 * left;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, TAU); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function draw() {
+  const k = scale * dpr, w = canvas.width, h = canvas.height;
+  const s = calm.matches ? 0 : shake * shake * 11;
+  ctx.setTransform(k, 0, 0, k, 0, 0);
+  ctx.lineCap = ctx.lineJoin = 'round';
+  ctx.drawImage(ground, 0, 0, W, H);
+  drawPlants();
+  drawLight();
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.drawImage(lightMap, 0, 0, lightMap.width * LIGHT_CELL, lightMap.height * LIGHT_CELL);
+  ctx.globalCompositeOperation = 'source-over';
+
+  ctx.setTransform(k, 0, 0, k, rand(-s, s) * k, rand(-s, s) * k);
+  drawAir();
+  drawBugs();
+  drawShots();
+  drawVines();
+  drawRobot();
+  drawEffects();
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (flash > 0) {
+    ctx.fillStyle = 'rgba(255,60,95,' + flash * 0.26 + ')';
+    ctx.fillRect(0, 0, w, h);
+  }
+  if (stick && state === 'playing') {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = 'rgba(255,236,196,0.08)';
+    ctx.strokeStyle = 'rgba(255,236,196,0.3)';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(stick.x0, stick.y0, STICK, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,236,196,0.4)';
+    ctx.beginPath(); ctx.arc(stick.x, stick.y, 22, 0, TAU); ctx.fill();
+  }
+}

@@ -27,12 +27,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 
 import { previewProxy } from "./previewProxy.ts";
+import { spawnPreview } from "./spawnPreview.ts";
 
 export class PagePreviewBrowserError extends Schema.TaggedError<PagePreviewBrowserError>()(
   "PagePreviewBrowserError",
@@ -117,9 +117,6 @@ const MEASURE_CONCURRENCY = 3;
 /** What Chrome prints before aborting when it cannot sandbox itself. */
 const NO_SANDBOX_SIGNATURE = "No usable sandbox";
 const ROOT_SANDBOX_SIGNATURE = "Running as root without --no-sandbox is not supported";
-// Effect's spawner names the signal that ended a child only in its error message.
-const EXIT_SIGNAL = /signal: '(\w+)'/;
-
 /** Why the browser went away: its exit code or signal, and the last line it printed. */
 const exitReason = (status: string | undefined, output: string) => {
   const lastLine = output.trimEnd().split("\n").at(-1)?.trim() ?? "";
@@ -466,7 +463,6 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
   readonly executable: string;
   readonly profileDirectory: string;
 }) {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const proxyPort = yield* previewProxy().pipe(
     Effect.mapError(
       (cause) =>
@@ -474,50 +470,36 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
     ),
   );
   const outgoing = yield* Queue.unbounded<Uint8Array>();
-  const child = yield* spawner
-    .spawn(
-      ChildProcess.make(
-        input.executable,
-        [
-          "--headless=new",
-          "--remote-debugging-pipe",
-          "--no-first-run",
-          "--no-default-browser-check",
-          "--disable-gpu",
-          // Chrome no longer draws WebGL in software unless asked, and with no
-          // GPU here that leaves theme art with no WebGL at all. Unsafe is
-          // Chrome's word for untrusted pages on the open web; these stay in
-          // the sandbox, behind the proxy.
-          "--enable-unsafe-swiftshader",
-          "--hide-scrollbars",
-          "--mute-audio",
-          "--block-new-web-contents",
-          `--proxy-server=socks5://127.0.0.1:${proxyPort}`,
-          // Loopback would otherwise skip the proxy.
-          "--proxy-bypass-list=<-loopback>",
-          // WebRTC would otherwise send UDP, which no proxy carries.
-          "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-          `--user-data-dir=${input.profileDirectory}`,
-          "about:blank",
-        ],
-        hideWindowsConsole({
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "pipe",
-          forceKillAfter: "2 seconds",
-          additionalFds: {
-            fd3: { type: "input", stream: Stream.fromQueue(outgoing) },
-            fd4: { type: "output" },
-          },
-        }),
-      ),
-    )
-    .pipe(
-      Effect.mapError(
-        (cause) =>
-          new PagePreviewBrowserError({ reason: "the browser could not be started", cause }),
-      ),
-    );
+  const child = yield* spawnPreview(
+    input.executable,
+    [
+      "--headless=new",
+      "--remote-debugging-pipe",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-gpu",
+      // Chrome no longer draws WebGL in software unless asked, and with no
+      // GPU here that leaves theme art with no WebGL at all. Unsafe is
+      // Chrome's word for untrusted pages on the open web; these stay in
+      // the sandbox, behind the proxy.
+      "--enable-unsafe-swiftshader",
+      "--hide-scrollbars",
+      "--mute-audio",
+      "--block-new-web-contents",
+      `--proxy-server=socks5://127.0.0.1:${proxyPort}`,
+      // Loopback would otherwise skip the proxy.
+      "--proxy-bypass-list=<-loopback>",
+      // WebRTC would otherwise send UDP, which no proxy carries.
+      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      `--user-data-dir=${input.profileDirectory}`,
+      "about:blank",
+    ],
+    Stream.fromQueue(outgoing),
+  ).pipe(
+    Effect.mapError(
+      (cause) => new PagePreviewBrowserError({ reason: "the browser could not be started", cause }),
+    ),
+  );
 
   let stderrTail = "";
   const stderrReader = yield* child.stderr.pipe(
@@ -721,13 +703,7 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
   // moment; the exit status may also be a moment behind the pipe.
   const disconnect = Effect.gen(function* () {
     yield* Fiber.await(stderrReader).pipe(Effect.timeout("1 second"), Effect.ignore);
-    const status = yield* child.exitCode.pipe(
-      Effect.map((code) => `exit code ${code}`),
-      Effect.catch((error) =>
-        Effect.succeed(`signal ${EXIT_SIGNAL.exec(String(error.cause))?.[1] ?? "unknown"}`),
-      ),
-      Effect.timeoutOption("1 second"),
-    );
+    const status = yield* child.status.pipe(Effect.timeoutOption("1 second"));
     const error: BrowserFailure = stderrTail.includes(NO_SANDBOX_SIGNATURE)
       ? new PagePreviewSandboxError({ blockedBy: "userNamespaces" })
       : stderrTail.includes(ROOT_SANDBOX_SIGNATURE)
@@ -748,7 +724,7 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
   });
 
   const partial: Array<string> = [];
-  yield* child.getOutputFd(4).pipe(
+  yield* child.output.pipe(
     Stream.decodeText(),
     Stream.runForEach((text) =>
       Effect.forEach(splitCdpMessages(partial, text), receive, { discard: true }),
@@ -1068,12 +1044,27 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
   return { openPage };
 });
 
+/** Chrome can leave a profile file busy briefly after its Windows process tree exits. */
+export const removePreviewDirectory = (
+  fileSystem: Pick<FileSystem.FileSystem, "remove">,
+  directory: string,
+  platform: NodeJS.Platform = process.platform,
+) => {
+  const remove = fileSystem.remove(directory, { recursive: true });
+  if (platform !== "win32") return remove;
+  return Effect.retry(remove, {
+    while: (error) => error.reason._tag === "Busy",
+    schedule: Schedule.spaced("100 millis"),
+    times: 3,
+  });
+};
+
 /** A temporary directory for the browser profile, removed with the scope. */
 const scratchDirectory = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   return yield* Effect.acquireRelease(
     fileSystem.makeTempDirectory({ prefix: "threadlines-page-preview-" }),
-    (directory) => fileSystem.remove(directory, { recursive: true }).pipe(Effect.ignore),
+    (directory) => removePreviewDirectory(fileSystem, directory).pipe(Effect.ignore),
   ).pipe(
     Effect.mapError(
       (cause) =>

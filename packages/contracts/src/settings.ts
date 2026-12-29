@@ -10,6 +10,7 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { ChatReadAccess } from "./chatReads.ts";
 import { DictationModelId } from "./dictation.ts";
 import {
   DEFAULT_GIT_TEXT_GENERATION_MODEL,
@@ -1422,6 +1423,13 @@ export const ServerSettings = Schema.Struct({
    */
   agentThreads: AgentThreadsMode.pipe(Schema.withDecodingDefault(Effect.succeed("ask" as const))),
   /**
+   * Whether agents may read chats outside their own project on this computer
+   * (ChatReadAccess, docs/design/reading-chats.md). Read at every call.
+   * Never chosen: `ask`. A linked computer's agents answer to that link's own
+   * setting instead (InboundComputerLink.readAccess).
+   */
+  agentChatReading: ChatReadAccess.pipe(Schema.withDecodingDefault(Effect.succeed("ask" as const))),
+  /**
    * Whether agents may write project notes, and what a note becomes
    * (ProjectNotesMode): off, a
    * suggestion the user keeps, or kept at once for threads within its
@@ -1829,6 +1837,7 @@ export const ServerSettingsPatch = Schema.Struct({
   providerInstances: Schema.optionalKey(Schema.Record(ProviderInstanceId, ProviderInstanceConfig)),
   agentInvites: Schema.optionalKey(AgentInvitesMode),
   agentThreads: Schema.optionalKey(AgentThreadsMode),
+  agentChatReading: Schema.optionalKey(ChatReadAccess),
   projectNotes: Schema.optionalKey(ProjectNotesMode),
   agentThreadsShareWorktrees: Schema.optionalKey(Schema.Boolean),
   enableRooms: Schema.optionalKey(Schema.Boolean),

@@ -196,12 +196,16 @@ export interface CursorSdkAgentCancelParams {
 
 export interface CursorSdkAgentSummarizeParams {
   readonly sessionKey: string;
+  /** How long a stopped send may still take to end before this fails, untouched. */
+  readonly startWaitMs: number;
 }
 
 export interface CursorSdkAgentRewindParams {
   readonly sessionKey: string;
   readonly agentId: string;
   readonly targetRunId: string;
+  /** How long a stopped send may still take to end before this fails, untouched. */
+  readonly startWaitMs: number;
 }
 
 export interface CursorSdkAgentCloseParams {
@@ -255,11 +259,16 @@ export interface CursorSdkRequestMap {
   };
   readonly "agent.create": {
     readonly params: CursorSdkAgentCreateParams;
-    readonly result: { readonly agentId: string };
+    /** `sdkVersion` is what this worker loaded: a newer one may be installed already. */
+    readonly result: { readonly agentId: string; readonly sdkVersion?: string };
   };
   readonly "agent.resume": {
     readonly params: CursorSdkAgentResumeParams;
-    readonly result: { readonly resumed: boolean; readonly agentId?: string };
+    readonly result: {
+      readonly resumed: boolean;
+      readonly agentId?: string;
+      readonly sdkVersion?: string;
+    };
   };
   readonly "agent.send": {
     readonly params: CursorSdkAgentSendParams;
@@ -288,6 +297,11 @@ export interface CursorSdkRequestMap {
   readonly "agent.cancel": {
     readonly params: CursorSdkAgentCancelParams;
     readonly result: { readonly cancelled: boolean };
+  };
+  /** Ends one background command. Its end arrives as `background.ended`. */
+  readonly "agent.background.stop": {
+    readonly params: { readonly sessionKey: string; readonly taskId: string };
+    readonly result: { readonly stopping: boolean };
   };
   readonly "agent.summarize": {
     readonly params: CursorSdkAgentSummarizeParams;
@@ -380,6 +394,21 @@ export type CursorSdkWorkerEvent =
       readonly errorClass?: string;
       readonly stallAborted?: boolean;
     }
+  /** A command the agent left running in the background. It can outlive the run that started it. */
+  | {
+      readonly type: "background.started";
+      readonly sessionKey: string;
+      readonly taskId: string;
+      readonly command: string;
+      readonly title?: string;
+      readonly toolCallId?: string;
+    }
+  | {
+      readonly type: "background.ended";
+      readonly sessionKey: string;
+      readonly taskId: string;
+      readonly status: "completed" | "failed" | "stopped";
+    }
   | {
       readonly type: "run.completed";
       readonly sessionKey: string;
@@ -394,6 +423,8 @@ export type CursorSdkWorkerEvent =
   | {
       readonly type: "worker.exited";
       readonly detail: string;
+      /** Threadlines stopped it to load another SDK version: nothing went wrong. */
+      readonly planned?: true;
     };
 
 export type CursorSdkWorkerInboundFrame =

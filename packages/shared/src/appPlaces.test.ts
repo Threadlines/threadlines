@@ -69,6 +69,7 @@ describe("app places", () => {
     expect(placeRoute("general.alertSound")).toEqual({ to: "/settings/alerts" });
     expect(placeRoute("general.openLinksIn")).toEqual({ to: "/settings/browser" });
     expect(placeRoute("threads.agentThreads")).toEqual({ to: "/settings/abilities" });
+    expect(placeRoute("threads.agentChatReading")).toEqual({ to: "/settings/abilities" });
     expect(placeRoute("sourceControl.defaultCommitAction")).toEqual({ to: "/settings/commits" });
     expect(placeRoute("sourceControl.worktreesDirectory")).toEqual({ to: "/settings/worktrees" });
     expect(placeRoute("connections.assistantAlerts")).toEqual({ to: "/settings/alerts" });
