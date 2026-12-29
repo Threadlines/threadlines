@@ -517,6 +517,8 @@ const savedComputersHarness = vi.hoisted(() => {
   const harness = {
     registryById: {} as Record<string, unknown>,
     runtimeById: {} as Record<string, unknown>,
+    /** Computers with no connection at all, so their requests have nowhere to go. */
+    unreachable: new Set<string>(),
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => {
@@ -564,6 +566,7 @@ const savedComputersHarness = vi.hoisted(() => {
     reset: () => {
       harness.registryById = {};
       harness.runtimeById = {};
+      harness.unreachable.clear();
       harness.disconnectByUser.mockClear();
       harness.reconnect.mockClear();
       harness.cancelPending.mockClear();
@@ -748,7 +751,9 @@ vi.mock("../../environments/runtime", () => {
     getPrimaryEnvironmentConnection: () => primaryConnection,
     readBackendEnvironmentConnection: () => primaryConnection,
     readEnvironmentConnection: (environmentId: string) =>
-      projectContextHarness.connections.get(environmentId) ?? primaryConnection,
+      savedComputersHarness.unreachable.has(environmentId)
+        ? null
+        : (projectContextHarness.connections.get(environmentId) ?? primaryConnection),
     readEnvironmentDescriptor: (environmentId: string) => {
       const runtime = savedComputersHarness.runtimeById[environmentId] as
         | { descriptor?: unknown; serverConfig?: { environment?: unknown } | null }
@@ -12729,6 +12734,7 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
       const askOther = vi.fn(() => otherList.promise);
       const saveOther = vi.fn(async () => ({}));
       const changeSaved = held<object>();
+      const signInStatus = vi.fn(() => changeSaved.promise);
       writePrimaryEnvironmentDescriptor({
         environmentId: hereId,
         label: "This device",
@@ -12761,14 +12767,24 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
           setExtensionPluginEnabled: savePlugin ?? (() => changeSaved.promise),
           setExtensionMcpServerEnabled: () => changeSaved.promise,
           saveExtensionMcpServer: () => changeSaved.promise,
+          startExtensionMcpOAuth: async () => ({
+            operationId: "sign-in",
+            terminalCommand: "codex mcp login docs-server",
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          }),
+          getExtensionOperationStatus: signInStatus,
         },
       } as unknown as EnvironmentApi);
-      __setEnvironmentApiOverrideForTests(otherId, {
-        providers: {
-          getExtensions: askOther,
-          saveExtensionMcpServer: saveOther,
-        },
-      } as unknown as EnvironmentApi);
+      const connectOther = () =>
+        __setEnvironmentApiOverrideForTests(otherId, {
+          providers: {
+            getExtensions: askOther,
+            saveExtensionMcpServer: saveOther,
+            installExtensionPlugin: saveOther,
+            createExtensionSkill: saveOther,
+          },
+        } as unknown as EnvironmentApi);
+      connectOther();
       let links = 0;
       function FollowLink() {
         const { history } = useRouter();
@@ -12830,7 +12846,26 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
           await page.getByRole("button", { name: "Return", exact: true }).click();
         },
         otherAnswers: (list = inventoryOf("Windows plugin")) => otherList.settle(list),
+        /** Drops the linked computer long enough for the page to let go of its list, then brings
+         *  it back with `list`. */
+        reconnectOther: async (list: Inventory) => {
+          const notice = page.getByText("Windows PC is not connected.");
+          vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+          onTestFinished(() => void vi.useRealTimers());
+          __resetEnvironmentApiOverridesForTests();
+          savedComputersHarness.unreachable.add(otherId);
+          savedComputersHarness.patchRuntime(otherId, { connectionState: "disconnected" });
+          await expect.element(notice).toBeInTheDocument();
+          await vi.waitFor(() => expect(page.getByText("Windows plugin").query()).toBeNull());
+          askOther.mockResolvedValue(list);
+          savedComputersHarness.unreachable.delete(otherId);
+          connectOther();
+          savedComputersHarness.patchRuntime(otherId, { connectionState: "connected" });
+          await expect.element(notice).not.toBeInTheDocument();
+          await pageTakesAnswer();
+        },
         saveOther,
+        signInStatus,
         changeSaves: async (result: object | Promise<object> = {}) => {
           changeSaved.settle(result);
           await pageTakesAnswer();
@@ -13103,6 +13138,67 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
       await expect.element(page.getByRole("switch", { name: "Enable Local plugin" })).toBeVisible();
     });
 
+    it("keeps an action's result with the computer it ran on", async () => {
+      const { followLink, otherAnswers, pickHere, changeSaves } = await openBesideLink(
+        "last-action",
+        async () => inventoryOf("Shared plugin"),
+      );
+      const dialog = page.getByRole("dialog");
+      const disable = dialog.getByRole("button", { name: "Disable", exact: true });
+      const lastAction = dialog.getByText("Last action");
+      await page.getByText("Shared plugin").click();
+      await disable.click();
+      await expect.element(lastAction).toBeVisible();
+
+      // The other computer has the same plugin, open when the first one answers.
+      await followLink();
+      otherAnswers(inventoryOf("Shared plugin"));
+      await page.getByText("Shared plugin").click();
+      await expect.element(disable).toBeEnabled();
+      expect(lastAction.query()).toBeNull();
+      await changeSaves({ effectiveEnabled: false });
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      expect(lastAction.query()).toBeNull();
+      expect(dialog.getByText("Plugin disabled.").query()).toBeNull();
+
+      await userEvent.keyboard("{Escape}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      await pickHere();
+      await page.getByText("Shared plugin").click();
+      await expect.element(dialog.getByText("Done", { exact: true })).toBeVisible();
+    });
+
+    it("shows nothing of a sign-in whose dialog closed before it ended", async () => {
+      const { changeSaves, signInStatus } = await openBesideLink("sign-in", async () => {
+        const list = inventoryOf("Local plugin", { connections: ["docs-server", "wiki-server"] });
+        const [codex] = list.providers;
+        const mcpServers = codex!.mcpServers.map((server) => ({
+          ...server,
+          status: "Not logged in",
+        }));
+        return { ...list, providers: [{ ...codex!, mcpServers }] };
+      });
+      const dialog = page.getByRole("dialog");
+      await page.getByText("docs-server").click();
+      await dialog.getByRole("button", { name: "Authorize" }).click();
+      await vi.waitFor(() => expect(signInStatus).toHaveBeenCalled(), { timeout: 5_000 });
+      await userEvent.keyboard("{Escape}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      await page.getByText("wiki-server").click();
+      await expect.element(dialog.getByRole("heading", { name: "wiki-server" })).toBeVisible();
+
+      await changeSaves({ status: "running", message: "Waiting for the browser" });
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      expect(dialog.getByText(/Waiting for the browser/).query()).toBeNull();
+
+      // It never learned how the sign-in ended, so it names no result.
+      await userEvent.keyboard("{Escape}");
+      await expect.element(dialog).not.toBeInTheDocument();
+      await page.getByText("docs-server").click();
+      await expect.element(dialog.getByRole("heading", { name: "docs-server" })).toBeVisible();
+      await expect.element(dialog.getByText("Last action")).not.toBeInTheDocument();
+    });
+
     /** Codex, then Antigravity, whose connections can be added and switched on the page. */
     const withAntigravity = (
       codex = inventoryOf("Local plugin"),
@@ -13299,6 +13395,110 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
         expect(saveOther).toHaveBeenCalledWith(expect.objectContaining({ name: "for-windows" }));
       },
     );
+
+    /** The linked computer, with one account per name that can take each form's save. */
+    const withAccounts = (...names: ReadonlyArray<string>) => {
+      const list = inventoryOf("Windows plugin");
+      const codex = list.providers[0]!;
+      return {
+        ...list,
+        providers: [
+          { ...codex, capabilities: { ...codex.capabilities, skillCreate: false } },
+          ...names.map((name) => ({
+            ...codex,
+            instanceId: ProviderInstanceId.make(name.toLowerCase()),
+            driver: ProviderDriverKind.make("antigravity"),
+            displayName: name,
+            capabilities: {
+              ...codex.capabilities,
+              mcpServerManage: true,
+              pluginSourceInstall: true,
+              skillCreate: true,
+            },
+            plugins: [],
+            mcpServers: [],
+          })),
+        ],
+      };
+    };
+    const pickAccount = async (name: string) => {
+      await page.getByRole("dialog").getByRole("combobox").click();
+      await page.getByRole("option", { name }).click();
+    };
+
+    it.each([
+      {
+        run: "drop-connection",
+        form: "a new connection",
+        open: "Add connection",
+        fill: async () => {
+          await page
+            .getByPlaceholder("https://mcp.posthog.com/mcp", { exact: true })
+            .fill("https://api.example.com/mcp");
+          await page.getByPlaceholder("posthog", { exact: true }).fill("private-api");
+        },
+        save: "Add connection",
+        saved: { name: "private-api", url: "https://api.example.com/mcp" },
+      },
+      {
+        run: "drop-source",
+        form: "a plugin from source",
+        open: "Install from source",
+        fill: () => page.getByPlaceholder(/github\.com/).fill("https://github.com/acme/tools"),
+        save: "Install plugin",
+        saved: { source: "https://github.com/acme/tools" },
+      },
+      {
+        run: "drop-skill",
+        form: "a new skill",
+        tab: /Skills/i,
+        open: "New skill",
+        fill: () => page.getByPlaceholder("review-checklist").fill("release-notes"),
+        save: "Create skill",
+        saved: { name: "release-notes" },
+      },
+    ])(
+      "saves $form to the account picked before its computer dropped and came back",
+      async ({ run, tab, open, fill, save, saved }) => {
+        const { followLink, otherAnswers, reconnectOther, saveOther } = await openBesideLink(run);
+        await followLink();
+        otherAnswers(withAccounts("Personal", "Work"));
+        if (tab) await page.getByRole("tab", { name: tab }).click();
+        await page.getByRole("button", { name: open }).click();
+        await pickAccount("Work");
+        await fill();
+
+        await reconnectOther(withAccounts("Personal", "Work"));
+
+        await page.getByRole("dialog").getByRole("button", { name: save }).click();
+        expect(saveOther).toHaveBeenCalledWith(
+          expect.objectContaining({ ...saved, providerInstanceId: "work" }),
+        );
+      },
+    );
+
+    it("asks for an account again when the one picked is gone, keeping what was typed", async () => {
+      const { followLink, otherAnswers, reconnectOther, saveOther } =
+        await openBesideLink("account-gone");
+      await followLink();
+      otherAnswers(withAccounts("Personal", "Work"));
+      const { openForm, name } = connectionForm();
+      await openForm();
+      await pickAccount("Work");
+      await name.fill("private-api");
+
+      await reconnectOther(withAccounts("Personal"));
+
+      const dialog = page.getByRole("dialog");
+      const save = dialog.getByRole("button", { name: "Add connection" });
+      await expect.element(dialog.getByText("Choose an account")).toBeVisible();
+      await expect.element(save).toBeDisabled();
+      await pickAccount("Personal");
+      await save.click();
+      expect(saveOther).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "private-api", providerInstanceId: "personal" }),
+      );
+    });
 
     it("reports a failed connection save even after the user leaves and returns", async () => {
       const { changeSaves } = await openBesideLink("leave-form", async () => withAntigravity());

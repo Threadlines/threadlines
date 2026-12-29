@@ -4410,6 +4410,36 @@ describe("decider continue at reset", () => {
       expect(startOf(events)).toMatchObject({ modelSelection: pick });
     });
 
+    // What Retry sends once the user picks a second account beside the one that failed.
+    const onSecond = {
+      ...send,
+      modelSelection: { ...pick, instanceId: ProviderInstanceId.make("earlier") },
+      trigger: "accountSwitch",
+    } as const;
+    it("goes on with a second account picked after the first failed to start", async () => {
+      const { events } = await run(failed, onSecond, earlierReset);
+
+      // Naming the account the chat is leaving lets Retry repeat this if it doesn't start either.
+      const { modelSelection } = onSecond;
+      expect(startOf(events)).toMatchObject({
+        modelSelection,
+        usageBinding: { sourceInstanceId: modelSelection.instanceId, manualHandoffFrom: primary },
+      });
+    });
+
+    it("refuses that second account at its cap", async () => {
+      const capped = {
+        ...earlierReset,
+        accounts: earlierReset.accounts.map((account) =>
+          account.instanceId === onSecond.modelSelection.instanceId
+            ? { ...account, capPercent: 40 }
+            : account,
+        ),
+      };
+
+      await expect(run(failed, onSecond, capped)).rejects.toThrow("usage cap");
+    });
+
     it("does not reuse a direct handoff after a turn started", async () => {
       await expect(
         run(failed, retryCommand, withoutBackups(90), { ...undelivered, ran: true }),
