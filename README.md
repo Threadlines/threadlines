@@ -83,6 +83,12 @@ Install the latest stable desktop app from the
 [download page](https://www.threadlines.dev/download?ref=readme) or
 [GitHub Releases](https://github.com/Threadlines/threadlines/releases/latest).
 
+On Windows, you can also install it with winget:
+
+```powershell
+winget install Threadlines.Threadlines
+```
+
 Signed Windows and macOS builds and a Linux x64 AppImage are published through
 the desktop release workflow. Linux builds are unsigned; integrity for
 auto-updates is verified through the updater manifest hashes.
