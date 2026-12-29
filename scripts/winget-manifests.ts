@@ -44,8 +44,8 @@ export interface WingetManifestFile {
 /**
  * The uninstall entry the Windows installer registers for `appId`, computed
  * with electron-builder's own UUID code the way its NSIS target does. winget
- * matches an existing install to the package by it, so `winget upgrade` finds
- * installs that came from the website too.
+ * matches an existing install to the package by it, including installs that
+ * came from the website.
  */
 function electronBuilderProductCode(appId: string): string {
   return String(UUID.v5(appId, ELECTRON_BUILDER_NSIS_NAMESPACE));
@@ -77,12 +77,16 @@ export function wingetManifests(release: WingetRelease): ReadonlyArray<WingetMan
     }),
     manifestFile(`${WINGET_PACKAGE_IDENTIFIER}.installer.yaml`, "installer", {
       ...header,
-      // electron-builder's one-click NSIS installer, per user. `--updated`
-      // is how electron-builder tells it an install is an upgrade.
+      // electron-builder's one-click NSIS installer, per user.
       InstallerType: "nullsoft",
       Scope: "user",
-      InstallerSwitches: { Upgrade: "--updated" },
-      UpgradeBehavior: "install",
+      // Threadlines updates itself. Run silently, this installer closes the
+      // open app without asking, which stops its agents, and leaves it closed.
+      // RequireExplicitUpgrade keeps `winget upgrade --all` from trying, but
+      // only for copies winget installed. "deny" also covers copies from the
+      // website, which winget matches by ProductCode.
+      UpgradeBehavior: "deny",
+      RequireExplicitUpgrade: true,
       Protocols: [APP_THREAD_LINK_SCHEMES.latest],
       ProductCode: electronBuilderProductCode(DESKTOP_RELEASE_APP_ID),
       ReleaseDate: release.releaseDate,

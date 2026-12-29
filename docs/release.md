@@ -380,13 +380,17 @@ Setup, once:
 To retry a version, or to check the manifests without opening a pull request,
 run **WinGet** by hand with that version (tick "dry run" for the check).
 
-Until a moderator approves our first pull request, Threadlines isn't in
-winget-pkgs, and every version sent is another "New package" request in a
-queue that takes weeks (about eight in November 2026). So while one is open,
-the workflow skips with a notice instead of opening more, and the oldest
-request keeps our place in line. Updates to a listed package merge within
-hours. The day the first one is approved, run **WinGet** by hand with the
-newest stable version.
+Threadlines has been in winget-pkgs since December 29, 2026, so each version
+goes out as an update, which usually merges within hours. If the listing is ever
+removed, the next version is a "New package" request again, in a queue that takes
+weeks. While one of those is open, the workflow skips with a notice instead of
+opening more. Once it's approved, run **WinGet** by hand with the newest stable
+version.
+
+winget only installs Threadlines. It doesn't upgrade it, because a silent install
+closes the open app without asking, stops its agents, and leaves it closed. The
+manifests set `UpgradeBehavior: deny` and `RequireExplicitUpgrade: true`, and the
+app updates itself instead.
 
 ## Windows Publisher Name
 
