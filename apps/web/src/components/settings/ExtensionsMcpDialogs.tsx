@@ -7,7 +7,7 @@ import type {
   ProviderExtensionProviderInventory,
   ProviderInstanceId,
 } from "@threadlines/contracts";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { Button } from "../ui/button";
 import {
@@ -24,6 +24,7 @@ import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control"
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
+import { ExtensionAccountPicker, useAccountChoice } from "./ExtensionAccountPicker";
 
 type ExtensionProvidersApi = NonNullable<EnvironmentApi["providers"]>;
 
@@ -37,10 +38,6 @@ interface KeyValueDraft {
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HTTP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const MCP_REMOTE_HEADER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
-
-function providerLabel(provider: ProviderExtensionProviderInventory): string {
-  return provider.displayName ?? (provider.driver === "claudeAgent" ? "Claude" : provider.driver);
-}
 
 function isValidHttpUrl(raw: string): boolean {
   const trimmed = raw.trim();
@@ -162,7 +159,8 @@ export function McpServerDialog({
   }) => Promise<void>;
 }) {
   const isEditing = editing !== null;
-  const [providerInstanceId, setProviderInstanceId] = useState("");
+  const choice = useAccountChoice(open, providers);
+  const providerInstanceId = editing ? String(editing.provider.instanceId) : choice.id;
   const [mode, setMode] = useState<ProviderExtensionMcpServerMode>("oauth");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -176,8 +174,6 @@ export function McpServerDialog({
   const [envRows, setEnvRows] = useState<Array<KeyValueDraft>>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const providersRef = useRef(providers);
-  providersRef.current = providers;
 
   useEffect(() => {
     if (!open) return;
@@ -185,7 +181,6 @@ export function McpServerDialog({
     setIsSaving(false);
     if (editing) {
       const cfg = editing.server.config;
-      setProviderInstanceId(String(editing.provider.instanceId));
       setMode(cfg?.mode ?? "http");
       setName(editing.server.name);
       setUrl(cfg?.url ?? "");
@@ -210,7 +205,6 @@ export function McpServerDialog({
         })),
       );
     } else {
-      setProviderInstanceId(String(providersRef.current[0]?.instanceId ?? ""));
       setMode("oauth");
       setName("");
       setUrl("");
@@ -223,20 +217,11 @@ export function McpServerDialog({
     }
   }, [editing, open]);
 
-  useEffect(() => {
-    if (!open || editing) return;
-    setProviderInstanceId((current) => {
-      if (current && providers.some((provider) => String(provider.instanceId) === current)) {
-        return current;
-      }
-      return String(providers[0]?.instanceId ?? "");
-    });
-  }, [editing, open, providers]);
-
   const trimmedName = name.trim();
   const nameValid = SERVER_NAME_PATTERN.test(trimmedName);
   const transportValid = mode === "stdio" ? command.trim().length > 0 : isValidHttpUrl(url);
-  const canSave = nameValid && transportValid && providerInstanceId.length > 0 && !isSaving;
+  const canSave =
+    nameValid && transportValid && (isEditing || choice.account !== null) && !isSaving;
 
   const save = useCallback(async () => {
     if (!canSave) return;
@@ -407,32 +392,9 @@ export function McpServerDialog({
           </DialogHeader>
           <DialogPanel>
             <div className="space-y-3">
-              {!isEditing && providers.length > 1 ? (
-                <label className="block space-y-1">
-                  <span className="text-[11.5px] font-medium text-muted-foreground">Account</span>
-                  <Select
-                    value={providerInstanceId}
-                    onValueChange={(value) => setProviderInstanceId(String(value))}
-                  >
-                    <SelectTrigger className="w-full" aria-label="Account">
-                      <SelectValue>
-                        {providerLabel(
-                          providers.find(
-                            (provider) => String(provider.instanceId) === providerInstanceId,
-                          ) ?? providers[0]!,
-                        )}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup align="start" alignItemWithTrigger={false}>
-                      {providers.map((provider) => (
-                        <SelectItem key={provider.instanceId} value={String(provider.instanceId)}>
-                          {providerLabel(provider)}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                </label>
-              ) : null}
+              {isEditing ? null : (
+                <ExtensionAccountPicker label="Account" providers={providers} choice={choice} />
+              )}
 
               <div className="space-y-1">
                 <span className="block text-[11.5px] font-medium text-muted-foreground">
@@ -609,33 +571,20 @@ export function InstallPluginSourceDialog({
   onInstalled: (providerInstanceId: string) => Promise<void>;
   onFailure: (error: unknown) => void;
 }) {
-  const [providerInstanceId, setProviderInstanceId] = useState("");
+  const choice = useAccountChoice(open, providers);
   const [source, setSource] = useState("");
   const [isInstalling, setIsInstalling] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const providersRef = useRef(providers);
-  providersRef.current = providers;
 
   useEffect(() => {
     if (!open) return;
     setSource("");
     setError(null);
     setIsInstalling(false);
-    setProviderInstanceId(String(providersRef.current[0]?.instanceId ?? ""));
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    setProviderInstanceId((current) => {
-      if (current && providers.some((provider) => String(provider.instanceId) === current)) {
-        return current;
-      }
-      return String(providers[0]?.instanceId ?? "");
-    });
-  }, [open, providers]);
-
   const trimmedSource = source.trim();
-  const canInstall = trimmedSource.length > 0 && providerInstanceId.length > 0 && !isInstalling;
+  const canInstall = trimmedSource.length > 0 && choice.account !== null && !isInstalling;
 
   const install = useCallback(async () => {
     if (!canInstall) return;
@@ -644,7 +593,7 @@ export function InstallPluginSourceDialog({
     try {
       await providersApi().installExtensionPlugin({
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        providerInstanceId: providerInstanceId as ProviderInstanceId,
+        providerInstanceId: choice.id as ProviderInstanceId,
         pluginName: trimmedSource,
         source: trimmedSource,
       });
@@ -653,7 +602,7 @@ export function InstallPluginSourceDialog({
         title: "Plugin installed",
         description: trimmedSource,
       });
-      await onInstalled(providerInstanceId);
+      await onInstalled(choice.id);
       onClose();
     } catch (installError) {
       onFailure(installError);
@@ -663,16 +612,7 @@ export function InstallPluginSourceDialog({
     } finally {
       setIsInstalling(false);
     }
-  }, [
-    canInstall,
-    cwd,
-    onClose,
-    onFailure,
-    onInstalled,
-    providerInstanceId,
-    providersApi,
-    trimmedSource,
-  ]);
+  }, [canInstall, choice.id, cwd, onClose, onFailure, onInstalled, providersApi, trimmedSource]);
 
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
@@ -685,32 +625,7 @@ export function InstallPluginSourceDialog({
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-3">
-            {providers.length > 1 ? (
-              <label className="block space-y-1">
-                <span className="text-[11.5px] font-medium text-muted-foreground">Account</span>
-                <Select
-                  value={providerInstanceId}
-                  onValueChange={(value) => setProviderInstanceId(String(value))}
-                >
-                  <SelectTrigger className="w-full" aria-label="Account">
-                    <SelectValue>
-                      {providerLabel(
-                        providers.find(
-                          (provider) => String(provider.instanceId) === providerInstanceId,
-                        ) ?? providers[0]!,
-                      )}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup align="start" alignItemWithTrigger={false}>
-                    {providers.map((provider) => (
-                      <SelectItem key={provider.instanceId} value={String(provider.instanceId)}>
-                        {providerLabel(provider)}
-                      </SelectItem>
-                    ))}
-                  </SelectPopup>
-                </Select>
-              </label>
-            ) : null}
+            <ExtensionAccountPicker label="Account" providers={providers} choice={choice} />
             <label className="block space-y-1">
               <span className="text-[11.5px] font-medium text-muted-foreground">
                 GitHub URL or folder path

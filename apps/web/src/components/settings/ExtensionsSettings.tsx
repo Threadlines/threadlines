@@ -172,6 +172,7 @@ import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { failureNotice, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { ExtensionAccountPicker, useAccountChoice } from "./ExtensionAccountPicker";
 import { InstallPluginSourceDialog, McpServerDialog } from "./ExtensionsMcpDialogs";
 import {
   SETTINGS_GROUP_ROW_CLASS,
@@ -1247,7 +1248,11 @@ function actionOutputPreview(value: string | null | undefined): string | undefin
   return trimmed.length > 320 ? `${trimmed.slice(0, 317).trimEnd()}...` : trimmed;
 }
 
-function ExtensionActionSummary({ entry }: { entry?: ExtensionActionHistoryEntry | undefined }) {
+function ExtensionActionSummary({
+  entry,
+}: {
+  entry?: ExtensionActionHistoryEntry | null | undefined;
+}) {
   if (!entry) return null;
   const variant =
     entry.status === "success" ? "success" : entry.status === "error" ? "error" : "outline";
@@ -1723,8 +1728,8 @@ function ExtensionDetailDialog({
   machineLabel: string;
   providerThreadId: string;
   onInventoryMutated: (change: ExtensionInventoryChange) => Promise<void>;
-  lastAction?: ExtensionActionHistoryEntry | undefined;
-  onActionHistoryChange: (itemKey: string, entry: ExtensionActionHistoryEntry) => void;
+  lastAction?: ExtensionActionHistoryEntry | null | undefined;
+  onActionHistoryChange: (itemKey: string, entry: ExtensionActionHistoryEntry | null) => void;
 }) {
   const providersApi = useScopedProvidersApi();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -1749,7 +1754,6 @@ function ExtensionDetailDialog({
   const [pluginDetail, setPluginDetail] = useState<PluginDetailState>({ status: "idle" });
   const [pluginDetailAttempt, setPluginDetailAttempt] = useState(0);
   const [skillContents, setSkillContents] = useState<SkillContentsState>({ status: "idle" });
-  const pollRef = useRef(0);
   const busyActionRef = useRef<number | null>(null);
   const nextActionTokenRef = useRef(0);
   const managedClaudePlugin = useMemo(() => findManagedClaudePluginForMcp(item), [item]);
@@ -1777,7 +1781,6 @@ function ExtensionDetailDialog({
     setPluginDetailAttempt(0);
     setSkillContents({ status: "idle" });
     busyActionRef.current = null;
-    pollRef.current += 1;
   }, [item?.kind, item?.id, item?.provider.instanceId]);
 
   // A plugin's component inventory needs a provider round trip, so it loads with the dialog rather
@@ -1872,11 +1875,17 @@ function ExtensionDetailDialog({
   );
 
   const runDialogAction = useCallback(
-    async (label: string, action: () => Promise<string | null | undefined>) => {
+    async (
+      label: string,
+      /** `isShown` turns false once the dialog closes or shows another item. Resolves to null
+       *  when it stopped before the outcome was known, which leaves no result to show. */
+      action: (isShown: () => boolean) => Promise<string | null>,
+    ) => {
       if (busyActionRef.current !== null) return;
       const actionToken = nextActionTokenRef.current + 1;
       nextActionTokenRef.current = actionToken;
       busyActionRef.current = actionToken;
+      const isShown = () => busyActionRef.current === actionToken;
       const itemKey = item ? extensionItemActionKey(item) : null;
       const startedAt = new Date().toISOString();
       const startedMs = performance.now();
@@ -1890,20 +1899,25 @@ function ExtensionDetailDialog({
         });
       }
       try {
-        const output = await action();
-        if (output) setActionOutput(output);
+        const output = await action(isShown);
+        if (output && isShown()) setActionOutput(output);
         if (itemKey) {
-          onActionHistoryChange(itemKey, {
-            label,
-            status: "success",
-            startedAt,
-            durationMs: performance.now() - startedMs,
-            ...(actionOutputPreview(output) ? { output: actionOutputPreview(output) } : {}),
-          });
+          onActionHistoryChange(
+            itemKey,
+            output === null
+              ? null
+              : {
+                  label,
+                  status: "success",
+                  startedAt,
+                  durationMs: performance.now() - startedMs,
+                  ...(actionOutputPreview(output) ? { output: actionOutputPreview(output) } : {}),
+                },
+          );
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : "An error occurred.";
-        setActionOutput(message);
+        if (isShown()) setActionOutput(message);
         if (itemKey) {
           onActionHistoryChange(itemKey, {
             label,
@@ -1920,10 +1934,10 @@ function ExtensionDetailDialog({
           }),
         );
       } finally {
-        if (busyActionRef.current === actionToken) {
+        if (isShown()) {
           busyActionRef.current = null;
+          setBusyAction(null);
         }
-        setBusyAction((current) => (current === label ? null : current));
       }
     },
     [item, onActionHistoryChange],
@@ -1935,7 +1949,7 @@ function ExtensionDetailDialog({
 
   const startMcpOAuth = useCallback(() => {
     if (!item || item.kind !== "mcp") return;
-    void runDialogAction(mcpOAuthActionLabel, async () => {
+    void runDialogAction(mcpOAuthActionLabel, async (isShown) => {
       const providers = providersApi();
       const result = await providers.startExtensionMcpOAuth({
         ...actionBaseInput(item, cwd),
@@ -1948,8 +1962,7 @@ function ExtensionDetailDialog({
       if (openedAuthorizationUrl) {
         await ensureLocalApi().shell.openExternal(openedAuthorizationUrl);
       }
-      const pollId = pollRef.current + 1;
-      pollRef.current = pollId;
+      if (!isShown()) return null;
       setActionOutput(
         openedAuthorizationUrl
           ? `Opened OAuth for ${item.server.name}.\n\nFallback:\n${result.terminalCommand}`
@@ -1957,19 +1970,22 @@ function ExtensionDetailDialog({
       );
 
       const expiresAt = Date.parse(result.expiresAt);
-      while (pollRef.current === pollId && Date.now() < expiresAt + 15_000) {
+      while (Date.now() < expiresAt + 15_000) {
         await wait(1_500);
-        if (pollRef.current !== pollId) return null;
+        if (!isShown()) return null;
         const status = await providers.getExtensionOperationStatus({
           operationId: result.operationId,
         });
+        if (status.status === "running" && !isShown()) return null;
         if (!openedAuthorizationUrl && status.authorizationUrl) {
           openedAuthorizationUrl = status.authorizationUrl;
           await ensureLocalApi().shell.openExternal(openedAuthorizationUrl);
         }
-        setActionOutput(
-          `${status.message ?? status.status}\n\nFallback:\n${result.terminalCommand}`,
-        );
+        if (isShown()) {
+          setActionOutput(
+            `${status.message ?? status.status}\n\nFallback:\n${result.terminalCommand}`,
+          );
+        }
         if (status.status !== "running") {
           if (status.status === "completed") {
             toastManager.add({
@@ -2104,7 +2120,7 @@ function ExtensionDetailDialog({
 
   const removeMcpServer = useCallback(() => {
     if (!item || item.kind !== "mcp") return;
-    void runDialogAction("Remove connection", async () => {
+    void runDialogAction("Remove connection", async (isShown) => {
       const api = providersApi();
       if (!api.removeExtensionMcpServer) {
         throw new Error("This server does not support removing MCP connections.");
@@ -2118,7 +2134,7 @@ function ExtensionDetailDialog({
         serverName: item.server.configuredName ?? item.server.name,
       });
       await onInventoryMutated(inventoryChangeFor(item, true));
-      onClose();
+      if (isShown()) onClose();
       return "Connection removed.";
     });
   }, [cwd, item, onClose, onInventoryMutated, providersApi, runDialogAction]);
@@ -2162,7 +2178,7 @@ function ExtensionDetailDialog({
   const deleteSkill = useCallback(() => {
     if (!item || item.kind !== "skill") return;
     const folder = skillFolderPath(item.skill.path);
-    void runDialogAction("Delete skill", async () => {
+    void runDialogAction("Delete skill", async (isShown) => {
       const confirmed = await ensureLocalApi().dialogs.confirm(
         `Delete ${item.title}? Deletes the folder ${folder} on ${machineLabel}.`,
       );
@@ -2173,7 +2189,7 @@ function ExtensionDetailDialog({
       });
       await onInventoryMutated({ affectsConnections: false });
       // The item this dialog is bound to no longer exists, so there is nothing left to show.
-      onClose();
+      if (isShown()) onClose();
       return "Skill deleted.";
     });
   }, [cwd, item, machineLabel, onClose, onInventoryMutated, providersApi, runDialogAction]);
@@ -5099,9 +5115,9 @@ function NewSkillDialog({
   onFailure: (error: unknown) => void;
 }) {
   const providersApi = useScopedProvidersApi();
+  const choice = useAccountChoice(open, providers);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [providerInstanceId, setProviderInstanceId] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -5111,12 +5127,11 @@ function NewSkillDialog({
     setDescription("");
     setError(null);
     setIsSaving(false);
-    setProviderInstanceId(String(providers[0]?.instanceId ?? ""));
-  }, [open, providers]);
+  }, [open]);
 
   const trimmedName = name.trim();
   const nameIsValid = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(trimmedName) && trimmedName.length <= 64;
-  const canSave = nameIsValid && providerInstanceId.length > 0 && !isSaving;
+  const canSave = nameIsValid && choice.account !== null && !isSaving;
 
   const save = useCallback(async () => {
     if (!canSave) return;
@@ -5125,7 +5140,7 @@ function NewSkillDialog({
     try {
       const result = await providersApi().createExtensionSkill({
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        providerInstanceId: providerInstanceId as ProviderInstanceId,
+        providerInstanceId: choice.id as ProviderInstanceId,
         name: trimmedName,
         ...(description.trim() ? { description: description.trim() } : {}),
       });
@@ -5145,12 +5160,12 @@ function NewSkillDialog({
     }
   }, [
     canSave,
+    choice.id,
     cwd,
     description,
     onClose,
     onCreated,
     onFailure,
-    providerInstanceId,
     providersApi,
     trimmedName,
   ]);
@@ -5167,32 +5182,7 @@ function NewSkillDialog({
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
-            {providers.length > 1 ? (
-              <label className="block space-y-1">
-                <span className="text-[11.5px] font-medium text-muted-foreground">Provider</span>
-                <Select
-                  value={providerInstanceId}
-                  onValueChange={(value) => setProviderInstanceId(String(value))}
-                >
-                  <SelectTrigger className="w-full" aria-label="Provider">
-                    <SelectValue>
-                      {providerTitle(
-                        providers.find(
-                          (provider) => String(provider.instanceId) === providerInstanceId,
-                        ) ?? providers[0]!,
-                      )}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup align="start" alignItemWithTrigger={false}>
-                    {providers.map((provider) => (
-                      <SelectItem key={provider.instanceId} value={String(provider.instanceId)}>
-                        {providerTitle(provider)}
-                      </SelectItem>
-                    ))}
-                  </SelectPopup>
-                </Select>
-              </label>
-            ) : null}
+            <ExtensionAccountPicker label="Provider" providers={providers} choice={choice} />
             <label className="block space-y-1">
               <span className="text-[11.5px] font-medium text-muted-foreground">Name</span>
               <Input
@@ -5673,7 +5663,7 @@ export function ExtensionsSettingsPanel() {
     readonly afterGeneratedAt?: string | undefined;
   } | null>(null);
   const [actionHistoryByItem, setActionHistoryByItem] = useState<
-    Record<string, ExtensionActionHistoryEntry>
+    Record<string, ExtensionActionHistoryEntry | null>
   >({});
   const [isLoading, setIsLoading] = useState(false);
   // The request key of the last load this panel applied, as opposed to one read from the cache.
@@ -6054,15 +6044,15 @@ export function ExtensionsSettingsPanel() {
   });
   const isInitialInventoryLoading =
     (scopeIsReachable && !hasInventory && error === null) || (providerCoverageMissing && isLoading);
-  const selectedItemActionKey = selectedItem ? extensionItemActionKey(selectedItem) : null;
-  const selectedItemLastAction = selectedItemActionKey
-    ? actionHistoryByItem[selectedItemActionKey]
+  // Computers and projects can hold the same item, and each keeps its own results.
+  const selectedItemLastAction = selectedItem
+    ? actionHistoryByItem[`${scopeKey}:${extensionItemActionKey(selectedItem)}`]
     : undefined;
   const recordItemActionHistory = useCallback(
-    (itemKey: string, entry: ExtensionActionHistoryEntry) => {
-      setActionHistoryByItem((current) => ({ ...current, [itemKey]: entry }));
+    (itemKey: string, entry: ExtensionActionHistoryEntry | null) => {
+      setActionHistoryByItem((current) => ({ ...current, [`${scopeKey}:${itemKey}`]: entry }));
     },
-    [],
+    [scopeKey],
   );
   // Prefer a one-provider reload. A skill change can then keep the connections already on screen.
   const refreshAfterMutation = useCallback(

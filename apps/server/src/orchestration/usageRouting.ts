@@ -1247,12 +1247,21 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       ...(thread.modelSelection.instanceId !== picked ? { savesPick: true as const } : {}),
     };
   }
+  // Going on with another provider is the user's pick too. Retry repeats it until a turn starts.
+  const leftFrom =
+    handoffFrom ??
+    (thread &&
+    manualChoice &&
+    changedBinding &&
+    !sharedHistoryBetween(snapshot.providers, bound, selection.instanceId)
+      ? bound
+      : null);
   const unchangedFor = (instanceId: ProviderInstanceId, pickedInstanceId?: ProviderInstanceId) => ({
     modelSelection: { ...selection, instanceId },
     switched: false,
     binding: {
       ...usageBinding(snapshot.providers, instanceId, instanceId),
-      ...(handoffFrom ? { manualHandoffFrom: handoffFrom } : {}),
+      ...(leftFrom ? { manualHandoffFrom: leftFrom } : {}),
       ...(pickedInstanceId ? { pickedInstanceId } : {}),
     },
   });

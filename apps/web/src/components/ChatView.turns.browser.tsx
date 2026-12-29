@@ -2190,6 +2190,97 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  const secondClaude = { ...pickedClaude, instanceId: ProviderInstanceId.make("claude-home") };
+
+  /** The last message went to one of two Claude accounts, which never started. */
+  const mountFailedSwitchToClaude = (
+    overrides: Partial<TestFixture["snapshot"]["threads"][number]> = {},
+  ) =>
+    mountHandoffChat(
+      null,
+      {
+        status: "error",
+        lastError: "Can't reach the API server (ENOTFOUND)",
+        lastErrorAt: NOW_ISO,
+      },
+      {
+        configureFixture(next) {
+          withHandoffAccounts(next);
+          // Two Claude accounts share history. The chat's own is still on Codex.
+          const [codex, claude] = next.serverConfig.providers;
+          const team = { ...claude!, continuation: { groupKey: "claude" } };
+          next.serverConfig = {
+            ...next.serverConfig,
+            providers: [
+              { ...codex!, continuation: { groupKey: "codex" } },
+              team,
+              { ...team, instanceId: secondClaude.instanceId, displayName: "Claude Home" },
+            ],
+          };
+          const thread = next.snapshot.threads[0]!;
+          next.snapshot = {
+            ...next.snapshot,
+            threads: [{ ...thread, messages: attempts(pickedClaude, null).messages, ...overrides }],
+          };
+        },
+      },
+    );
+
+  it("retries on the second account picked after a switch to the first one failed to start", async () => {
+    const mounted = await mountFailedSwitchToClaude();
+    try {
+      await pickModel("Opus", /Claude Home/);
+      await confirmClaudeHandoff();
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await vi.waitFor(() =>
+        expect(handoffStarts()[0]).toMatchObject({
+          trigger: "accountSwitch",
+          modelSelection: secondClaude,
+        }),
+      );
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("says so instead of retrying on the first account when a goal keeps Retry from moving", async () => {
+    const mounted = await mountFailedSwitchToClaude({ goal: { ...retryGoal, status: "active" } });
+    try {
+      await pickModel("Opus", /Claude Home/);
+      await confirmClaudeHandoff();
+      await page
+        .getByRole("button", { name: /^Retry/ })
+        .first()
+        .click();
+
+      await expect
+        .element(page.getByText(/Retry can't move this chat to Claude Home/))
+        .toBeVisible();
+      expect(handoffStarts()).toHaveLength(0);
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("asks for a new pick if that second account is turned off before Retry", async () => {
+    const mounted = await mountFailedSwitchToClaude();
+    try {
+      await pickModel("Opus", /Claude Home/);
+      await confirmClaudeHandoff();
+      await disableAccount(secondClaude.instanceId);
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await expect.element(page.getByText(/That account is off or missing/)).toBeVisible();
+      expect(handoffStarts()).toHaveLength(0);
+      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   /** The server takes the Stop at once. The turn ends later, with its session. */
   const pressStop = async (threadId: ThreadId) => {
     await page.getByRole("button", { name: "Stop generation" }).click();

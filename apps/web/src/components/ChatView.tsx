@@ -8805,8 +8805,24 @@ export default function ChatView(props: ChatViewProps) {
     const retryingReport = activeThread.queuedFollowUps?.some((queued) => queued.putBack);
     setTurnRetryDispatchingThreadId(threadId);
     try {
+      // The composer can show a fallback if the user disabled the pick in Settings.
+      // Retry must not go to the account the message was sent to instead.
+      const pickedAccount =
+        retryAccount ??
+        (canPickRetryAccount && !retryingReport && shown && shown.instanceId !== sent.instanceId
+          ? composerActiveModelSelection
+          : null);
+      if (
+        pickedAccount &&
+        (selectedProviderEntry?.instanceId !== pickedAccount.instanceId ||
+          !selectedProviderEntry.enabled)
+      ) {
+        throw new Error("That account is off or missing. Pick an available account to retry.");
+      }
       // The failed message can't go again as it was to another agent, or to another
       // model on another account. The work goes on there, as it does after a limit.
+      // So it does when a switch never started: the chat's history is still on the
+      // agent it was leaving, and an account beside the one that failed has none of it.
       if (
         shown &&
         retryAccount === null &&
@@ -8819,9 +8835,12 @@ export default function ChatView(props: ChatViewProps) {
         const statusOf = (id: ProviderInstanceId) =>
           providerStatuses.find((status) => status.instanceId === id);
         const target = statusOf(shown.instanceId);
+        const boundInstanceId = ownSessionInstanceId ?? activeThread.modelSelection.instanceId;
         if (
           target &&
-          (shown.model !== sent.model || !sharesUsageHistory(statusOf(sent.instanceId), target))
+          (shown.model !== sent.model ||
+            !sharesUsageHistory(statusOf(sent.instanceId), target) ||
+            !sharesUsageHistory(statusOf(boundInstanceId), target))
         ) {
           await continueAfterLimit(
             shown,
@@ -8830,13 +8849,18 @@ export default function ChatView(props: ChatViewProps) {
           return;
         }
       }
-      // The composer can show a fallback if the user disabled the pick in Settings.
+      // Retry can't move a chat with an active goal, for one. Repeating the message where it
+      // was sent would ignore the switch the user just confirmed.
       if (
-        retryAccount &&
-        (selectedProviderEntry?.instanceId !== retryAccount.instanceId ||
-          !selectedProviderEntry.enabled)
+        !retryingReport &&
+        shown &&
+        shown.instanceId !== sent.instanceId &&
+        handoff?.threadKey === activeThreadKey &&
+        handoff?.to.instanceId === shown.instanceId
       ) {
-        throw new Error("That account is off or missing. Pick an available account to retry.");
+        throw new Error(
+          `Retry can't move this chat to ${selectedProviderEntry?.displayName ?? "that agent"}. Send a new message to go on there.`,
+        );
       }
       // An older server could ignore the pick and retry on the wrong account, or refuse it.
       if (
@@ -8903,6 +8927,7 @@ export default function ChatView(props: ChatViewProps) {
     environmentId,
     failedTurnMessageId,
     isRetiredGrokThreadLocked,
+    ownSessionInstanceId,
     providerStatuses,
     selectedProviderEntry,
   ]);

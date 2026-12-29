@@ -72,6 +72,10 @@ confirm the switch if asked, then send your message. The new provider gets a rec
 **Switch accounts automatically** and your backup list is empty. The account's caps
 still apply. If the chat changes or you reload it, pick the provider again before sending.
 
+If the new provider fails to start, **Retry** tries the same account again. To use another
+account instead, pick it, confirm, and press **Retry**. In a chat with an active or
+usage-limited goal, send a new message instead.
+
 If you pick a provider during a turn and the switch needs a direct send, the message
 box keeps your draft and your choice. Press Send again when the turn ends. Steering
 would reach the agent already working, and a queued message cannot carry this switch.
