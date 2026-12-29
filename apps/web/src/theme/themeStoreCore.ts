@@ -590,9 +590,9 @@ export function createThemeStoreCore(env: ThemeStoreEnv): ThemeStoreCore {
     for (const listener of listeners) listener();
   };
 
-  const readStoredRaw = (): string | null => {
+  const readStoredRaw = (key: string = THEME_STORAGE_KEY): string | null => {
     try {
-      return env.storage?.getItem(THEME_STORAGE_KEY) ?? null;
+      return env.storage?.getItem(key) ?? null;
     } catch {
       return null;
     }
@@ -600,6 +600,7 @@ export function createThemeStoreCore(env: ThemeStoreEnv): ThemeStoreCore {
   // The stored choice as this window last saw it, so a write this window
   // could not make (a full storage) is never mistaken for another window's.
   let lastSeenRaw = readStoredRaw();
+  let lastSeenPair = readStoredRaw(THEME_SYSTEM_PAIR_STORAGE_KEY);
 
   const writeStorage = (key: string, value: string | null) => {
     try {
@@ -609,6 +610,7 @@ export function createThemeStoreCore(env: ThemeStoreEnv): ThemeStoreCore {
       // A full or refused storage keeps the choice for this window only.
     }
     if (key === THEME_STORAGE_KEY) lastSeenRaw = readStoredRaw();
+    if (key === THEME_SYSTEM_PAIR_STORAGE_KEY) lastSeenPair = readStoredRaw(key);
   };
 
   const markKept = (hash: string | null) => {
@@ -995,6 +997,7 @@ export function createThemeStoreCore(env: ThemeStoreEnv): ThemeStoreCore {
     hasKeptTheme: (hash) => readKeptThemeHashes(env.storage).includes(hash),
     handleStorageChange: (key) => {
       if (key === THEME_SYSTEM_PAIR_STORAGE_KEY || key === null) {
+        lastSeenPair = readStoredRaw(THEME_SYSTEM_PAIR_STORAGE_KEY);
         const pair = readSystemPair(env.storage);
         const same =
           pair === null || state.systemPair === null
@@ -1031,6 +1034,10 @@ export function createThemeStoreCore(env: ThemeStoreEnv): ThemeStoreCore {
       followPlan(plan, sequence);
     },
     adoptStoredChoiceIfChanged: () => {
+      // Another window can reset the remembered pair without changing the active theme.
+      if (readStoredRaw(THEME_SYSTEM_PAIR_STORAGE_KEY) !== lastSeenPair) {
+        api.handleStorageChange(THEME_SYSTEM_PAIR_STORAGE_KEY);
+      }
       if (readStoredRaw() !== lastSeenRaw) api.handleStorageChange(THEME_STORAGE_KEY);
     },
     rememberSystemPair: (pair) => {

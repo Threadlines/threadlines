@@ -20,6 +20,7 @@ import {
   checkEdits,
   composeServerPatch,
   describeEditValue,
+  themeActionValue,
 } from "./settingsEdits.ts";
 
 /** Every value a control takes at its edges: both switch states, every choice, the range ends and off. */
@@ -39,6 +40,10 @@ const valuesOf = (control: EditControl): ReadonlyArray<EditValue> => {
       ];
     case "theme":
       return ["system", "dark", "Aurora"];
+    case "themePair":
+    case "themeDelete":
+      // These have no scalar inputs. Each needs resolved targets.
+      return [];
   }
 };
 
@@ -61,6 +66,30 @@ const editable = APP_PLACES.flatMap((place) =>
 );
 
 describe("agents' settings changes", () => {
+  const pair = {
+    kind: "pair",
+    light: { kind: "starter", id: "meadow" },
+    dark: { kind: "builtin", id: "dark" },
+  } as const;
+  const pick = {
+    place: "appearance.systemThemes",
+    value: themeActionValue(pair),
+    themeAction: pair,
+  };
+  const reversed = { ...pair, light: pair.dark, dark: pair.light };
+
+  it.each(
+    [
+      [pick, { place: "appearance.sameEverywhere", value: true }],
+      [{ ...pick, place: "appearance.theme" }],
+      [{ ...pick, value: "Different themes" }],
+      [{ ...pick, value: themeActionValue(reversed), themeAction: reversed }],
+      [{ place: "appearance.themes", value: "Dusk" }],
+    ].map((changes) => ({ changes })),
+  )("refuses mixed or unbound theme requests: $changes", ({ changes }) => {
+    expect(checkEdits(changes)).toHaveProperty("refused");
+  });
+
   it("never lets agents change what widens their reach", () => {
     expect(editable.length).toBeGreaterThan(0);
     for (const place of APP_PLACES) {

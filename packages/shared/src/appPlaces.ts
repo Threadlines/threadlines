@@ -169,6 +169,8 @@ export type EditControl =
        */
       readonly kind: "theme";
     }
+  | { readonly kind: "themePair" }
+  | { readonly kind: "themeDelete" }
   | {
       /**
        * A model this computer offers, as "<instanceId>/<model>": which ones
@@ -863,7 +865,16 @@ const SECTIONS = [
     about:
       "Every theme this device can wear: your own, the starters and the built-in ones, with Glass and Motion for their art.",
     scope: "device",
-    keywords: ["dark mode", "light mode", "gallery", "custom theme"],
+    keywords: [
+      "dark mode",
+      "light mode",
+      "gallery",
+      "custom theme",
+      "delete saved theme",
+      "remove theme",
+    ],
+    edit: { lands: "device", control: { kind: "themeDelete" }, store: "theme" },
+    editName: "Delete saved theme",
   },
   // Keybindings
   {
@@ -1524,6 +1535,7 @@ const ROWS = [
       "appearance",
     ],
     scope: "device",
+    edit: { lands: "device", control: { kind: "themePair" }, store: "theme" },
   },
   {
     id: "appearance.sameEverywhere",

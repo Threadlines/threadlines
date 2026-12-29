@@ -271,6 +271,10 @@ function modelChoiceBlock(places: ReadonlyArray<AppPlace>, values: GuideValues):
 /** Who may change a place: an agent through `settings_change`, or only the user. */
 function changeWords(place: AppPlace): string | null {
   if ("edit" in place && place.edit !== undefined) {
+    const control = place.edit.control;
+    if (control.kind === "themePair" || control.kind === "themeDelete") {
+      return `When explicitly asked, call ${SETTINGS_CHANGE_TOOL_NAME} with place "${place.id}", value ${describeEditControl(control)}. Wait for the user's answer before requesting another card.`;
+    }
     const where =
       place.edit.lands !== "device"
         ? ""
@@ -330,9 +334,11 @@ function stateWords(state: GuideState, values: GuideValues): string | null {
 /** One place, as a line of the answer: where it is (linked), what it does, its value. */
 function placeLine(place: AppPlace, values: GuideValues): string {
   const scope = "scope" in place ? place.scope : "computer";
+  // The device owns its choice, but the saved library is shared across computers.
+  const sharedLibrary = "edit" in place && place.edit?.control.kind === "themeDelete";
   const facts = [
     "appliesWhen" in place && place.appliesWhen === "desktop" ? "Desktop app only." : null,
-    scope === "device"
+    scope === "device" && !sharedLibrary
       ? "Set on each device; you can't see its value."
       : scope === "desktop"
         ? "Set in each computer's desktop app; you can't see its value."

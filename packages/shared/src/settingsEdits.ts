@@ -5,7 +5,15 @@
  * `settings_change` tool, the computer answering a card and the app making
  * its device changes all use these, so they agree on what a change means.
  */
-import type { ClientSettingsPatch, ServerSettingsPatch } from "@threadlines/contracts";
+import type {
+  ClientSettingsPatch,
+  ServerSettingsPatch,
+  SettingsThemeAction,
+  SettingsThemeEntry,
+  SettingsThemeSide,
+  ThemeBase,
+  ThemeEntry,
+} from "@threadlines/contracts";
 import * as Duration from "effect/Duration";
 
 import {
@@ -21,6 +29,7 @@ import {
   placeMarkdownLink,
   placePathLabel,
 } from "./appPlaces.ts";
+import { STARTER_SUMMARIES } from "./themes/starterSummaries.ts";
 
 /** The most changes one card holds. */
 export const MAX_SETTINGS_CHANGES = 8;
@@ -28,6 +37,7 @@ export const MAX_SETTINGS_CHANGES = 8;
 export interface SettingsChangeInput {
   readonly place: string;
   readonly value: EditValue;
+  readonly themeAction?: SettingsThemeAction | undefined;
 }
 
 /** A change that passed `checkEdits`: a place agents may change, with a value its row takes. */
@@ -40,6 +50,7 @@ export interface CheckedEdit {
    */
   readonly asked: string;
   readonly value: EditValue;
+  readonly themeAction?: SettingsThemeAction | undefined;
   readonly edit: AppPlaceEdit;
 }
 
@@ -63,13 +74,59 @@ export function placeEdit(place: PlaceId): AppPlaceEdit | null {
   return placeById(place).edit ?? null;
 }
 
+/** A duplicate has its own id. A rename, restore or replacement has a new revision. */
+export function themeEntryMatches(expected: SettingsThemeEntry, actual: ThemeEntry): boolean {
+  return (
+    !actual.deleted &&
+    actual.entryId === expected.entryId &&
+    actual.revision === expected.revision &&
+    actual.revisedBy === expected.revisedBy &&
+    actual.name === expected.name &&
+    actual.hash === expected.hash
+  );
+}
+
+function sideName(side: SettingsThemeSide): string {
+  if (side.kind === "library") return side.name;
+  if (side.kind === "builtin") return THEME_LABELS[side.id];
+  return STARTER_SUMMARIES.find((starter) => starter.id === side.id)?.name ?? side.id;
+}
+
+/** The readable value on the request and in its result, never used to look up the target. */
+export function themeActionValue(action: SettingsThemeAction): string {
+  return action.kind === "delete"
+    ? action.theme.name
+    : `${sideName(action.light)} (light) and ${sideName(action.dark)} (dark)`;
+}
+
+function fitsMode(side: SettingsThemeSide, mode: ThemeBase): boolean {
+  if (side.kind === "library") return side.base === mode;
+  if (side.kind === "builtin") return side.id === mode;
+  return STARTER_SUMMARIES.some((starter) => starter.id === side.id && starter.base === mode);
+}
+
 /**
  * Whether `value` is one the control takes: a boolean, an offered choice, a
  * whole number in range, or a model's name. Whether this computer offers that
  * model is for the tool to check (modelChoices.ts).
  */
-export function editValueFits(control: EditControl, value: unknown): value is EditValue {
+export function editValueFits(
+  control: EditControl,
+  value: unknown,
+  action?: SettingsThemeAction,
+): value is EditValue {
+  if (action !== undefined) {
+    if (value !== themeActionValue(action)) return false;
+    return action.kind === "delete"
+      ? control.kind === "themeDelete"
+      : control.kind === "themePair" &&
+          fitsMode(action.light, "light") &&
+          fitsMode(action.dark, "dark");
+  }
   switch (control.kind) {
+    case "themeDelete":
+    case "themePair":
+      return false;
     case "switch":
       return typeof value === "boolean";
     case "choice":
@@ -93,6 +150,10 @@ export function editValueFits(control: EditControl, value: unknown): value is Ed
 /** What a control takes, said for an agent. */
 export function describeEditControl(control: EditControl): string {
   switch (control.kind) {
+    case "themePair":
+      return '{"light":"Meadow","dark":"Aurora"} with one light and one dark theme, alone on a card. This switches to System';
+    case "themeDelete":
+      return '{"deleteSavedTheme":"name"} alone on a separate Delete card. Removes one saved theme from the library across computers';
     case "switch":
       return "true (on) or false (off)";
     case "choice":
@@ -166,7 +227,7 @@ export function checkEdits(
       };
     }
     seen.add(place);
-    if (!editValueFits(spec.edit.control, change.value)) {
+    if (!editValueFits(spec.edit.control, change.value, change.themeAction)) {
       return {
         refused: {
           reason: "bad_value",
@@ -174,7 +235,21 @@ export function checkEdits(
         },
       };
     }
-    edits.push({ place, asked, value: change.value, edit: spec.edit });
+    if (change.themeAction !== undefined && changes.length !== 1) {
+      return {
+        refused: {
+          reason: "count",
+          detail: `Ask for ${placePathLabel(place)} on its own card. Wait for the answer before asking for another change.`,
+        },
+      };
+    }
+    edits.push({
+      place,
+      asked,
+      value: change.value,
+      edit: spec.edit,
+      ...(change.themeAction !== undefined ? { themeAction: change.themeAction } : {}),
+    });
   }
   // Alerts need a phone or browser and these rows the desktop app: no one app can accept both.
   const alert = edits.find(({ edit }) => "store" in edit && edit.store === "alerts");
@@ -205,6 +280,7 @@ export function describeEditValue(place: PlaceId, value: EditValue): string {
     return String(value);
   }
   const control = spec.edit?.control;
+  if (control?.kind === "themeDelete" || control?.kind === "themePair") return value;
   if (control?.kind === "theme") {
     return (THEME_LABELS as Readonly<Record<string, string>>)[value] ?? value;
   }

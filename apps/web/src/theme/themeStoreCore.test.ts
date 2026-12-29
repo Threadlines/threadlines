@@ -528,6 +528,19 @@ describe("theme store", () => {
       }
     });
 
+    it("sees another window forget a pair before its storage event arrives", () => {
+      const { env, storage } = makeEnv({});
+      const store = createThemeStoreCore(env);
+      store.rememberSystemPair(pair);
+      const original = store.getState().committed;
+      storage.removeItem(THEME_SYSTEM_PAIR_STORAGE_KEY);
+
+      store.adoptStoredChoiceIfChanged();
+
+      expect(store.getState().systemPair).toBeNull();
+      expect(store.getState().committed).toBe(original);
+    });
+
     it("remembers the pair when another theme is picked, until it is forgotten", () => {
       const { env, storage } = makeEnv({});
       const store = createThemeStoreCore(env);

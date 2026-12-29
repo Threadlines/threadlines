@@ -2386,6 +2386,9 @@ function resolveWsRpc(body: NormalizedWsRpcRequestBody): unknown {
     return customResult;
   }
   const tag = body._tag;
+  if (tag === WS_METHODS.settingsChangeReportDevice) {
+    return null;
+  }
   // Accept commands by default, the way a connected server does. Optimistic UI
   // rolls back on a rejected dispatch, so without this every action that goes
   // through the orchestration command path silently snaps back.

@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
 import { PagePreviewBrowserError } from "../pages/preview/headlessChrome.ts";
@@ -22,7 +23,11 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import type { DownloadFetch } from "../provider/managedRuntime/VerifiedDownload.ts";
 import { ThemeLibrary, ThemeLibraryLive } from "./ThemeLibrary.ts";
-import { ThemeLibraryRepositoryLive } from "./ThemeLibraryRepository.ts";
+import {
+  ThemeLibraryRepository,
+  ThemeLibraryRepositoryError,
+  ThemeLibraryRepositoryLive,
+} from "./ThemeLibraryRepository.ts";
 import { makeThemeWorkshop, ThemeWorkshop } from "./ThemeWorkshop.ts";
 
 const aurora: ThemeManifest = {
@@ -179,7 +184,7 @@ const asked: Array<string> = [];
 /** What the library counted, as PostHog would get it. */
 const recorded: Array<{ event: string; properties: unknown }> = [];
 const TestLayer = ThemeLibraryLive.pipe(
-  Layer.provide(ThemeLibraryRepositoryLive),
+  Layer.provideMerge(ThemeLibraryRepositoryLive),
   Layer.provide(
     Layer.succeed(AnalyticsService, {
       record: (event, properties) => Effect.sync(() => recorded.push({ event, properties })),
@@ -210,6 +215,71 @@ const failure = <A>(effect: Effect.Effect<A, ThemeError>) =>
   );
 
 it.layer(TestLayer)("ThemeLibrary", (it) => {
+  // The shared library also tests fetching the original Dunes content when missing.
+  const morning = { ...dunes, colors: { ...dunes.colors, accent: "#663300" } };
+  it.effect("rejects a deletion approved before a rename even if the old name is restored", () =>
+    Effect.gen(function* () {
+      const library = yield* ThemeLibrary;
+      const saved = yield* library.save({ manifest: morning, name: "Morning" });
+      yield* library.rename({ entryId: saved.entryId, name: "Sunrise" });
+      const current = yield* library.rename({ entryId: saved.entryId, name: saved.name });
+
+      const reason = yield* failure(
+        library.delete({ entryId: saved.entryId }, { ...saved, kind: "library" }),
+      );
+
+      assert.match(reason, /changed/);
+      assert.deepStrictEqual(
+        (yield* library.snapshot).entries.find((entry) => entry.entryId === saved.entryId),
+        current,
+      );
+    }),
+  );
+
+  it.effect("leaves the theme intact if the deletion summary cannot be read", () =>
+    Effect.gen(function* () {
+      const library = yield* ThemeLibrary;
+      const repo = yield* ThemeLibraryRepository;
+      const saved = yield* library.save({ manifest: morning, name: "Daybreak" });
+      const read = vi
+        .spyOn(repo, "getSummary")
+        .mockReturnValueOnce(
+          Effect.fail(
+            new ThemeLibraryRepositoryError({ operation: "getSummary", cause: "unavailable" }),
+          ),
+        );
+      try {
+        yield* failure(library.delete({ entryId: saved.entryId }, { ...saved, kind: "library" }));
+
+        assert.deepStrictEqual(
+          (yield* library.snapshot).entries.find((entry) => entry.entryId === saved.entryId),
+          saved,
+        );
+      } finally {
+        read.mockRestore();
+      }
+    }),
+  );
+
+  it.effect("deletes only the confirmed copy even with identical content and names", () =>
+    Effect.gen(function* () {
+      const library = yield* ThemeLibrary;
+      const saved = yield* library.save({ manifest: morning, name: "First light" });
+      const copy = yield* library.save({ manifest: morning, name: saved.name });
+
+      const deleted = yield* library.delete(
+        { entryId: saved.entryId },
+        { ...saved, kind: "library" },
+      );
+
+      assert.isTrue(deleted.deleted);
+      assert.deepStrictEqual(
+        (yield* library.snapshot).entries.find((entry) => entry.entryId === copy.entryId),
+        copy,
+      );
+    }),
+  );
+
   it.effect("gives an entry a later version of its theme, keeping its id and name", () =>
     Effect.gen(function* () {
       const library = yield* ThemeLibrary;

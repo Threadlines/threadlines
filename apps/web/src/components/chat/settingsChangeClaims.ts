@@ -42,6 +42,7 @@ import {
   settingsChangeNothingNotice,
   settingsChangeResultNotice,
 } from "./settingsChangeCard.logic";
+import { applyReviewedTheme, currentThemeProblem, type ThemeReview } from "./settingsThemeAction";
 
 type ComputerEnding = "changed" | "failed" | "uncertain";
 
@@ -52,6 +53,7 @@ interface SettingsChangeClaim {
   readonly deviceLabel: string;
   /** The device changes, checked with this app's catalog when Change was pressed. */
   readonly deviceEdits: ReadonlyArray<CheckedEdit>;
+  readonly themeReview: ThemeReview | null;
   /** The card's lines as they read then, for the notice. */
   readonly lines: ReadonlyArray<SettingsChangeLine>;
   /** Open until it wins (its device changes are made) or loses (nothing to make). */
@@ -63,6 +65,12 @@ const claims = new Map<string, SettingsChangeClaim>();
 
 const claimKey = (threadRef: ScopedThreadRef, requestId: SettingsChangeRequestId) =>
   `${scopedThreadKey(threadRef)}\u0000${requestId}`;
+
+/** A remounted card must show the same choices its outstanding claim will check. */
+export function pendingThemeReview(threadRef: ScopedThreadRef, requestId: SettingsChangeRequestId) {
+  const claim = claims.get(claimKey(threadRef, requestId));
+  return claim?.state === "open" ? claim.themeReview : null;
+}
 
 const isComputerEnding = (status: string): status is ComputerEnding =>
   status === "changed" || status === "failed" || status === "uncertain";
@@ -90,6 +98,7 @@ function failureDetail(error: unknown): string {
  */
 async function makeDeviceChanges(
   edits: ReadonlyArray<CheckedEdit>,
+  themeReview: ThemeReview | null,
 ): Promise<SettingsChangeDeviceReport> {
   const applied: string[] = [];
   const failed: Array<{ place: string; detail: string }> = [];
@@ -107,11 +116,15 @@ async function makeDeviceChanges(
     if (!(edit.lands === "device" && "store" in edit)) continue;
     try {
       if (edit.store === "theme") {
-        const tile =
-          typeof value === "string" ? themeTileByName(value, currentLibraryThemes()) : null;
-        if (tile === null) throw new Error(`there's no theme called "${String(value)}" here`);
-        // A theme new to this device starts its trial: the user keeps it on the bar.
-        await switchToTheme(tile);
+        if (themeReview) {
+          await applyReviewedTheme(themeReview);
+        } else {
+          const tile =
+            typeof value === "string" ? themeTileByName(value, currentLibraryThemes()) : null;
+          if (tile === null) throw new Error(`there's no theme called "${String(value)}" here`);
+          // A theme new to this device starts its trial: the user keeps it on the bar.
+          await switchToTheme(tile);
+        }
       } else {
         // Another window may have turned them off since Change was pressed.
         const alerts = usePushAlertsStore.getState();
@@ -163,10 +176,23 @@ async function finishWonClaim(
   if (claim.state !== "open") return;
   claim.state = "won";
   claim.stopWatching();
+  // A live settlement can outrun the answer, including its makeDeviceChanges flag.
+  // Neither route can apply a pair or a deletion fallback on an uncertain result.
+  const { themeReview } = claim;
+  const canApply = makeDevice && (themeReview === null || computer.ending === "changed");
   const device =
-    makeDevice && claim.deviceEdits.length > 0 ? await makeDeviceChanges(claim.deviceEdits) : null;
+    canApply && claim.deviceEdits.length > 0
+      ? await makeDeviceChanges(claim.deviceEdits, themeReview)
+      : null;
   if (device !== null) void reportDeviceChanges(claim, device);
-  showNotice(settingsChangeResultNotice({ lines: claim.lines, computer, device }));
+  showNotice(
+    settingsChangeResultNotice({
+      lines: claim.lines,
+      computer,
+      device,
+      themeAction: themeReview?.action,
+    }),
+  );
 }
 
 /** Read through a call: an await in between may have settled it. */
@@ -218,6 +244,7 @@ function claimFor(input: {
   readonly requestId: SettingsChangeRequestId;
   readonly deviceLabel: string;
   readonly deviceEdits: ReadonlyArray<CheckedEdit>;
+  readonly themeReview: ThemeReview | null;
   readonly lines: ReadonlyArray<SettingsChangeLine>;
 }): SettingsChangeClaim {
   const key = claimKey(input.threadRef, input.requestId);
@@ -229,6 +256,7 @@ function claimFor(input: {
     claimId: randomUUID(),
     deviceLabel: input.deviceLabel,
     deviceEdits: input.deviceEdits,
+    themeReview: input.themeReview,
     lines: input.lines,
     state: "open",
     stopWatching: () => undefined,
@@ -265,6 +293,7 @@ export async function answerSettingsChange(input: {
   readonly deviceLabel: string;
   /** Change only: the device changes, checked with this app's catalog. */
   readonly deviceEdits: ReadonlyArray<CheckedEdit>;
+  readonly themeReview: ThemeReview | null;
   readonly lines: ReadonlyArray<SettingsChangeLine>;
 }): Promise<void> {
   const connection = readEnvironmentConnection(input.threadRef.environmentId);
@@ -288,6 +317,15 @@ export async function answerSettingsChange(input: {
     }
     return;
   }
+  // Keep a retry on its original preview, but don't register a claim we won't send.
+  const review = pendingThemeReview(input.threadRef, input.requestId) ?? input.themeReview;
+  if (review) {
+    const problem = currentThemeProblem(review);
+    if (problem) {
+      showNotice({ type: "warning", title: "Check this theme", description: problem });
+      return;
+    }
+  }
   const claim = claimFor(input);
   if (claim.state !== "open") return;
   try {
@@ -295,7 +333,13 @@ export async function answerSettingsChange(input: {
       threadId: input.threadRef.threadId,
       requestId: input.requestId,
       allow: true,
-      claim: { claimId: claim.claimId, deviceLabel: claim.deviceLabel },
+      claim: {
+        claimId: claim.claimId,
+        deviceLabel: claim.deviceLabel,
+        ...(review?.action.kind === "delete"
+          ? { deleteThemeEntryId: review.action.theme.entryId }
+          : {}),
+      },
     });
     applyAnswer(claim, answer);
   } catch (error) {

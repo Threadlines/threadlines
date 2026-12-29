@@ -31,7 +31,13 @@ const nowIs = (changes: ReadonlyArray<SettingsChangeItem>) =>
   changes.map((change) => `${nameOf(change)} is now ${valueOf(change)}`).join("; ");
 
 const asked = (changes: ReadonlyArray<SettingsChangeItem>) =>
-  changes.map((change) => `${nameOf(change)} to ${valueOf(change)}`).join(", ");
+  changes
+    .map((change) =>
+      change.themeAction?.kind === "delete"
+        ? `delete saved theme “${change.themeAction.theme.name}”`
+        : `${nameOf(change)} to ${valueOf(change)}`,
+    )
+    .join(", ");
 
 /** The device part, once the claim won: as the app reported it, or unconfirmed. */
 function devicePart(request: OrchestrationSettingsChangeRequest): string | undefined {
@@ -39,10 +45,15 @@ function devicePart(request: OrchestrationSettingsChangeRequest): string | undef
   if (changes.length === 0) return undefined;
   const where = request.claim?.deviceLabel ?? "the device they answered from";
   const report = request.device;
-  if (report === undefined) {
+  if (report === undefined || (report.applied.length === 0 && report.failed.length === 0)) {
     return `Their app on ${where} didn't confirm the change there (${asked(changes)}).`;
   }
-  const applied = changes.filter((change) => report.applied.includes(change.place));
+  // A conflicting report can't establish success for that setting.
+  const applied = changes.filter(
+    (change) =>
+      report.applied.includes(change.place) &&
+      !report.failed.some((failure) => failure.place === change.place),
+  );
   return [
     applied.length > 0 ? `On ${where}: ${nowIs(applied)}.` : undefined,
     ...report.failed.map((failure) => {
@@ -58,8 +69,19 @@ function devicePart(request: OrchestrationSettingsChangeRequest): string | undef
 export function settingsChangeNote(request: OrchestrationSettingsChangeRequest): string | null {
   const computer = request.changes.filter((change) => !landsOnDevice(change));
   const detail = request.detail !== undefined ? ` ${request.detail}` : "";
+  const action = request.changes[0]?.themeAction;
   switch (request.status) {
     case "changed": {
+      // The library deletion is final even if the answering app closes before reporting its fallback.
+      if (action?.kind === "delete") {
+        const failure = request.device?.failed[0];
+        const local = failure
+          ? ` The app couldn't update its local theme selection. ${failure.detail}`
+          : request.device?.applied.length
+            ? ""
+            : " The app didn't confirm its local theme selection.";
+        return `The user approved deleting “${action.theme.name}” from the shared theme library. It was deleted.${local}`;
+      }
       const parts = [
         "The user accepted your settings change.",
         computer.length > 0 ? `On this computer: ${nowIs(computer)}.` : undefined,
@@ -69,6 +91,21 @@ export function settingsChangeNote(request: OrchestrationSettingsChangeRequest):
     }
     case "failed":
     case "uncertain": {
+      // Neither ending authorizes the app to apply the pair or a deletion fallback.
+      if (action) {
+        const outcome =
+          request.status === "failed"
+            ? "the change failed"
+            : "Threadlines couldn't confirm the outcome";
+        // A generic Change claim doesn't establish approval to delete this theme.
+        if (
+          action.kind === "delete" &&
+          request.claim?.deleteThemeEntryId !== action.theme.entryId
+        ) {
+          return `Threadlines received no matching Delete confirmation for “${action.theme.name}”, and ${outcome}.${detail}`;
+        }
+        return `The user approved your request (${asked(request.changes)}), but ${outcome}.${detail}`;
+      }
       const parts = [
         computer.length > 0
           ? `The user accepted your settings change, but on this computer it didn't all go through.${detail}`

@@ -5,10 +5,13 @@ import {
   type ServerSettings,
   type ServerSettingsError,
   SettingsChangeRequestId,
+  type ThemeEntrySummary,
+  ThemeError,
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
 import { settingsChangeStateOn } from "@threadlines/shared/settingsChangeState";
+import { themeActionValue } from "@threadlines/shared/settingsEdits";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -19,7 +22,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ServerSettingsService, type ServerSettingsShape } from "../serverSettings.ts";
-import { make } from "./AgentSettingsChanges.ts";
+import { type AgentSettingsChangesReads, make } from "./AgentSettingsChanges.ts";
+import { settingsChangeNote } from "./settingsChangeNotes.ts";
 
 const THREAD = ThreadId.make("thread-settings");
 const REQUEST = SettingsChangeRequestId.make("request-1");
@@ -66,6 +70,7 @@ function run<A, E>(
     service: Effect.Success<ReturnType<typeof make>>,
     state: () => ReadonlyArray<OrchestrationSettingsChangeRequest>,
   ) => Effect.Effect<A, E, ServerSettingsService>,
+  themes?: AgentSettingsChangesReads["themes"],
 ) {
   let state = requests;
   const engine = Layer.mock(OrchestrationEngineService)({
@@ -109,6 +114,7 @@ function run<A, E>(
   });
   const program = Effect.gen(function* () {
     const service = yield* make({
+      ...(themes ? { themes } : {}),
       providers: Effect.succeed(PROVIDERS),
       request: (_threadId, requestId) =>
         Effect.sync(() => state.find((entry) => entry.requestId === requestId)),
@@ -126,6 +132,220 @@ function run<A, E>(
 }
 
 const claim = { claimId: "claim-a", deviceLabel: "iPhone" };
+
+const dusk = {
+  kind: "library",
+  entryId: "saved-dusk",
+  hash: "a".repeat(64),
+  name: "Dusk",
+  revision: 4,
+  revisedBy: "desk",
+  base: "dark",
+} as const;
+const saved: ThemeEntrySummary = {
+  ...dusk,
+  deleted: false,
+  createdAt: AT,
+  updatedAt: AT,
+  backdropMode: null,
+  background: "#111111",
+  foreground: "#eeeeee",
+  accent: "#99aaff",
+  thumbnail: null,
+};
+const deletion = waiting([
+  {
+    place: "appearance.themes",
+    value: dusk.name,
+    themeAction: { kind: "delete", theme: dusk },
+  },
+]);
+const confirmDelete = { ...claim, deleteThemeEntryId: dusk.entryId };
+const accept = { threadId: THREAD, requestId: REQUEST, allow: true, claim: confirmDelete };
+const pairAction = {
+  kind: "pair",
+  light: { kind: "builtin", id: "light" },
+  dark: dusk,
+} as const;
+const pairPlace = "appearance.systemThemes";
+const pair = waiting([
+  { place: pairPlace, value: themeActionValue(pairAction), themeAction: pairAction },
+]);
+
+/** The library may have changed between the request and the user's approval. */
+const approvePair = (entry: ThemeEntrySummary) =>
+  run(
+    [pair],
+    ServerSettingsService.layerTest(),
+    (service) => service.respond({ ...accept, claim }),
+    {
+      snapshot: Effect.succeed({ entries: [entry] }),
+      delete: () => Effect.die("A pair must never delete a theme"),
+    },
+  );
+
+describe("theme approval cards", () => {
+  it("a retry returns the result without deleting again", async () => {
+    const removed: string[] = [];
+    const answer = await run(
+      [deletion],
+      ServerSettingsService.layerTest(),
+      (service, state) =>
+        Effect.gen(function* () {
+          yield* service.respond(accept);
+          const retry = yield* service.respond(accept);
+          return { retry, note: settingsChangeNote(state()[0]!) };
+        }),
+      {
+        snapshot: Effect.succeed({ entries: [saved] }),
+        delete: (input, expected) =>
+          Effect.sync(() => {
+            expect(expected).toEqual(dusk);
+            removed.push(input.entryId);
+            return { ...saved, deleted: true };
+          }),
+      },
+    );
+    expect(removed).toEqual([dusk.entryId]);
+    expect(answer.retry.outcome).toBe("changed");
+    expect(answer.note).toContain("It was deleted");
+  });
+
+  it.each([claim, { ...claim, deleteThemeEntryId: "another" }])(
+    "refuses a generic Change or confirmation for another theme (%j)",
+    async (other) => {
+      const result = await run([deletion], ServerSettingsService.layerTest(), (service) =>
+        service.respond({ ...accept, claim: other }),
+      );
+      expect(result).toMatchObject({
+        outcome: "failed",
+        makeDeviceChanges: false,
+        detail: expect.stringContaining("confirmation"),
+      });
+    },
+  );
+
+  it("settles a refused library deletion without applying a device fallback", async () => {
+    const detail = "The saved copy changed.";
+    const answer = await run(
+      [deletion],
+      ServerSettingsService.layerTest(),
+      (service, state) =>
+        Effect.gen(function* () {
+          const result = yield* service.respond(accept);
+          return { result, request: state()[0] };
+        }),
+      {
+        snapshot: Effect.succeed({ entries: [saved] }),
+        delete: () => Effect.fail(new ThemeError({ detail })),
+      },
+    );
+
+    expect(answer.result).toMatchObject({ outcome: "failed", detail, makeDeviceChanges: false });
+    expect(answer.request).toMatchObject({ status: "failed", detail });
+  });
+
+  it("doesn't replay a library deletion after an interrupted claim", async () => {
+    const result = await run(
+      [{ ...deletion, status: "claimed", claim: confirmDelete }],
+      ServerSettingsService.layerTest(),
+      (service) => service.respond(accept),
+    );
+    expect(result).toMatchObject({ outcome: "uncertain", makeDeviceChanges: false });
+  });
+
+  it("lets the claiming app apply both sides when the saved theme still matches", async () => {
+    const result = await approvePair(saved);
+
+    expect(result).toEqual({ outcome: "changed", makeDeviceChanges: true });
+  });
+
+  it("refuses both sides when a saved side changed before approval", async () => {
+    const result = await approvePair({ ...saved, revisedBy: "phone" });
+
+    expect(result).toMatchObject({
+      outcome: "failed",
+      makeDeviceChanges: false,
+      detail: expect.stringContaining("changed"),
+    });
+  });
+});
+
+describe("theme approval notes", () => {
+  it.each([claim, { ...claim, deleteThemeEntryId: "another" }])(
+    "reports failure without claiming approval when Delete lacks confirmation (%j)",
+    (other) => {
+      const note = settingsChangeNote({ ...deletion, status: "failed", claim: other });
+
+      expect(note).toContain("no matching Delete confirmation");
+      expect(note).toContain(dusk.name);
+      expect(note).toContain("the change failed");
+      expect(note).not.toContain("approved");
+    },
+  );
+
+  // The outcome must be explicit even when the server supplies no explanation.
+  it.each([
+    { request: { ...pair, claim }, status: "failed", expected: "the change failed" },
+    {
+      request: { ...deletion, claim: confirmDelete },
+      status: "failed",
+      expected: "the change failed",
+    },
+    {
+      request: { ...deletion, claim: confirmDelete },
+      status: "uncertain",
+      expected: "couldn't confirm the outcome",
+    },
+  ] as const)("reports an approved but $status action (%#)", ({ request, status, expected }) => {
+    const note = settingsChangeNote({ ...request, status });
+
+    expect(note).toContain("The user approved");
+    expect(note).toContain(expected);
+    expect(note).toContain(dusk.name);
+  });
+
+  it("reports a System pair only after the device applies it", () => {
+    const device = { applied: [pairPlace], failed: [] };
+    const note = settingsChangeNote({ ...pair, status: "changed", claim, device });
+
+    expect(note).toContain("is now Light (light) and Dusk (dark)");
+  });
+
+  it("reports the device failure even if the pair is also listed as applied", () => {
+    const device = {
+      applied: [pairPlace],
+      failed: [{ place: pairPlace, detail: "The saved copy changed." }],
+    };
+    const note = settingsChangeNote({ ...pair, status: "changed", claim, device });
+
+    expect(note).toContain("The saved copy changed.");
+    expect(note).not.toContain("is now");
+  });
+
+  it("leaves the pair unconfirmed when the device report is empty", () => {
+    const device = { applied: [], failed: [] };
+    const note = settingsChangeNote({ ...pair, status: "changed", claim, device });
+
+    expect(note).toContain("didn't confirm the change");
+  });
+
+  it("separates a completed library deletion from a failed local fallback", () => {
+    const device = {
+      applied: [],
+      failed: [{ place: "appearance.themes", detail: "Couldn't switch themes." }],
+    };
+    const note = settingsChangeNote({
+      ...deletion,
+      status: "changed",
+      claim: confirmDelete,
+      device,
+    });
+
+    expect(note).toContain("It was deleted.");
+    expect(note).toContain("Couldn't switch themes.");
+  });
+});
 
 describe("answering an agent's settings change", () => {
   it("Change claims it, writes the computer's changes once and says the app makes the device ones", async () => {

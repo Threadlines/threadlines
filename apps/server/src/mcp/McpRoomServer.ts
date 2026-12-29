@@ -703,14 +703,12 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
       readThread,
       settings: settings.readStored.pipe(Effect.orElseSucceed(() => undefined)),
       providers: providers.getProviders,
-      themeNames: Option.isSome(themeLibrary)
+      themeEntries: Option.isSome(themeLibrary)
         ? themeLibrary.value.snapshot.pipe(
-            Effect.map(({ entries }) =>
-              entries.filter((entry) => !entry.deleted).map((entry) => entry.name),
-            ),
-            Effect.orElseSucceed(() => []),
+            Effect.map(({ entries }) => entries),
+            Effect.orElseSucceed(() => undefined),
           )
-        : Effect.succeed([]),
+        : Effect.succeed(undefined),
     });
     const secretRequests = yield* AgentSecretRequests;
     const secretRequest = makeSecretRequestToolHandler({

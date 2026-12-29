@@ -17,6 +17,7 @@ import {
   type SettingsChangeReportDeviceInput,
   type SettingsChangeRequestId,
   type SettingsChangeRespondInput,
+  type SettingsThemeAction,
   type ThreadId,
 } from "@threadlines/contracts";
 import { type PlaceId, placePathLabel } from "@threadlines/shared/appPlaces";
@@ -25,6 +26,7 @@ import {
   checkEdits,
   composeServerPatch,
   describeEditValue,
+  themeEntryMatches,
 } from "@threadlines/shared/settingsEdits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -40,6 +42,7 @@ import { OrchestrationEngineService } from "../orchestration/Services/Orchestrat
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { ThemeLibrary, type ThemeLibraryShape } from "../themes/ThemeLibrary.ts";
 import { modelChangesProblem } from "./modelChoices.ts";
 
 export interface AgentSettingsChangesShape {
@@ -60,6 +63,7 @@ export class AgentSettingsChanges extends Context.Service<
 
 /** How the service finds requests: the live thread's, and every claimed one at startup. */
 export interface AgentSettingsChangesReads {
+  readonly themes?: Pick<ThemeLibraryShape, "snapshot" | "delete">;
   readonly request: (
     threadId: ThreadId,
     requestId: SettingsChangeRequestId,
@@ -102,7 +106,12 @@ export function answerFor(
     case "failed":
     case "uncertain":
       return mine
-        ? { outcome: request.status, ...detail, makeDeviceChanges: true }
+        ? {
+            outcome: request.status,
+            ...detail,
+            makeDeviceChanges:
+              request.status === "changed" || !request.changes.some((item) => item.themeAction),
+          }
         : {
             outcome: "already_answered",
             detail: `It was already answered on ${request.claim?.deviceLabel ?? "another device"}.`,
@@ -134,8 +143,37 @@ export function answerFor(
 }
 
 /** The request's changes, checked as this build sees them. */
-const checkedEditsOf = (request: OrchestrationSettingsChangeRequest) =>
-  checkEdits(request.changes.map((change) => ({ place: change.place, value: change.value })));
+const checkedEditsOf = (request: OrchestrationSettingsChangeRequest) => checkEdits(request.changes);
+
+/** Recheck the saved copies before the app applies a pair. Only a confirmed deletion writes here. */
+function answerThemeAction(
+  action: SettingsThemeAction,
+  themes: AgentSettingsChangesReads["themes"],
+  deleteThemeEntryId: string | undefined,
+) {
+  return Effect.gen(function* () {
+    if (action.kind === "delete") {
+      if (deleteThemeEntryId !== action.theme.entryId)
+        return "Delete needs confirmation for this saved theme.";
+      if (!themes) return "The theme library is unavailable.";
+      const result = yield* themes
+        .delete({ entryId: action.theme.entryId }, action.theme)
+        .pipe(Effect.result);
+      return Result.isFailure(result) ? result.failure.detail : null;
+    }
+    const saved = [action.light, action.dark].filter((side) => side.kind === "library");
+    if (saved.length === 0) return null;
+    if (!themes) return "The theme library is unavailable.";
+    const snapshot = yield* themes.snapshot.pipe(Effect.result);
+    if (Result.isFailure(snapshot)) return snapshot.failure.detail;
+    const current = saved.every((side) =>
+      snapshot.success.entries.some(
+        (entry) => entry.base === side.base && themeEntryMatches(side, entry),
+      ),
+    );
+    return current ? null : "A saved theme changed. Ask for a new request.";
+  });
+}
 
 /** The computer's changes that are not as asked now, said as the row shows them. */
 function notAsAsked(edits: ReadonlyArray<CheckedEdit>, stored: ServerSettings) {
@@ -197,6 +235,13 @@ export const make = (reads: AgentSettingsChangesReads) =>
      */
     const settleFromStored = (threadId: ThreadId, request: OrchestrationSettingsChangeRequest) =>
       Effect.gen(function* () {
+        // A restart cannot establish whether a library write landed. Never repeat it.
+        if (request.changes.some((item) => item.themeAction)) {
+          const detail =
+            "Threadlines restarted during this request. Check your themes before asking again.";
+          yield* settle(threadId, request, "uncertain", detail);
+          return { outcome: "uncertain" as const, detail, makeDeviceChanges: false };
+        }
         const checked = checkedEditsOf(request);
         const stored = yield* settings.readStored.pipe(Effect.option);
         if ("refused" in checked || stored._tag === "None") {
@@ -224,7 +269,23 @@ export const make = (reads: AgentSettingsChangesReads) =>
         if ("refused" in checked) {
           const detail = `This computer's Threadlines can't make it: ${checked.refused.detail}`;
           yield* settle(threadId, request, "failed", detail);
-          return { outcome: "failed" as const, detail, makeDeviceChanges: true };
+          return {
+            outcome: "failed" as const,
+            detail,
+            makeDeviceChanges: !request.changes.some((item) => item.themeAction),
+          };
+        }
+        const action = checked.edits[0]?.themeAction;
+        if (action) {
+          const problem = yield* answerThemeAction(
+            action,
+            reads.themes,
+            request.claim?.deleteThemeEntryId,
+          );
+          if (problem !== null) {
+            yield* settle(threadId, request, "failed", problem);
+            return { outcome: "failed" as const, detail: problem, makeDeviceChanges: false };
+          }
         }
         const computer = checked.edits.filter((edit) => edit.edit.lands === "computer");
         if (computer.length === 0) {
@@ -379,7 +440,9 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const snapshots = yield* ProjectionSnapshotQuery;
     const registry = yield* ProviderRegistry;
+    const themes = yield* ThemeLibrary;
     return yield* make({
+      themes,
       providers: registry.getProviders,
       request: (threadId, requestId) =>
         snapshots.getThreadDetailById(threadId).pipe(
