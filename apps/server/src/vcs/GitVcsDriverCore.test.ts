@@ -1394,6 +1394,7 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           yield* git(olderLive, ["push", "-u", "origin", "feature/older-live"]);
 
           let firstDeadWorktree = "";
+          const deadBranches: string[] = [];
           for (let index = 1; index <= 28; index += 1) {
             const branch = `merged/dead-${String(index).padStart(2, "0")}`;
             const wtDir = pathService.join(
@@ -1402,12 +1403,12 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
             );
             if (index === 1) firstDeadWorktree = wtDir;
             yield* git(cwd, ["worktree", "add", "--no-checkout", "-b", branch, wtDir]);
-            yield* git(cwd, ["config", `branch.${branch}.remote`, "origin"]);
-            yield* git(cwd, ["config", `branch.${branch}.merge`, `refs/heads/${branch}`]);
-            // Create the stale local remote-tracking ref so `@{upstream}` resolves
-            // just like a branch pushed earlier and later deleted on the remote.
-            yield* git(cwd, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
+            deadBranches.push(branch);
           }
+          // Push them, then delete them on the remote itself, so the stale local
+          // remote-tracking refs stay and `@{upstream}` still resolves.
+          yield* git(cwd, ["push", "-u", "origin", ...deadBranches]);
+          yield* git(remote, ["branch", "-D", ...deadBranches]);
 
           // Ensure liveSibling has a strictly newer HEAD mtime than the dead worktrees.
           yield* Effect.promise(() => sleepRealTime(20));
@@ -1517,18 +1518,15 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           yield* git(cwd, ["push", "-u", "origin", initialBranch]);
 
           const worktrees: string[] = [cwd];
-          const pushSpecs: string[] = [];
+          const branches: string[] = [];
           for (let index = 1; index <= 29; index += 1) {
             const branch = `active/wt-${String(index).padStart(2, "0")}`;
             const wtDir = pathService.join(worktreeParent, `wt-${String(index).padStart(2, "0")}`);
             yield* git(cwd, ["worktree", "add", "--no-checkout", "-b", branch, wtDir]);
-            yield* git(cwd, ["config", `branch.${branch}.remote`, "origin"]);
-            yield* git(cwd, ["config", `branch.${branch}.merge`, `refs/heads/${branch}`]);
-            yield* git(cwd, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
-            pushSpecs.push(`HEAD:${branch}`);
+            branches.push(branch);
             worktrees.push(wtDir);
           }
-          yield* git(cwd, ["push", "origin", ...pushSpecs]);
+          yield* git(cwd, ["push", "-u", "origin", ...branches]);
 
           let fetches = 0;
           let lsRemotes = 0;
@@ -1637,6 +1635,8 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           assert.equal(fetches - fetchesBeforeSharedUnicode, 1);
           assert.equal(lsRemotes - lsRemotesBeforeUnicode, 1);
         }),
+      // Over a minute on Windows even with the machine to itself.
+      240_000,
     );
 
     it.effect("force-refreshes remote refs even while the background fetch cache is warm", () =>
