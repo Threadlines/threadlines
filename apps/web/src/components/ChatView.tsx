@@ -7927,6 +7927,10 @@ export default function ChatView(props: ChatViewProps) {
     );
     if (restored.length > 0) {
       addComposerDraftAttachments(target, restored);
+      // The composer that normally saves the files may have unmounted while they loaded.
+      void import("../composerDraftAttachmentSave").then(({ saveComposerDraftAttachments }) =>
+        saveComposerDraftAttachments(target),
+      );
     }
     if (failedCount > 0) {
       toastManager.add(
