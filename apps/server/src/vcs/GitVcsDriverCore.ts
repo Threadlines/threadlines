@@ -4250,7 +4250,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         continue;
       }
       trackedPathspecs.push(file.path);
-      if (file.originalPath) {
+      // An edit after a staged rename only belongs to the new path.
+      if (
+        file.originalPath &&
+        (file.worktreeStatus === "renamed" ||
+          (discardScope === "all" && file.indexStatus === "renamed"))
+      ) {
         trackedPathspecs.push(file.originalPath);
       }
     }
@@ -4363,7 +4368,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const file = changedFilesByPath.get(filePath);
         if (!file) continue;
         pathspecs.add(file.path);
-        if (file.originalPath) {
+        if (file.worktreeStatus === "renamed" && file.originalPath) {
           pathspecs.add(file.originalPath);
         }
       }
@@ -4422,7 +4427,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const file = changedFilesByPath.get(filePath);
       if (!file) continue;
       pathspecs.add(file.path);
-      if (file.originalPath) {
+      if (file.indexStatus === "renamed" && file.originalPath) {
         pathspecs.add(file.originalPath);
       }
     }

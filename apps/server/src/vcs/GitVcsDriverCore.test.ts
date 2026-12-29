@@ -2710,6 +2710,53 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("handles edits after a staged rename without staging a replacement", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const selection = { cwd, filePaths: ["notes.md"] };
+        yield* git(cwd, ["mv", "README.md", "notes.md"]);
+
+        yield* writeTextFile(cwd, "notes.md", "# test\none\n");
+        yield* driver.stageChanges(selection);
+        yield* writeTextFile(cwd, "notes.md", "# test\ntwo\n");
+        yield* driver.discardChanges({ ...selection, scope: "unstaged" });
+        assert.equal(yield* git(cwd, ["diff"]), "");
+        assert.equal(yield* git(cwd, ["show", ":notes.md"]), "# test\none");
+
+        yield* writeTextFile(cwd, "README.md", "unrelated\n");
+        yield* writeTextFile(cwd, "notes.md", "# test\nkeep\n");
+        yield* driver.stageChanges(selection);
+        assert.equal(yield* git(cwd, ["show", ":notes.md"]), "# test\nkeep");
+        assert.equal(yield* git(cwd, ["ls-files", "README.md"]), "");
+
+        yield* driver.unstageChanges(selection);
+        assert.equal(yield* git(cwd, ["diff", "--cached", "--name-only"]), "");
+        assert.include(yield* git(cwd, ["diff", "README.md"]), "+unrelated");
+      }),
+    );
+
+    it.effect("leaves the source of a copy alone when discarding and unstaging the copy", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(cwd, ["config", "status.renames", "copies"]);
+        yield* writeTextFile(cwd, "copy.md", "# test\n");
+        yield* writeTextFile(cwd, "README.md", "staged\n");
+        yield* git(cwd, ["add", "."]);
+        yield* writeTextFile(cwd, "README.md", "draft\n");
+        yield* writeTextFile(cwd, "copy.md", "edit\n");
+        assert.include(yield* git(cwd, ["status", "--porcelain"]), "CM README.md -> copy.md");
+        const selection = { cwd, filePaths: ["copy.md"] };
+        yield* driver.discardChanges({ ...selection, scope: "unstaged" });
+        yield* driver.unstageChanges(selection);
+        assert.equal(yield* git(cwd, ["show", ":README.md"]), "staged");
+        assert.include(yield* git(cwd, ["diff"]), "+draft");
+      }),
+    );
+
     it.effect("uses existing staged changes when preparing a whole-tree commit context", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
