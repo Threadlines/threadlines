@@ -2680,6 +2680,66 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       }));
     }),
 
+    unstageRevertedPaths: Effect.fn("GitVcsDriver.checkpoints.unstageRevertedPaths")(
+      function* (input) {
+        const operation = "GitVcsDriver.checkpoints.unstageRevertedPaths";
+        const cwd = yield* resolveWorktreeToplevel(input.cwd);
+        /** What is staged compared with HEAD or `revision`, or null if Git can't tell. */
+        const stagedChanges = (revision: string | null, paths: ReadonlyArray<string>) =>
+          execute({
+            operation,
+            cwd,
+            args: [
+              "diff",
+              "--cached",
+              "--raw",
+              "--no-abbrev",
+              "--no-renames",
+              "--no-ext-diff",
+              "-z",
+              ...(revision ? [revision] : []),
+              "--",
+              ...paths.map(literalPathspec),
+            ],
+            allowNonZeroExit: true,
+            maxOutputBytes: CHECKPOINT_ENTRIES_MAX_OUTPUT_BYTES,
+          }).pipe(
+            Effect.map((diff) =>
+              diff.exitCode === 0 && !diff.stdoutTruncated
+                ? new Map(parseDiffTreeEntries(diff.stdout).map((entry) => [entry.path, entry]))
+                : null,
+            ),
+          );
+
+        const staged = yield* stagedChanges(null, []);
+        const created = new Set(input.created);
+        const candidates = [...new Set(input.turns.flatMap(({ paths }) => paths))].filter((path) =>
+          staged?.has(path),
+        );
+        for (const chunk of chunkPathsByByteBudget(candidates, GIT_PATH_ARGS_MAX_BYTES)) {
+          // A path staged as it was before the turns isn't theirs.
+          const changed = yield* stagedChanges(input.before, chunk);
+          if (changed === null) continue;
+          const theirs = new Set(
+            chunk.filter((path) => created.has(path) && changed.get(path)?.fromOid === null),
+          );
+          for (const { revision, paths } of input.turns) {
+            const unknown = paths.filter((path) => changed.has(path) && !theirs.has(path));
+            if (unknown.length === 0) continue;
+            const different = yield* stagedChanges(revision, unknown);
+            for (const path of unknown) if (different?.has(path) === false) theirs.add(path);
+          }
+          if (theirs.size === 0) continue;
+          yield* execute({
+            operation,
+            cwd,
+            args: ["reset", "--quiet", "--", ...[...theirs].map(literalPathspec)],
+            allowNonZeroExit: true,
+          });
+        }
+      },
+    ),
+
     restoreCheckpointPaths: Effect.fn("GitVcsDriver.checkpoints.restoreCheckpointPaths")(
       function* (input) {
         const operation = "GitVcsDriver.checkpoints.restoreCheckpointPaths";
@@ -2697,7 +2757,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               "--source",
               input.checkpointCommit,
               "--worktree",
-              "--staged",
               "--",
               ...chunk.map(literalPathspec),
             ],
@@ -2733,21 +2792,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 }),
             ),
           );
-        }
-
-        // Mirror whole-checkout restore semantics: the index ends up matching
-        // HEAD for the touched paths, leaving the revert as unstaged changes.
-        const headExists = yield* hasHeadCommit(toplevel);
-        if (headExists) {
-          const touchedPaths = [...input.restorePaths, ...input.deletePaths];
-          for (const chunk of chunkPathsByByteBudget(touchedPaths, GIT_PATH_ARGS_MAX_BYTES)) {
-            yield* execute({
-              operation,
-              cwd: toplevel,
-              args: ["reset", "--quiet", "--", ...chunk.map(literalPathspec)],
-              allowNonZeroExit: true,
-            });
-          }
         }
       },
     ),
@@ -2803,6 +2847,15 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           return true;
         }
 
+        // A staged version that is also on disk is no separate draft, and may
+        // hold the lines being undone.
+        const stagedIsOnDisk = yield* execute({
+          operation,
+          cwd: toplevel,
+          args: ["diff", "--quiet", "--no-ext-diff", "--", literalPathspec(input.path)],
+          allowNonZeroExit: true,
+        }).pipe(Effect.map(({ exitCode }) => exitCode === 0));
+
         const mode = yield* fileSystem.stat(absolutePath).pipe(
           Effect.map((info) => info.mode & 0o777),
           Effect.orElseSucceed(() => undefined),
@@ -2826,9 +2879,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           ),
         );
 
-        // Mirror whole-checkout restore semantics for the touched path.
-        const headExists = yield* hasHeadCommit(toplevel);
-        if (headExists) {
+        if (stagedIsOnDisk) {
           yield* execute({
             operation,
             cwd: toplevel,
@@ -2836,7 +2887,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             allowNonZeroExit: true,
           });
         }
-
         return true;
       },
     ),

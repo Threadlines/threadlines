@@ -20,6 +20,7 @@ import type {
   VcsReadRevisionFileInput,
   VcsRevisionFile,
   VcsStagedCheckpoint,
+  VcsUnstageRevertedPathsInput,
 } from "../../vcs/VcsDriver.ts";
 import { CheckpointRef } from "@threadlines/contracts";
 
@@ -315,6 +316,14 @@ export interface CheckpointStoreShape {
   readonly hashWorktreePaths: (
     input: HashWorktreePathsInput,
   ) => Effect.Effect<ReadonlyArray<WorktreePathState>, CheckpointStoreError>;
+
+  /**
+   * Unstage files the undone turns created, and versions those turns left in the
+   * index. Any other staged version stays: it may be the user's only copy.
+   */
+  readonly unstageRevertedPaths: (
+    input: VcsUnstageRevertedPathsInput,
+  ) => Effect.Effect<void, CheckpointStoreError>;
 
   /**
    * Restore only the given paths to a checkpoint's state, leaving all other
