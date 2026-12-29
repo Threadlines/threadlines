@@ -1,0 +1,176 @@
+---
+/**
+ * The game the guide's prompts made, playable in the page. It's a picture until someone presses
+ * Play, then the finished version runs in a frame. Without JavaScript, Play opens it on its own.
+ */
+import Icon from "./Icon.astro";
+import { gamesGuide, gameVersionPath } from "../lib/vibeCodingGamesGuide";
+
+const { game, facts } = gamesGuide;
+const path = gameVersionPath(6);
+---
+
+<figure class="k-shot" id="demo">
+  <div class="head">
+    <strong>{game.name}</strong>
+    <a class="k-link" href={path} target="_blank">{game.full} <span aria-hidden="true">↗</span></a>
+  </div>
+  <div class="stage" data-title={game.name}>
+    <img {...game.poster} width="2000" height="1125" fetchpriority="high" />
+    <a class="btn" href={path}><Icon name="play" />{game.start}</a>
+  </div>
+  <p class="how">{game.controls}</p>
+  <figcaption>
+    <dl>
+      {
+        facts.map(([key, value]) => (
+          <div>
+            <dt>{key}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))
+      }
+    </dl>
+  </figcaption>
+</figure>
+
+<script>
+  import { trackGuidePlay } from "../lib/analytics";
+  import { gamesGuidePath } from "../lib/vibeCodingGamesGuide";
+
+  const stage = document.querySelector<HTMLElement>("#demo .stage")!;
+  const start = stage.querySelector("a")!;
+  let frame: HTMLIFrameElement | undefined;
+
+  function play() {
+    if (frame) {
+      frame.contentWindow?.focus();
+      return;
+    }
+    frame = document.createElement("iframe");
+    frame.src = start.href;
+    frame.title = stage.dataset.title!;
+    frame.allow = "autoplay";
+    frame.addEventListener("load", () => frame!.contentWindow?.focus());
+    start.remove();
+    stage.append(frame);
+    trackGuidePlay(gamesGuidePath);
+    // The game pauses when its window loses focus. Scrolling it out of view pauses it too, and hands
+    // the keyboard back so Space scrolls the page instead of resuming a game nobody can see.
+    new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) return;
+      frame!.contentWindow?.dispatchEvent(new Event("blur"));
+      frame!.blur();
+    }).observe(stage);
+  }
+
+  start.addEventListener("click", (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+    event.preventDefault();
+    play();
+  });
+  document.querySelector('a[href="#demo"]')?.addEventListener("click", play);
+</script>
+
+<style>
+  #demo {
+    margin-top: clamp(26px, 3vw, 44px);
+    scroll-margin-top: 16px;
+  }
+
+  .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    min-height: 54px;
+    border-top: 1px solid var(--border);
+    font-size: var(--k-s);
+  }
+
+  strong {
+    font-size: var(--k-b);
+    font-weight: 600;
+  }
+
+  .stage {
+    position: relative;
+    /* Shorter than 480px and the game's upgrade cards run off the bottom. */
+    height: clamp(480px, 47vw, 600px);
+    overflow: hidden;
+    border-radius: 12px;
+    background: #0a1414;
+  }
+
+  img,
+  .stage :global(iframe) {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: none;
+  }
+
+  img {
+    object-fit: cover;
+  }
+
+  .stage .btn {
+    position: absolute;
+    left: 50%;
+    bottom: 28px;
+    transform: translateX(-50%);
+  }
+
+  /* The picture is dark in both themes, so the button on it is always light. */
+  .stage .btn,
+  .stage .btn:hover {
+    background: #fff;
+    color: #0d1017;
+  }
+
+  .how,
+  dl {
+    color: var(--fg-muted);
+    font-size: var(--k-s);
+  }
+
+  .how {
+    padding-block: 14px;
+  }
+
+  dl {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 34px;
+    padding-block: 14px;
+    border-block: 1px solid var(--border);
+  }
+
+  dl div {
+    display: flex;
+    gap: 10px;
+  }
+
+  dd {
+    color: var(--fg);
+  }
+
+  @media (width <= 640px) {
+    /* The full width of the screen: in the column, the game's own bar has no room. */
+    .stage {
+      height: 480px;
+      margin-inline: calc(-1 * (var(--nt-pad) + var(--gut))) calc(-1 * var(--nt-pad));
+      border-radius: 0;
+    }
+
+    dl {
+      display: grid;
+    }
+
+    dl div {
+      justify-content: space-between;
+    }
+  }
+</style>

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0a1322">
+<title>Robot vs Bugs</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="hud">
+  <div id="hearts" role="img" aria-label="3 hearts left">
+    <svg viewBox="0 0 32 30"><path d="M16 27C6 20 3 15 3 10a6.6 6.6 0 0 1 13-2 6.6 6.6 0 0 1 13 2c0 5-3 10-13 17z"/></svg>
+    <svg viewBox="0 0 32 30"><path d="M16 27C6 20 3 15 3 10a6.6 6.6 0 0 1 13-2 6.6 6.6 0 0 1 13 2c0 5-3 10-13 17z"/></svg>
+    <svg viewBox="0 0 32 30"><path d="M16 27C6 20 3 15 3 10a6.6 6.6 0 0 1 13-2 6.6 6.6 0 0 1 13 2c0 5-3 10-13 17z"/></svg>
+  </div>
+  <div id="gems"><i></i><div><b id="gemfill"></b></div></div>
+  <div id="clock">0:00</div>
+</div>
+
+<p id="hint">
+  <span class="keys">Move with the arrow keys or WASD</span>
+  <span class="touch">Drag your finger to move</span>
+</p>
+
+<div id="pick" hidden>
+  <h2>Pick an upgrade</h2>
+  <div id="cards"></div>
+</div>
+
+<div id="over" hidden>
+  <p>You lasted</p>
+  <strong id="result">0:00</strong>
+  <button id="again" type="button">Play again</button>
+</div>
+
+<script src="art.js"></script>
+<script src="game.js"></script>
+</body>
+</html>
