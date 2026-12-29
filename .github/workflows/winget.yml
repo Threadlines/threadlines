@@ -3,7 +3,7 @@ name: WinGet
 run-name: WinGet ${{ inputs.version }}${{ inputs.dry_run && ' (dry run)' || '' }}
 
 # Sends each stable Windows release to microsoft/winget-pkgs, so
-# `winget install Threadlines.Threadlines` and `winget upgrade` pick it up.
+# `winget install Threadlines.Threadlines` gets the newest version.
 # release.yml starts this after it publishes a stable release: GitHub doesn't
 # start workflows from GITHUB_TOKEN release events, and a workflow_dispatch is
 # exempt. Run it by hand to retry a version.
