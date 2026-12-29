@@ -187,7 +187,7 @@ jobs:
       # npm OIDC trusted publishing requires npm 11.5+ (Node 24). Skipping cache
       # and install keeps this step to a few seconds while keeping the same Node.
       - name: Setup Node 24
-        uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
         with:
           node-version: "24"
           cache: false
