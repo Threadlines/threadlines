@@ -3047,6 +3047,94 @@ describe("CheckpointReactor", () => {
     });
   });
 
+  async function createStagedRevertHarness() {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const { cwd } = harness;
+    const threadId = ThreadId.make("thread-1");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const turn = async (turnCount: number, edit: () => void) => {
+      const turnId = asTurnId(`turn-${turnCount}`);
+      const event = { threadId, turnId, createdAt, provider: ProviderDriverKind.make("codex") };
+      harness.provider.emit({
+        ...event,
+        type: "turn.started",
+        eventId: EventId.make(`start-${turnCount}`),
+      });
+      await waitForGitRefExists(cwd, checkpointPreTurnRefForThreadTurn(threadId, turnId));
+      edit();
+      harness.provider.emit({
+        ...event,
+        type: "turn.completed",
+        eventId: EventId.make(`end-${turnCount}`),
+        payload: { state: "completed" },
+      });
+      await waitForThread(harness.readModel, (thread) => thread.checkpoints.length === turnCount);
+    };
+    const revert = async () => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.checkpoint.revert",
+          commandId: CommandId.make("revert-to-start"),
+          threadId,
+          turnCount: 0,
+          createdAt,
+        }),
+      );
+      await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
+    };
+    return { cwd, turn, revert };
+  }
+
+  it("unstages what the undone turns left staged", async () => {
+    const { cwd, turn, revert } = await createStagedRevertHarness();
+    const file = (name: string) => path.join(cwd, name);
+    fs.writeFileSync(file("shared.md"), "1\n2\n3\n4\n5\n");
+    runGit(cwd, ["add", "shared.md"]);
+    runGit(cwd, ["commit", "-m", "Add shared notes"]);
+    await turn(1, () => {
+      fs.writeFileSync(file("edited.ts"), "first turn\n");
+      fs.writeFileSync(file("deleted.ts"), "first turn\n");
+      fs.renameSync(file("README.md"), file("GUIDE.md"));
+    });
+    runGit(cwd, ["add", "-A"]);
+    await turn(2, () => {
+      fs.appendFileSync(file("edited.ts"), "second turn\n");
+      fs.appendFileSync(file("GUIDE.md"), "second turn\n");
+      fs.rmSync(file("deleted.ts"));
+      // Staged halfway through a turn, so no snapshot has this version.
+      fs.writeFileSync(file("halfway.ts"), "half\n");
+      runGit(cwd, ["add", "halfway.ts"]);
+      fs.appendFileSync(file("halfway.ts"), "done\n");
+      fs.writeFileSync(file("shared.md"), "agent\n2\n3\n4\n5\n");
+    });
+    // The user edits another line, then stages both edits together.
+    fs.writeFileSync(file("shared.md"), "agent\n2\n3\n4\nuser\n");
+    runGit(cwd, ["add", "shared.md"]);
+    await revert();
+    expect(fs.readFileSync(file("shared.md"), "utf8")).toBe("1\n2\n3\n4\nuser\n");
+    expect(runGit(cwd, ["status", "--short"])).toBe(" M shared.md\n");
+  });
+
+  it("keeps what the user staged before the undone turns", async () => {
+    const { cwd, turn, revert } = await createStagedRevertHarness();
+    const draft = path.join(cwd, "README.md");
+    const settled = path.join(cwd, "settled.md");
+    fs.writeFileSync(draft, "Monday\n");
+    fs.writeFileSync(settled, "settled\n");
+    runGit(cwd, ["add", "-A"]);
+    // This turn's snapshot has the draft too, but the turn didn't write it.
+    await turn(1, () => fs.writeFileSync(settled, "first turn\n"));
+    fs.writeFileSync(draft, "Friday\n");
+    await turn(2, () => {
+      fs.appendFileSync(draft, "second turn\n");
+      fs.writeFileSync(settled, "settled\n");
+    });
+    await revert();
+    expect(fs.readFileSync(draft, "utf8")).toBe("Friday\n");
+    expect(runGit(cwd, ["show", ":README.md"])).toBe("Monday\n");
+    expect(runGit(cwd, ["show", ":settled.md"])).toBe("settled\n");
+  });
+
   it("reverts only the thread's attributed files in a shared checkout", async () => {
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
@@ -3059,6 +3147,9 @@ describe("CheckpointReactor", () => {
       cwd: harness.cwd,
       checkpointRef: checkpointRefForThreadTurn(threadId, 0),
     });
+    // The user staged a draft, then kept editing before the agent's turn.
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "staged draft\n");
+    runGit(harness.cwd, ["add", "README.md"]);
     fs.writeFileSync(path.join(harness.cwd, "README.md"), "v2\n", "utf8");
     await harness.checkpointStore.captureCheckpoint({
       cwd: harness.cwd,
@@ -3074,6 +3165,7 @@ describe("CheckpointReactor", () => {
       cwd: harness.cwd,
       checkpointRef: checkpointRefForThreadTurn(threadId, 2),
     });
+    runGit(harness.cwd, ["add", "created-by-thread.txt"]);
     // More foreign work after the thread's last snapshot.
     fs.writeFileSync(path.join(harness.cwd, "late-other-session.txt"), "other v2\n", "utf8");
 
@@ -3149,6 +3241,9 @@ describe("CheckpointReactor", () => {
       fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8").replaceAll("\r\n", "\n"),
     ).toBe("v2\n");
     expect(fs.existsSync(path.join(harness.cwd, "created-by-thread.txt"))).toBe(false);
+    // Only the thread's version is unstaged. The draft exists nowhere else.
+    expect(runGit(harness.cwd, ["diff", "--cached", "--name-only"])).toBe("README.md\n");
+    expect(runGit(harness.cwd, ["show", ":README.md"])).toBe("staged draft\n");
     // The other session's work survives.
     expect(fs.readFileSync(path.join(harness.cwd, "other-session.txt"), "utf8")).toBe("other v1\n");
     expect(fs.readFileSync(path.join(harness.cwd, "late-other-session.txt"), "utf8")).toBe(
@@ -3179,6 +3274,8 @@ describe("CheckpointReactor", () => {
 
     write("a.test.ts", "from the turn before\n");
     write("old.test.ts", "one\ntwo\nthree\n");
+    write("gone.test.ts", "staged copy\n");
+    runGit(harness.cwd, ["add", "gone.test.ts"]);
     write("gone.test.ts", "still needed\n");
     await harness.checkpointStore.captureCheckpoint({
       cwd: harness.cwd,
@@ -3192,6 +3289,7 @@ describe("CheckpointReactor", () => {
     });
     write("README.md", "v2\n");
     write("a.test.ts", "loose\n");
+    runGit(harness.cwd, ["add", "a.test.ts"]);
     fs.renameSync(path.join(harness.cwd, "old.test.ts"), path.join(harness.cwd, "old.ts"));
     fs.rmSync(path.join(harness.cwd, "gone.test.ts"));
     await harness.checkpointStore.captureCheckpoint({
@@ -3240,6 +3338,8 @@ describe("CheckpointReactor", () => {
     expect(await undo()).toBeNull();
     expect(read("a.test.ts")).toBe("strict\n");
     expect(read("gone.test.ts")).toBe("still needed\n");
+    expect(runGit(harness.cwd, ["diff", "--cached", "--name-only"])).toBe("gone.test.ts\n");
+    expect(runGit(harness.cwd, ["show", ":gone.test.ts"])).toBe("staged copy\n");
     expect(read("old.test.ts")).toBe("one\ntwo\nthree\n");
     expect(fs.existsSync(path.join(harness.cwd, "old.ts"))).toBe(false);
     expect(read("README.md")).toBe("v2\n");
@@ -3384,6 +3484,7 @@ describe("CheckpointReactor", () => {
       cwd: harness.cwd,
       checkpointRef: checkpointRefForThreadTurn(threadId, 2),
     });
+    runGit(harness.cwd, ["add", "README.md"]);
     // Another actor edits the thread's file after its last snapshot.
     fs.writeFileSync(path.join(harness.cwd, "README.md"), "foreign edit\n", "utf8");
 
@@ -3458,6 +3559,7 @@ describe("CheckpointReactor", () => {
     expect(
       fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8").replaceAll("\r\n", "\n"),
     ).toBe("foreign edit\n");
+    expect(runGit(harness.cwd, ["show", ":README.md"])).toBe("v3\n");
     expect(fs.existsSync(path.join(harness.cwd, "created-by-thread.txt"))).toBe(false);
     expect(harness.provider.rollbackConversation).toHaveBeenCalledTimes(1);
 
@@ -3484,6 +3586,9 @@ describe("CheckpointReactor", () => {
         .join("\n")
         .concat("\n");
 
+    const draft = lines("line1", "staged last line");
+    fs.writeFileSync(path.join(harness.cwd, "lines.txt"), draft);
+    runGit(harness.cwd, ["add", "lines.txt"]);
     fs.writeFileSync(path.join(harness.cwd, "lines.txt"), lines("line1", "line10"), "utf8");
     await harness.checkpointStore.captureCheckpoint({
       cwd: harness.cwd,
@@ -3554,6 +3659,7 @@ describe("CheckpointReactor", () => {
     expect(
       fs.readFileSync(path.join(harness.cwd, "lines.txt"), "utf8").replaceAll("\r\n", "\n"),
     ).toBe(lines("line1", "line10-other"));
+    expect(runGit(harness.cwd, ["show", ":lines.txt"])).toBe(draft);
 
     const outcomeActivity = thread.activities.find(
       (activity) => activity.kind === "checkpoint.reverted",
