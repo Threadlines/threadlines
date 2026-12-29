@@ -121,6 +121,7 @@ const SHELL_ONLY_COMMAND_TYPES: ReadonlySet<OrchestrationCommand["type"]> = new 
   "thread.workflow-run.record",
   "thread.activity.append",
   "thread.seen.set",
+  "thread.unarchive",
   "thread.pin",
   "thread.unpin",
   "thread.place",
@@ -195,6 +196,36 @@ function isShellOnlyCommand(
     return true;
   }
   return false;
+}
+
+/**
+ * A turn reads its own chat and any plan source it names. Starting it can
+ * also settle a parent's open request, which checks the parent's messages
+ * before delivering a report. A decider that starts reading another chat's
+ * messages, plans, pages or commands needs a case here: an unloaded chat
+ * looks empty and nothing fails.
+ */
+function needsOnlyNamedThreadDetails(
+  command: OrchestrationCommand,
+  threadById: ReadonlyMap<string, OrchestrationThread>,
+): boolean {
+  switch (command.type) {
+    case "thread.turn.start":
+    case "thread.session.set": {
+      const parentId = threadById.get(command.threadId)?.parentThreadId;
+      const parent = parentId == null ? undefined : threadById.get(parentId);
+      return !parent?.childRequests.open.some(
+        (request) => request.childThreadId === command.threadId,
+      );
+    }
+    case "thread.message.assistant.delta":
+    case "thread.message.assistant.complete":
+    case "thread.turn.diff.complete":
+    case "thread.turn.complete":
+      return true;
+    default:
+      return false;
+  }
 }
 
 function collectKnownThreadIdsInValue(
@@ -570,7 +601,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         }
       }
 
-      const toHydrate = expandConnectedThreadIds(commandReadModel, seeds, threadById);
+      const toHydrate = needsOnlyNamedThreadDetails(command, threadById)
+        ? seeds
+        : expandConnectedThreadIds(commandReadModel, seeds, threadById);
 
       // Move checks inspect unrelated non-moving threads sharing the same
       // checkout for waiting plans and unsettled command runs (`busyInFolder`).
