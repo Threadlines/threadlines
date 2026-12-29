@@ -10635,8 +10635,8 @@ describe("ProviderCommandReactor", () => {
       );
       expect(sent()).toHaveLength(2);
       for (const room of [cut, kept]) {
-        expect((await readThread(room))?.activities.map(({ kind }) => kind)).toContain(
-          "provider.session.restart-interrupted",
+        expect((await readThread(room))?.activities.map(({ kind }) => kind)).toEqual(
+          expect.arrayContaining(["approval.resolved", "provider.session.restart-interrupted"]),
         );
       }
     });
@@ -15197,7 +15197,7 @@ describe("ProviderCommandReactor", () => {
     { settingOn: true, waitingOnApproval: false, continued: true, choice: true },
     { settingOn: false, waitingOnApproval: false, continued: false, choice: true },
     { settingOn: false, waitingOnApproval: false, continued: false },
-    { settingOn: true, waitingOnApproval: true, continued: false },
+    { settingOn: true, waitingOnApproval: true, continued: false, choice: true },
   ])(
     "continues a turn the user asked for that a restart cut off (setting on: $settingOn, waiting: $waitingOnApproval, choice: $choice)",
     async ({ settingOn, waitingOnApproval, continued, choice }) => {
@@ -15233,6 +15233,13 @@ describe("ProviderCommandReactor", () => {
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread())?.session?.status).toBe("interrupted");
       }
+      if (waitingOnApproval) {
+        expect(
+          (await readThread())?.activities.filter((a) => a.kind === "approval.resolved"),
+        ).toMatchObject([
+          { turnId, payload: { requestId: "approval-cut", reason: "session-stopped" } },
+        ]);
+      }
       if (choice) {
         await harness.drain();
         expect(
@@ -15246,6 +15253,29 @@ describe("ProviderCommandReactor", () => {
       ]);
     },
   );
+
+  it("keeps a question answered by message open after a crash", async () => {
+    const { harness, threadId } = await restartHarness({
+      settingOn: true,
+      waitingOnApproval: true,
+      whileCut: ({ engine, threadId, turnId, now }) =>
+        engine.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make("cmd-question-cut"),
+          threadId,
+          activity: { ...choiceCard(turnId, now), id: EventId.make("question-cut") },
+          createdAt: now,
+        }),
+    });
+    const resolved = async () =>
+      (await harness.readModel()).threads
+        .find((entry) => entry.id === threadId)
+        ?.activities.filter((a) => a.kind.endsWith(".resolved"))
+        .map((a) => a.kind) ?? [];
+    await waitFor(async () => (await resolved()).length > 0);
+    await harness.drain();
+    expect(await resolved()).toEqual(["approval.resolved"]);
+  });
 
   it.each([{ word: "a Stop" }, { word: "a message of theirs" }] as const)(
     "keeps $word when a second crash catches the restart's own message on its way",
