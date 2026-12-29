@@ -73,6 +73,9 @@ const removeTempDirectoryWithRetry = (
       ),
     );
 
+// Put the directory itself past Windows MAX_PATH, even under a short temp root.
+const deepNote = `${"nested/".repeat(38)}draft.txt`;
+
 const writeTextFile = (
   cwd: string,
   relativePath: string,
@@ -567,6 +570,17 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         );
         assert.isFalse(clean?.unrelatedHistory);
         assert.isFalse(messy?.unrelatedHistory);
+
+        // A single untracked draft must keep both manual and automatic cleanup from
+        // treating the worktree as clean.
+        yield* git(cwd, ["config", "core.longpaths", "false"]);
+        yield* writeTextFile(cleanPath, deepNote, "only copy\n");
+        const updated = yield* driver.listWorktreeStatuses({ cwd });
+        assert.strictEqual(
+          updated.worktrees.find((entry) => entry.refName === "clean-branch")?.changedFileCount,
+          1,
+        );
+        assert.isFalse(yield* driver.isWorktreeCleanIncludingIgnored!({ cwd, path: cleanPath }));
       }),
     );
 
@@ -4423,6 +4437,7 @@ it.effect(
       const fileSystem = yield* FileSystem.FileSystem;
       const repoDir = yield* makeTmpDir("git-vcs-snapshot-repo-");
       const { initialBranch } = yield* initRepoWithCommit(repoDir);
+      yield* git(repoDir, ["config", "core.longpaths", "false"]);
       yield* writeTextFile(repoDir, ".gitignore", ".env\n");
       yield* writeTextFile(repoDir, ".worktreeinclude", ".env\n");
       yield* writeTextFile(repoDir, "tracked.txt", "version-A\n");
@@ -4448,6 +4463,7 @@ it.effect(
       // Delete a tracked file, add a binary untracked file, and add a plain untracked file.
       yield* fileSystem.remove(pathService.join(wtPath, "to-delete.txt"));
       yield* writeTextFile(wtPath, "notes/new.txt", "brand new note\n");
+      yield* writeTextFile(wtPath, deepNote, "unsaved draft\n");
       const binaryBytes = new Uint8Array([0, 1, 2, 255, 254, 128, 0, 42]);
       yield* fileSystem.writeFile(pathService.join(wtPath, "asset.bin"), binaryBytes);
 
@@ -4473,6 +4489,7 @@ it.effect(
         snapshot.commitSha,
       ]);
       assert.notInclude(snapshotTreeFiles, ".env");
+      assert.include(snapshotTreeFiles, deepNote);
 
       // Pull-recovery ref under refs/threadlines/recovery/worktree/... must NEVER be deletable as a snapshot.
       const headSha = yield* git(repoDir, ["rev-parse", "HEAD"]);
@@ -4506,6 +4523,10 @@ it.effect(
       assert.strictEqual(
         yield* fileSystem.readFileString(pathService.join(restoredPath, "notes/new.txt")),
         "brand new note\n",
+      );
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(restoredPath, deepNote)),
+        "unsaved draft\n",
       );
       const restoredBinary = yield* fileSystem.readFile(
         pathService.join(restoredPath, "asset.bin"),

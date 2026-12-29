@@ -6611,6 +6611,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       .realPath(candidate)
       .pipe(Effect.catch(() => Effect.succeed(path.resolve(candidate))));
 
+  // A worktree can put a folder past MAX_PATH even when it fits in the original
+  // checkout. Git for Windows can then skip it in both status and add with only
+  // a warning. Check, save and restore with the same path support as worktree add/remove.
+  const windowsCheckout = (checkoutHost?.platform ?? process.platform) === "win32";
+  const longPathArgs = windowsCheckout ? ["-c", "core.longpaths=true"] : [];
+
   /**
    * How many paths have uncommitted changes in one checkout, or null when git
    * could not read it (a timeout, a broken checkout). Unknown stays unknown:
@@ -6620,7 +6626,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     executeGit(
       "GitVcsDriver.listWorktreeStatuses.status",
       cwd,
-      ["status", "--porcelain", "--ignore-submodules=none"],
+      [...longPathArgs, "status", "--porcelain", "--ignore-submodules=none"],
       {
         timeoutMs: 10_000,
         allowNonZeroExit: true,
@@ -6689,6 +6695,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "GitVcsDriver.isWorktreeCleanIncludingIgnored.status",
       worktreePath,
       [
+        ...longPathArgs,
         "--no-optional-locks",
         "-c",
         "diff.ignoreSubmodules=none",
@@ -8032,15 +8039,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // `--no-track`: a thread's branch may start from a remote-tracking ref
     // (see resolveFreshWorktreeBase) and must not inherit it as upstream, or a
     // later push would target the base branch itself.
-    // `-c core.longpaths=true` (Windows only): worktrees sit under
-    // `.threadlines/worktrees/...`, which easily crosses Windows' legacy
-    // 260-char MAX_PATH on deep repos.
-    const checkoutArgs = [
-      ...((checkoutHost?.platform ?? process.platform) === "win32"
-        ? ["-c", "core.longpaths=true"]
-        : []),
-      ...workerArgs,
-    ];
+    const checkoutArgs = [...longPathArgs, ...workerArgs];
     const args = input.newRefName
       ? [
           ...checkoutArgs,
@@ -8641,11 +8640,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     operation: string,
     root: string,
     reason: string,
+    checkoutArgs: ReadonlyArray<string> = longPathArgs,
   ) {
     const result = yield* executeGit(
       operation,
       root,
       [
+        ...checkoutArgs,
         "-c",
         "core.quotePath=false",
         "status",
@@ -8827,7 +8828,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       tree: indexTreeSha,
       stageCheckout: true,
       git: (gitArgs, env, options) =>
-        executeGit(`${operation}.scratch`, root, gitArgs, { env, ...options }),
+        executeGit(
+          `${operation}.scratch`,
+          root,
+          [...(purpose === "worktree-snapshot" ? longPathArgs : []), ...gitArgs],
+          {
+            env,
+            ...options,
+          },
+        ),
       use: (env) =>
         executeGit(`${operation}.workingTree`, root, ["write-tree"], {
           env,
@@ -9121,12 +9130,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       readonly hasHead: boolean;
       readonly workingTreeSha: string;
       readonly indexTreeSha: string | null;
+      readonly checkoutArgs?: ReadonlyArray<string>;
     }) {
+      const checkoutArgs = input.checkoutArgs ?? [];
       if (input.hasHead) {
         yield* executeGit(
           `${input.operation}.applyWorkingTree`,
           input.targetRoot,
-          ["read-tree", "-m", "-u", "HEAD", input.workingTreeSha],
+          [...checkoutArgs, "read-tree", "-m", "-u", "HEAD", input.workingTreeSha],
           { timeoutMs: 30_000 },
         );
         yield* executeGit(
@@ -9139,7 +9150,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         yield* executeGit(
           `${input.operation}.applyUnbornWorkingTree`,
           input.targetRoot,
-          ["read-tree", "--reset", "-u", input.workingTreeSha],
+          [...checkoutArgs, "read-tree", "--reset", "-u", input.workingTreeSha],
           { timeoutMs: 30_000 },
         );
         yield* executeGit(
@@ -9531,8 +9542,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   });
 
-  const removesLikeWindows = (checkoutHost?.platform ?? process.platform) === "win32";
-
   /**
    * What git doesn't track in a checkout, its submodules included, as paths
    * inside it. Null when git can't say.
@@ -9552,6 +9561,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.removeWorktree.listUntracked",
           checkout,
           [
+            ...longPathArgs,
             "--no-optional-locks",
             "status",
             "--porcelain=v1",
@@ -9831,7 +9841,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
 
         const deletesFirst =
-          removesLikeWindows &&
+          windowsCheckout &&
           input.force === true &&
           target.registration === "registered" &&
           !target.isMainCheckout;
@@ -9849,7 +9859,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const mustKeep = ({ left }: WorktreeLeftovers) =>
           left === "other" || (left === "rebuildable" && !input.allowRebuildable);
         const removeIgnoredBeforeGit = ({ ignored }: WorktreeLeftovers) =>
-          removesLikeWindows && ignored.length > 0
+          windowsCheckout && ignored.length > 0
             ? Effect.tryPromise({
                 try: () => removeIgnoredPaths(target.resolvedPath, ignored),
                 catch: (cause) =>
@@ -9911,7 +9921,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             const status = yield* executeGit(
               "GitVcsDriver.removeWorktree.status",
               worktreeRoot,
-              ["status", "--porcelain", "--ignore-submodules=none"],
+              [...longPathArgs, "status", "--porcelain", "--ignore-submodules=none"],
               { timeoutMs: 15_000, maxOutputBytes: 16 * 1024 * 1024 },
             );
             if (status.stdout.trim().length > 0) {
@@ -11034,7 +11044,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               yield* executeGit(
                 "GitVcsDriver.restoreWorktreeSnapshot.rollbackWorktree",
                 repoRoot,
-                ["worktree", "remove", "--force", targetPath],
+                [...longPathArgs, "worktree", "remove", "--force", targetPath],
                 { allowNonZeroExit: true, timeoutMs: 15_000 },
               ).pipe(Effect.catch(() => Effect.void));
               if (createNewBranch) {
@@ -11089,6 +11099,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             if (hasChangesToRestore && verified.workingTreeSha !== null) {
               yield* applyTreeAndIndexToCleanCheckout({
                 operation: "GitVcsDriver.restoreWorktreeSnapshot",
+                checkoutArgs: longPathArgs,
                 targetRoot: targetPath,
                 hasHead: !isUnbornRestore,
                 workingTreeSha: verified.workingTreeSha,
@@ -11199,6 +11210,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.handoffCheckout.submodules",
           sourceRoot,
           "A submodule contains local changes. Commit, stash, or discard submodule changes before handing off.",
+          [],
         );
         const captured = yield* captureCheckoutState(
           "GitVcsDriver.handoffCheckout.capture",
@@ -11375,6 +11387,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.handoffCheckout.localStatus",
           projectRoot,
           "A submodule in the local checkout contains local changes. Commit, stash, or discard those changes first.",
+          [],
         );
         const localHasChanges = localPorcelain
           .split(/\r?\n/gu)
