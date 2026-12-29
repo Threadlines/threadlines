@@ -658,7 +658,9 @@ function roomToolDraft(
     case "thread_list":
       return routine(phrase("Checked its threads", "Checking its threads"));
     case "thread_read":
-      return routine(phrase("Read one of its threads", "Reading a thread"));
+      return routine(phrase("Read another chat", "Reading another chat"));
+    case "thread_search":
+      return routine(phrase("Searched your chats", "Searching your chats"));
     case "thread_move":
       return notable(phrase("Moved the thread", "Moving the thread"));
     // Scheduled tasks: a finished create or change leaves its own record in

@@ -17,6 +17,7 @@ import {
   type DesktopUpdateChannel,
   type DesktopUpdateState,
   type EnvironmentApi,
+  ChatReadGrantId,
   type LocalApi,
   OutsideAgentConnectionId,
   OutsideAgentRequestId,
@@ -109,6 +110,12 @@ import {
   type ComputerLinksClient,
   useComputerLinksStore,
 } from "../../environments/links/computerLinks";
+import {
+  __resetChatReadsForTests,
+  __setChatReadsClientForTests,
+  type ChatReadsClient,
+  receiveChatReads,
+} from "../../environments/chatReads/chatReads";
 import { DeviceRenameDialogHost } from "../DeviceRenameDialog";
 import { ComputerConnectionGroup } from "../fleet/ComputerConnectionGroup";
 import { OutsideAgentsHost } from "../outsideAgents/OutsideAgentsHost";
@@ -4575,6 +4582,91 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     await expect
       .element(page.getByText("Turn on Agents can start threads to use this."))
       .toBeInTheDocument();
+  });
+
+  it("changes who may read other chats, and takes back what an agent can read", async () => {
+    const config = createBaseServerConfig();
+    const { environmentId } = config.environment;
+    const updateSettings = await mountWith({}, AgentAbilitiesPanel);
+    setServerConfigSnapshot({
+      ...config,
+      environment: {
+        ...config.environment,
+        capabilities: { ...config.environment.capabilities, chatReads: true },
+      },
+      settings: DEFAULT_SERVER_SETTINGS,
+    });
+    useStore.setState({ activeEnvironmentId: environmentId });
+    const revoke = vi.fn<ChatReadsClient["revoke"]>(async () => undefined);
+    __setChatReadsClientForTests(environmentId, { revoke } as unknown as ChatReadsClient);
+    receiveChatReads(environmentId, {
+      requests: [],
+      waiting: [],
+      grants: [
+        {
+          grantId: ChatReadGrantId.make("grant-1"),
+          from: { deviceId: "device-pc", environmentId: null, label: "Windows PC" },
+          askerThreadId: ThreadId.make("asking"),
+          askerThreadTitle: "Release notes",
+          agentName: "Codex",
+          providerName: "OpenAI",
+          chatCount: 12,
+          createdAt: "2026-12-29T10:00:00.000Z",
+          expiresAt: "2026-12-30T10:00:00.000Z",
+        },
+      ],
+    });
+    const grant = page.getByTestId("chat-read-grant-grant-1");
+    await expect.element(grant).toMatchTextContent('Codex in "Release notes" on Windows PC');
+    await expect.element(grant).toMatchTextContent("12 chats, until");
+    await grant.getByRole("button", { name: "Remove" }).click();
+    await vi.waitFor(() => {
+      expect(revoke).toHaveBeenCalledWith({ grantId: "grant-1" });
+    });
+
+    await page.getByRole("combobox", { name: "Agents reading your other chats" }).click();
+    await page.getByRole("option", { name: "Off", exact: true }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ agentChatReading: "off" });
+    });
+    __resetChatReadsForTests();
+  });
+
+  it("restores the other defaults when a browser may not loosen chat reading", async () => {
+    const addToast = vi.spyOn(toastManager, "add");
+    onTestFinished(() => addToast.mockRestore());
+    function Restore() {
+      const { restoreDefaults } = useSettingsRestore("settings.abilities");
+      const settings = useSettings();
+      return (
+        <>
+          <button type="button" onClick={() => void restoreDefaults()}>
+            Restore
+          </button>
+          <span data-testid="reading">{settings.agentChatReading}</span>
+        </>
+      );
+    }
+    const updateSettings = await mountWith(
+      { agentChatReading: "off", agentThreads: "off" },
+      Restore,
+    );
+    Object.assign(window.nativeApi!, { dialogs: { confirm: async () => true } });
+    updateSettings.mockImplementation(async (patch) => {
+      if (patch.agentChatReading !== undefined) throw new Error("A browser can't allow this.");
+      return DEFAULT_SERVER_SETTINGS;
+    });
+    await page.getByRole("button", { name: "Restore" }).click();
+    await vi.waitFor(() => {
+      expect(addToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Couldn't change this setting" }),
+      );
+    });
+    expect(updateSettings.mock.calls.map(([patch]) => patch)).toEqual([
+      expect.objectContaining({ agentThreads: "ask" }),
+      { agentChatReading: "ask" },
+    ]);
+    await expect.element(page.getByTestId("reading")).toHaveTextContent("off");
   });
 
   it("picks the branch new worktrees start from among every project's branches", async () => {

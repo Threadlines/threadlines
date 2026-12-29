@@ -135,7 +135,8 @@ export function NewComputerLinkStep({
       toastManager.add({
         type: "success",
         title: `${partner.label} and ${newComputer.label} are linked`,
-        description: "Agents on either one ask first before starting work on the other.",
+        description:
+          "Agents on either one ask first before starting work or reading chats on the other.",
       });
       onClose();
       return;
@@ -155,7 +156,8 @@ export function NewComputerLinkStep({
             Let agents on these computers start work on each other?
           </p>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            With Ask first, you allow each thread before it starts. You can change this in Fleet.
+            With Ask first, you allow each thread before it starts and each chat before it is read.
+            You can change this in Fleet.
           </p>
           {choosePartner || partners.length > 1 ? (
             <div className="flex items-center gap-2 pt-1">

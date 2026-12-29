@@ -23,7 +23,11 @@ import type {
   ProviderExtensionSkill,
   ServerSettings,
 } from "@threadlines/contracts";
-import { agentInvitesMode, agentThreadsMode } from "@threadlines/shared/serverSettings";
+import {
+  agentChatReadingMode,
+  agentInvitesMode,
+  agentThreadsMode,
+} from "@threadlines/shared/serverSettings";
 import { Tool } from "effect/ai";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/browserTools.ts";
@@ -41,6 +45,7 @@ import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
 import { RoomEndpointToolkit } from "../../mcp/McpRoomServer.ts";
 import { PAGES_MCP_SERVER_NAME, PreviewPageTool, ShowPageTool } from "../../mcp/pageTools.ts";
 import {
+  CHAT_READ_TOOL_NAMES,
   INVITE_TOOL_NAMES,
   MULTI_AGENT_ROOM_TOOL_NAMES,
   PROJECT_NOTE_WRITE_TOOL_NAME,
@@ -75,6 +80,7 @@ const MAX_TOP_CONTRIBUTORS = 5;
 const INVITE_SET = new Set<string>(INVITE_TOOL_NAMES);
 const MULTI_AGENT_ROOM_SET = new Set<string>(MULTI_AGENT_ROOM_TOOL_NAMES);
 const THREAD_SET = new Set<string>(THREAD_TOOL_NAMES);
+const CHAT_READ_SET = new Set<string>(CHAT_READ_TOOL_NAMES);
 const SCHEDULE_SET = new Set<string>(SCHEDULE_TOOL_NAMES);
 
 function isInside(root: string, candidate: string): boolean {
@@ -239,6 +245,7 @@ export function measureThreadlinesEagerMcpTools(
 
   const invitesOn = settings ? agentInvitesMode(settings) !== "off" : true;
   const threadsOn = settings ? agentThreadsMode(settings) !== "off" : true;
+  const readsChats = threadsOn || agentChatReadingMode(settings) !== "off";
   const noteWriteOn = settings?.projectNotes !== "off";
   const deferredRoomNames: Array<string> = [];
   for (const tool of table.roomTools) {
@@ -246,7 +253,9 @@ export function measureThreadlinesEagerMcpTools(
     // Standard solo chats do not attach multi-agent room coordination tools.
     if (MULTI_AGENT_ROOM_SET.has(tool.name)) continue;
     if (!invitesOn && INVITE_SET.has(tool.name)) continue;
-    if (!threadsOn && (THREAD_SET.has(tool.name) || SCHEDULE_SET.has(tool.name))) continue;
+    if (CHAT_READ_SET.has(tool.name)) {
+      if (!readsChats) continue;
+    } else if (!threadsOn && (THREAD_SET.has(tool.name) || SCHEDULE_SET.has(tool.name))) continue;
     if (!noteWriteOn && tool.name === PROJECT_NOTE_WRITE_TOOL_NAME) continue;
     if (nativeLazyMcp ? tool.antigravityUpFront : tool.upFront) {
       bytes += tool.bytes;

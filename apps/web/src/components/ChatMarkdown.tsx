@@ -104,6 +104,7 @@ import {
   parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
+import { isChatLinkHref } from "@threadlines/shared/chatReads";
 import { isPlaceLinkHref } from "@threadlines/shared/placeHref";
 import { isBrowserPanelHref } from "./browser/openInBrowserPanel";
 import {
@@ -146,6 +147,7 @@ import {
   MARKDOWN_FILE_LINK_ICON_CLASS_NAME,
   MARKDOWN_FILE_LINK_LABEL_CLASS_NAME,
 } from "./chat/markdownChipClasses";
+import { ChatLink } from "./chat/ChatLink";
 import { PlaceLink } from "./chat/PlaceLink";
 
 class CodeHighlightErrorBoundary extends React.Component<
@@ -914,6 +916,13 @@ function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRende
       >
         <InsideMarkdownLinkContext value>{children}</InsideMarkdownLinkContext>
       </PlaceLink>
+    );
+  }
+  if (href && isChatLinkHref(href)) {
+    return (
+      <ChatLink href={href} linkText={markdownChildrenText(children)} className={props.className}>
+        <InsideMarkdownLinkContext value>{children}</InsideMarkdownLinkContext>
+      </ChatLink>
     );
   }
   const normalizedHref = href ? normalizeMarkdownLinkHrefKey(href) : "";

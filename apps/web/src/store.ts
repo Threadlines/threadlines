@@ -1,4 +1,5 @@
 import { hasLiveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { replaceAgentCheckBacks, sameCheckBacks } from "@threadlines/shared/checkBacks";
 import {
   applyLinkedPullRequestSwitches,
@@ -1257,7 +1258,8 @@ function latestIso(left: string | null, right: string | null): string | null {
  * When the latest message a person wrote was sent, in transcript order. One
  * pass, remembered per messages list: a summary is rebuilt on every streamed
  * event, and a reply streaming leaves the list's user messages as they were.
- * The one Threadlines wrote for the agent after a move isn't a person's.
+ * What Threadlines wrote for the agent, after a move or once the user let it
+ * read chats, isn't a person's.
  */
 const latestUserWrittenMessageAt = keyedMemo((messages: Thread["messages"]): string | null => {
   let latest: ChatMessage | undefined;
@@ -1265,6 +1267,7 @@ const latestUserWrittenMessageAt = keyedMemo((messages: Thread["messages"]): str
     if (
       isUserWrittenMessage(message) &&
       message.afterMove !== true &&
+      !isChatReadAnswerMessage(message.id) &&
       (latest === undefined || compareTranscriptOrder(message, latest) >= 0)
     ) {
       latest = message;

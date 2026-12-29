@@ -15,7 +15,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { HttpClient } from "effect/http";
+import { HttpClient, HttpClientRequest } from "effect/http";
 
 export type DesktopSshRemoteApiOperation =
   | "fetch-environment-descriptor"
@@ -72,8 +72,20 @@ const mapError =
   (cause: SshHttpBridgeError | Schema.SchemaError): DesktopSshRemoteApiError =>
     new DesktopSshRemoteApiError({ operation, cause });
 
+/**
+ * What this app calls itself when it signs in, as its window does on a direct
+ * connection: the server tells the desktop app from a browser by it
+ * (trustedReadClient.ts), and lists the sign-in under it.
+ */
+const appName = `Threadlines (${
+  { darwin: "Macintosh; Mac OS X", win32: "Windows NT" }[process.platform as string] ?? "Linux"
+}) Electron/${process.versions.electron ?? "0"}`;
+
 const make = Effect.gen(function* () {
-  const httpClient = yield* HttpClient.HttpClient;
+  const httpClient = HttpClient.mapRequest(
+    yield* HttpClient.HttpClient,
+    HttpClientRequest.setHeader("user-agent", appName),
+  );
   const provideHttpClient = <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) =>
     effect.pipe(Effect.provideService(HttpClient.HttpClient, httpClient));
 

@@ -103,13 +103,13 @@ export function buildOnDemandToolInstructions(input: {
     "thread_send",
     "thread_peer_send",
     "thread_peer_inbox",
-    "thread_read",
     "thread_list",
     "thread_stop",
     "thread_wrap",
     "thread_move",
     "thread_agents",
   ]);
+  const chats = named(["thread_search", "thread_read"]);
   const agents = named(["room_invite", "room_review", "room_hand_off", "room_available_agents"]);
   const actions = named(["thread_request_action", "thread_archived"]);
   const alert = named(["alert_assistants"]);
@@ -146,6 +146,9 @@ export function buildOnDemandToolInstructions(input: {
       ? [
           `- Work with other threads: start and manage child threads, request a message to an independent thread, or read quiet messages addressed to you (${threads}).`,
         ]
+      : []),
+    ...(chats.length > 0
+      ? [`- Find and read the user's other chats, in any project or linked computer (${chats}).`]
       : []),
     ...(actions.length > 0
       ? [`- Only when asked, request archive, restore or deletion (${actions}).`]

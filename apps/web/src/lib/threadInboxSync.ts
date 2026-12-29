@@ -24,6 +24,7 @@ import {
 } from "../components/Sidebar.logic";
 import type { ThreadDoneOverride, ThreadSeenSources } from "../components/Sidebar.logic";
 import { readEnvironmentApi } from "../environmentApi";
+import { useChatReadsStore } from "../environments/chatReads/chatReads";
 import {
   selectSidebarThreadSummaryByRef,
   selectSidebarThreadsAcrossEnvironments,
@@ -54,11 +55,13 @@ export function selectThreadDoneOverride(
  */
 export function useThreadSeenSources(): ThreadSeenSources {
   const unreachableComputers = useUnreachableComputers();
+  const chatReadAskers = useChatReadsStore((state) => state.askingKeys);
   return useUiStateStore(
     useShallow((state) => ({
       seenThreadOverlays: state.seenThreadOverlays,
       threadSeedVisitedAtById: state.threadSeedVisitedAtById,
       unreachableComputers,
+      chatReadAskers,
     })),
   );
 }

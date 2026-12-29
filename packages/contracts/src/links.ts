@@ -8,6 +8,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { ChatReadAccess } from "./chatReads.ts";
 import { RuntimeMode } from "./orchestration.ts";
 import { RelayHostId, RelayInviteId } from "./relay.ts";
 
@@ -91,6 +92,8 @@ export const InboundComputerLink = Schema.Struct({
    */
   sessionId: Schema.NullOr(AuthSessionId),
   access: ComputerLinkAccess,
+  /** Whether its agents may read chats here. Missing: an older server, where they can't. */
+  readAccess: Schema.optional(ChatReadAccess),
   /** The most access a thread it starts here gets. */
   maxRuntimeMode: RuntimeMode,
   createdAt: IsoDateTime,
@@ -208,6 +211,7 @@ export type LinksAcceptInput = typeof LinksAcceptInput.Type;
 export const LinksSetAccessInput = Schema.Struct({
   deviceId: TrimmedNonEmptyString,
   access: Schema.optional(ComputerLinkAccess),
+  readAccess: Schema.optional(ChatReadAccess),
   maxRuntimeMode: Schema.optional(RuntimeMode),
 });
 export type LinksSetAccessInput = typeof LinksSetAccessInput.Type;

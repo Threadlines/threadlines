@@ -119,6 +119,8 @@ export interface McpListedRoomScope {
   readonly inRoom: boolean;
   readonly invitesOn: boolean;
   readonly threadsOn: boolean;
+  /** The tools that read chats were listed (CHAT_READ_TOOL_NAMES). */
+  readonly readsChats?: boolean | undefined;
   readonly hasLinkedComputers?: boolean | undefined;
   readonly hasAssistantReceivers?: boolean | undefined;
   readonly hasProjectNotes?: boolean | undefined;

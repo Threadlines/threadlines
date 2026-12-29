@@ -53,6 +53,7 @@ import { THREAD_STATUS_DOT_CLASSES, type ThreadAttentionCounts } from "../Sideba
 import { ChromeIconButton, ChromeTooltip } from "./ChromeIconButton";
 import { destinationHasList } from "./destinationLists";
 import { usePendingLinkRequests } from "./linkedComputers";
+import { useUnlistedChatReads } from "../../environments/chatReads/chatReads";
 import { useListNewThreadStore } from "./listNewThreadStore";
 import { useSidebar } from "../ui/sidebar";
 import {
@@ -247,7 +248,7 @@ function useDestinationAttention(): {
   readonly chatsUnread: boolean;
 } {
   const seenSources = useThreadSeenSources();
-  const pendingLinkRequestCount = usePendingLinkRequests().length;
+  const pendingLinkRequestCount = usePendingLinkRequests().length + useUnlistedChatReads().length;
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
   const select = useMemo(() => createDestinationAttentionSelector(projects), [projects]);
   const counts = useStore(

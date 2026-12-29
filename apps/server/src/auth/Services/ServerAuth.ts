@@ -102,8 +102,10 @@ export interface ServerAuthShape {
   readonly authenticatePeerUpgrade: (
     request: HttpServerRequest.HttpServerRequest,
   ) => Effect.Effect<PeerAuthenticatedSession, AuthError>;
+  /** `seen`: what the request says about its app, kept if the session has nothing on it yet. */
   readonly issueWebSocketToken: (
     session: AuthenticatedSession,
+    seen?: AuthClientMetadata,
   ) => Effect.Effect<AuthWebSocketTokenResult, AuthError>;
   readonly issueStartupPairingUrl: (baseUrl: string) => Effect.Effect<string, AuthError>;
 }

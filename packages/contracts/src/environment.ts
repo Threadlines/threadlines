@@ -97,6 +97,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * computer can still open it. Absent: such a child can't be opened.
    */
   linkedThreadRead: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server lets agents ask to read other chats and takes the user's
+   * answers (`chatReads.*`, docs/design/reading-chats.md).
+   */
+  chatReads: Schema.optionalKey(Schema.Boolean),
   /** The server accepts `links.noteFleetViewed` for anonymous Fleet visit counts. */
   fleetViewTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server accepts `server.recordGitHubStarEvent` for anonymous GitHub star prompt telemetry. */

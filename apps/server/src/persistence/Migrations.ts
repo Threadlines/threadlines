@@ -179,6 +179,7 @@ import Migration0151 from "./Migrations/151_CiHistory.ts";
 import Migration0152 from "./Migrations/152_PullRequestWatches.ts";
 import Migration0153 from "./Migrations/153_ProjectionThreadSessionLeftRunningTasks.ts";
 import Migration0154 from "./Migrations/154_ProjectionThreadSessionOtherAgentsTasks.ts";
+import Migration0155 from "./Migrations/155_ChatReads.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -345,6 +346,7 @@ export const migrationEntries = [
   [152, "PullRequestWatches", Migration0152],
   [153, "ProjectionThreadSessionLeftRunningTasks", Migration0153],
   [154, "ProjectionThreadSessionOtherAgentsTasks", Migration0154],
+  [155, "ChatReads", Migration0155],
 ] as const;
 
 /** Highest id in the full registry, so the "n of total" count is the real total. */

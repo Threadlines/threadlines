@@ -1,5 +1,6 @@
 /** What a timeline row is, for the passes that place rows (MessagesTimeline.logic.ts, feed.ts). */
 import type { TurnId } from "@threadlines/contracts";
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { isUserWrittenMessage } from "@threadlines/shared/roomAgentRequests";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 
@@ -16,14 +17,16 @@ export const answersWaitingAgent = (message: Pick<ChatMessage, "questionReply">)
  * another (a hand-off, its reply) happens inside the exchange: it neither
  * splits the turn that wrote it nor ends the user's exchange. A message from
  * another thread (child threads: a parent's request, a child's answer) or
- * from an agent outside Threadlines starts a turn of its own, so it starts an
- * exchange the way the user's would, unless it was steered into the turn
- * already running (isTurnAside). Nor does an answer the agent waited for: its
- * turn goes on, and so do that turn's time, edits and checks.
+ * from an agent outside Threadlines, or Threadlines' word that the agent may
+ * read chats, starts a turn of its own, so it starts an exchange the way the
+ * user's would, unless it was steered into the turn already running
+ * (isTurnAside). Nor does an answer the agent waited for: its turn goes on,
+ * and so do that turn's time, edits and checks.
  */
 export const startsExchange = (
   message: Pick<
     ChatMessage,
+    | "id"
     | "questionReply"
     | "pullRequestWatch"
     | "role"
@@ -36,9 +39,12 @@ export const startsExchange = (
     | "requestOutcome"
   >,
 ) =>
-  (isUserWrittenMessage(message) && !answersWaitingAgent(message)) ||
+  (isUserWrittenMessage(message) &&
+    !isChatReadAnswerMessage(message.id) &&
+    !answersWaitingAgent(message)) ||
   (message.role === "user" &&
     (message.pullRequestWatch === true ||
+      isChatReadAnswerMessage(message.id) ||
       message.fromThread !== undefined ||
       message.fromOutside !== undefined) &&
     !isTurnAside(message));

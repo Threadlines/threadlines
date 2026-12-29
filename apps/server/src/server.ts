@@ -27,6 +27,9 @@ import { ProjectNoteRepositoryLive } from "./projectContext/ProjectNoteRepositor
 import { ProjectNotesUndoLive } from "./projectContext/ProjectNotesUndo.ts";
 import { ProjectInstructionsLive } from "./projectContext/ProjectInstructionsLive.ts";
 import { ProjectionTurnRepositoryLive } from "./persistence/Layers/ProjectionTurns.ts";
+import { ChatFinderLive } from "./chatReads/ChatFinder.ts";
+import { ChatReadAnswersLive } from "./chatReads/ChatReadAnswers.ts";
+import { ChatReadGateLive } from "./chatReads/ChatReadGate.ts";
 import { ComputerLinkClientLive } from "./links/ComputerLinkClient.ts";
 import { ComputerLinkRepositoryLive } from "./links/ComputerLinkRepository.ts";
 import { ComputerLinksLive } from "./links/ComputerLinks.ts";
@@ -426,6 +429,10 @@ export const HttpServerLive = PlatformServicesLive.pipe(Layer.provideMerge(Platf
 const ComputerLinksLayerLive = ComputerLinkReactorsLive.pipe(
   // Moves that wait for their thread watch the links too.
   Layer.provideMerge(MoveQueueLive),
+  // Agents finding and reading chats, here and there. The links end what a
+  // removed one was allowed to read, so the gate is below them.
+  Layer.provideMerge(ChatFinderLive),
+  Layer.provideMerge(ChatReadAnswersLive),
   Layer.provideMerge(ComputerLinksLive),
   Layer.provideMerge(RemoteChildReactorLive),
   Layer.provideMerge(ThreadMovesLive),
@@ -438,6 +445,7 @@ const ComputerLinksLayerLive = ComputerLinkReactorsLive.pipe(
       LinkRequestRepositoryLive,
       LinkMoveRepositoryLive,
       ThreadMoveBatchRepositoryLive,
+      ChatReadGateLive,
     ),
   ),
   Layer.provide(Layer.mergeAll(ProjectionTurnRepositoryLive, ProjectionThreadRepositoryLive)),

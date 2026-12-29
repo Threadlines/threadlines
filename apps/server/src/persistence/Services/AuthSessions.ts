@@ -83,6 +83,15 @@ export const SetAuthSessionClientNameInput = Schema.Struct({
 });
 export type SetAuthSessionClientNameInput = typeof SetAuthSessionClientNameInput.Type;
 
+export const DescribeAuthSessionClientInput = Schema.Struct({
+  sessionId: AuthSessionId,
+  userAgent: Schema.String,
+  deviceType: Schema.Literals(["desktop", "mobile", "tablet", "bot", "unknown"]),
+  os: Schema.NullOr(Schema.String),
+  browser: Schema.NullOr(Schema.String),
+});
+export type DescribeAuthSessionClientInput = typeof DescribeAuthSessionClientInput.Type;
+
 export interface AuthSessionRepositoryShape {
   readonly create: (
     input: CreateAuthSessionInput,
@@ -115,6 +124,10 @@ export interface AuthSessionRepositoryShape {
   readonly setClientName: (
     input: SetAuthSessionClientNameInput,
   ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
+  /** Records what app a session is, when it said nothing about itself at sign-in; never changes it. */
+  readonly describeClient: (
+    input: DescribeAuthSessionClientInput,
+  ) => Effect.Effect<void, AuthSessionRepositoryError>;
 }
 
 export class AuthSessionRepository extends Context.Service<

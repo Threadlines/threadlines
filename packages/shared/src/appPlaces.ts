@@ -23,6 +23,7 @@ import type {
   ClientSettingsPatch,
   ComputerLinkAccess,
   BrowserSearchEngine,
+  ChatReadAccess,
   FollowUpDelivery,
   GeneralChatsPlacement,
   LinkOpenTarget,
@@ -52,6 +53,7 @@ import {
 } from "./browserPageSizes.ts";
 import { RUNTIME_MODE_LABELS } from "./runtimeMode.ts";
 import {
+  agentChatReadingMode,
   agentInvitesChoice,
   agentThreadsMode,
   agentThreadsShareWorktrees,
@@ -493,6 +495,13 @@ export const COMPUTER_LINK_ACCESS_LABELS: Readonly<Record<ComputerLinkAccess, st
   allowed: "Allowed",
   ask: "Ask first",
   off: "Off",
+};
+
+/** "Agents reading your other chats" and a link's "Read chats", as their menus word each choice. */
+export const CHAT_READ_ACCESS_LABELS: Readonly<Record<ChatReadAccess, string>> = {
+  off: "Off",
+  ask: "Ask first",
+  allowed: "Allowed",
 };
 
 // ----- pages ---------------------------------------------------------------------
@@ -1336,8 +1345,8 @@ const SECTIONS = [
     parent: "fleet",
     title: "Works with other computers",
     about:
-      "For each linked computer, whether its agents may start work here and the most access their threads get (Allowed, Ask first or Off), in both directions. Link a computer with + at the top of the Computers list.",
-    keywords: ["link", "pc", "mac", "windows", "start work", "permission", "unlink"],
+      "For each linked computer, whether its agents may start work here (Allowed, Ask first or Off), the most access their threads get, and whether they may read chats here, in both directions. Link a computer with + at the top of the Computers list.",
+    keywords: ["link", "pc", "mac", "windows", "start work", "read chats", "permission", "unlink"],
     value: { kind: "state", state: "linkedComputers" },
     widensAgents: true,
   },
@@ -2057,6 +2066,21 @@ const ROWS = [
       "An agent can put a thread it starts or messages in another thread's checkout instead of a new worktree, so both work on the same files.",
     keywords: ["worktree", "same folder", "existing checkout", "reviewer", "thread_start"],
     value: onOff((settings) => agentThreadsShareWorktrees(settings)),
+    widensAgents: true,
+  },
+  {
+    id: "threads.agentChatReading",
+    kind: "row",
+    parent: "abilities.agents",
+    title: "Agents reading your other chats",
+    about:
+      "Whether agents on this computer may find and read chats here outside their own project: Off, Ask first, or Allowed. Lists the agents you let read chats, each with Remove.",
+    keywords: ["read chats", "search chats", "chat history", "thread_search", "thread_read"],
+    value: {
+      kind: "choice",
+      read: (settings) => agentChatReadingMode(settings),
+      options: CHAT_READ_ACCESS_LABELS,
+    },
     widensAgents: true,
   },
   {

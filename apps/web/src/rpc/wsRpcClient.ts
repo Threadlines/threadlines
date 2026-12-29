@@ -1,5 +1,6 @@
 import {
   type CancelGitHubAuthInput,
+  CHAT_READS_WS_METHODS,
   type GitActionProgressEvent,
   type StartGitHubAuthInput,
   type GitGenerateCommitMessageInput,
@@ -704,6 +705,17 @@ export interface WsRpcClient {
     readonly readThread: RpcUnaryMethod<typeof WS_METHODS.linksReadThread>;
     /** Records an anonymous Fleet screen visit when the descriptor reports `fleetViewTelemetry`. */
     readonly noteFleetViewed: RpcUnaryNoArgMethod<typeof WS_METHODS.linksNoteFleetViewed>;
+  };
+  /**
+   * Agents asking to read the user's other chats, on servers whose descriptor
+   * reports `chatReads`.
+   */
+  readonly chatReads: {
+    readonly subscribe: RpcStreamMethod<typeof CHAT_READS_WS_METHODS.subscribe>;
+    readonly chats: RpcUnaryMethod<typeof CHAT_READS_WS_METHODS.chats>;
+    readonly respond: RpcUnaryMethod<typeof CHAT_READS_WS_METHODS.respond>;
+    readonly revoke: RpcUnaryMethod<typeof CHAT_READS_WS_METHODS.revoke>;
+    readonly nudge: RpcUnaryMethod<typeof CHAT_READS_WS_METHODS.nudge>;
   };
   /**
    * Moving a thread to a linked computer, on
@@ -1879,6 +1891,18 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.linksReadThread](input)),
       noteFleetViewed: () =>
         transport.request((client) => client[WS_METHODS.linksNoteFleetViewed]({})),
+    },
+    chatReads: {
+      subscribe: (listener, options) =>
+        transport.subscribe((client) => client[CHAT_READS_WS_METHODS.subscribe]({}), listener, {
+          ...options,
+          tag: CHAT_READS_WS_METHODS.subscribe,
+        }),
+      chats: (input) => transport.request((client) => client[CHAT_READS_WS_METHODS.chats](input)),
+      respond: (input) =>
+        transport.request((client) => client[CHAT_READS_WS_METHODS.respond](input)),
+      revoke: (input) => transport.request((client) => client[CHAT_READS_WS_METHODS.revoke](input)),
+      nudge: (input) => transport.request((client) => client[CHAT_READS_WS_METHODS.nudge](input)),
     },
     // Never replayed on a new socket: the user answers what is on screen, and
     // after a reconnect the fresh snapshot says what still waits.

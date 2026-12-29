@@ -29,6 +29,8 @@ import { RpcTest } from "effect/rpc";
 import { ServerSecretStoreLive } from "../auth/Layers/ServerSecretStore.ts";
 import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import { SessionCredentialService } from "../auth/Services/SessionCredentialService.ts";
+import { ChatReadGate } from "../chatReads/ChatReadGate.ts";
+import { ALLOW_FROM_ANOTHER_APP } from "../chatReads/trustedReadClient.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -36,6 +38,7 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import {
+  linkReadAccess,
   RelayDeviceRepository,
   RelayDeviceRepositoryLive,
 } from "../relay/RelayDeviceRepository.ts";
@@ -132,6 +135,8 @@ const makeComputer = Effect.gen(function* () {
   }> = [];
   const dropped: Array<{ readonly deviceId: string; readonly stopRunning: boolean }> = [];
   const revoked: Array<string> = [];
+  /** Links whose agents lost what they were allowed to read here. */
+  const readsDropped: Array<string> = [];
   /** Links whose unlink still owes stops. */
   const owed = new Set<string>();
   /** What the next drains do: wait for a signal first, or fall short. */
@@ -238,6 +243,9 @@ const makeComputer = Effect.gen(function* () {
       ),
       drainDone: (deviceId) => Effect.sync(() => void owed.delete(deviceId)),
     }),
+    Layer.mock(ChatReadGate)({
+      dropLink: (deviceId) => Effect.sync(() => void readsDropped.push(deviceId)),
+    }),
     Layer.mock(LinkMoves)({
       pending: Effect.succeed([]),
       pendingChanges: Stream.empty,
@@ -313,6 +321,7 @@ const makeComputer = Effect.gen(function* () {
     told,
     dropped,
     revoked,
+    readsDropped,
     owed,
     dropPlan,
     takesLink,
@@ -516,7 +525,10 @@ it.layer(NodeServices.layer)("ComputerLinks unlink", (it) => {
           Effect.map(computer.hasLink(back.linkId), (has) => !has),
           "the link back to Windows PC is dropped",
         );
-        assert.isFalse(yield* computer.hasKeys(back.linkId));
+        yield* eventually(
+          Effect.map(computer.hasKeys(back.linkId), (has) => !has),
+          "its keys are removed",
+        );
         // Each link back is judged by its own answer: the one it takes stays.
         assert.isTrue(yield* computer.hasLink(replacement.linkId));
         assert.isTrue(yield* computer.hasLink(other.linkId));
@@ -592,6 +604,10 @@ it.layer(NodeServices.layer)("ComputerLinks unlink", (it) => {
           deviceId: "device-windows",
           environmentId: EnvironmentId.make("env-windows"),
         });
+        yield* links.setAccess(
+          { deviceId: "device-windows", readAccess: "allowed" },
+          { mayLoosenReading: true },
+        );
         const release = yield* Deferred.make<void>();
         // The first pass is slow; the one after the session ends falls short.
         computer.dropPlan.push(
@@ -603,12 +619,19 @@ it.layer(NodeServices.layer)("ComputerLinks unlink", (it) => {
         );
         yield* wallClockSleep(20);
         const changing = yield* Effect.forkChild(
-          Effect.flip(links.setAccess({ deviceId: "device-windows", access: "allowed" })),
+          Effect.flip(
+            links.setAccess(
+              { deviceId: "device-windows", access: "allowed" },
+              { mayLoosenReading: true },
+            ),
+          ),
         );
         yield* wallClockSleep(50);
         // The unlink turned it off and is stopping what it started: it stays off.
         const during = Option.getOrThrow(yield* computer.devices.getDevice("device-windows"));
         assert.equal(during.linkAccess, "off");
+        // Reading too, which the user had set to need no asking.
+        assert.equal(linkReadAccess(during), "off");
         yield* Deferred.succeed(release, undefined);
         yield* Fiber.join(unlinking);
         // The unlink still owes a pass: the link isn't turned back on.
@@ -618,6 +641,50 @@ it.layer(NodeServices.layer)("ComputerLinks unlink", (it) => {
         assert.equal(after.linkAccess, "off");
         assert.isTrue(computer.owed.has("device-windows"));
       }),
+  );
+
+  it.effect("only an app agents can't use opens a link's reading, and any app closes it", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer;
+      const links = yield* computer.boot;
+      const deviceId = "device-windows";
+      yield* computer.addInboundLink({
+        deviceId,
+        environmentId: EnvironmentId.make("env-windows"),
+      });
+      const browser = { mayLoosenReading: false };
+      const readAccess = Effect.map(computer.devices.getDevice(deviceId), (row) =>
+        linkReadAccess(Option.getOrThrow(row)),
+      );
+
+      // Until it is chosen, reading follows a link turned off for work, but a
+      // browser that turns that back on doesn't open reading with it.
+      yield* links.setAccess({ deviceId, access: "off" }, browser);
+      assert.equal(yield* readAccess, "off");
+      yield* links.setAccess({ deviceId, access: "ask" }, browser);
+      assert.equal(yield* readAccess, "off");
+      yield* links.setAccess({ deviceId, readAccess: "ask" }, { mayLoosenReading: true });
+      computer.readsDropped.length = 0;
+
+      const refused = yield* Effect.flip(
+        links.setAccess({ deviceId, readAccess: "allowed", access: "allowed" }, browser),
+      );
+      assert.equal(refused.detail, ALLOW_FROM_ANOTHER_APP);
+      assert.equal(yield* readAccess, "ask");
+      yield* links.setAccess({ deviceId, readAccess: "allowed" }, { mayLoosenReading: true });
+      assert.equal(yield* readAccess, "allowed");
+      assert.deepEqual(computer.readsDropped, []);
+
+      // Off ends what was allowed, and the browser that turned it off can't turn it back on.
+      const off = yield* links.setAccess({ deviceId, readAccess: "off" }, browser);
+      assert.equal(off.readAccess, "off");
+      assert.deepEqual(computer.readsDropped, [deviceId]);
+      yield* Effect.flip(links.setAccess({ deviceId, readAccess: "ask" }, browser));
+      assert.equal(yield* readAccess, "off");
+      // What agents may start there is a setting of its own.
+      yield* links.setAccess({ deviceId, access: "allowed" }, browser);
+      assert.equal(yield* readAccess, "off");
+    }),
   );
 
   it.effect("an unlink cut off before it ended the link's session is finished on its own", () =>

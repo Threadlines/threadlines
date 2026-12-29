@@ -1874,7 +1874,9 @@ describe("ChatView (full app): Fleet and computer links", () => {
       useComputerLinksStore.getState().put(
         FLEET_REMOTE_ENVIRONMENT_ID,
         fleetLinksSnapshot({
-          inbound: [fleetInboundLink(LOCAL_ENVIRONMENT_ID, "Local environment")],
+          inbound: [
+            fleetInboundLink(LOCAL_ENVIRONMENT_ID, "Local environment", { readAccess: "off" }),
+          ],
         }),
       );
 
@@ -1890,6 +1892,14 @@ describe("ChatView (full app): Fleet and computer links", () => {
         expect(windowsLinks.setAccess).toHaveBeenCalledWith({
           deviceId: `device-${LOCAL_ENVIRONMENT_ID}`,
           access: "allowed",
+        });
+      });
+      await linked.getByRole("combobox", { name: "Read chats" }).click();
+      await page.getByRole("option", { name: "Ask first", exact: true }).click();
+      await vi.waitFor(() => {
+        expect(windowsLinks.setAccess).toHaveBeenLastCalledWith({
+          deviceId: `device-${LOCAL_ENVIRONMENT_ID}`,
+          readAccess: "ask",
         });
       });
 

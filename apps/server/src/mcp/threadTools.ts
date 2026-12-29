@@ -213,6 +213,63 @@ export const ThreadMoveResult = Schema.Struct({
 });
 export type ThreadMoveResult = typeof ThreadMoveResult.Type;
 
+/** What thread_search found, and how far it got on each computer. */
+export const ThreadSearchResult = Schema.Struct({
+  outcome: Schema.Literals(["ok", "off", "not_allowed", "refused", "failed"]),
+  detail: Schema.optional(Schema.String),
+  chats: Schema.Array(
+    Schema.Struct({
+      threadId: Schema.String,
+      title: Schema.String,
+      /** For a reply: `[title](link)` opens the chat. */
+      link: Schema.String,
+      computer: Schema.String,
+      project: Schema.String,
+      /** Its last match, or its last message without a query. */
+      lastActivityAt: Schema.String,
+      archived: Schema.optional(Schema.Boolean),
+      /** Its agent is still writing; that reply isn't searched yet. */
+      stillWriting: Schema.optional(Schema.Boolean),
+      /** The newest matches, or its last message without a query. */
+      matches: Schema.Array(
+        Schema.Struct({
+          /** Pass to thread_read to read it in full. */
+          messageId: Schema.String,
+          at: Schema.String,
+          role: Schema.Literals(["user", "assistant"]),
+          snippet: Schema.String,
+          /** The answer its turn ended with. */
+          final: Schema.optional(Schema.Boolean),
+        }),
+      ),
+      note: Schema.optional(Schema.String),
+    }),
+  ),
+  computers: Schema.Array(
+    Schema.Struct({
+      computer: Schema.String,
+      status: Schema.Literals([
+        "checked",
+        "partly",
+        "waiting_for_user",
+        "declined",
+        "off",
+        "offline",
+        "too_old",
+        "failed",
+      ]),
+      /** Its results are current up to here. */
+      through: Schema.optional(Schema.String),
+      reason: Schema.optional(Schema.String),
+    }),
+  ),
+  /** More pages: pass alone as `next`. */
+  next: Schema.optional(Schema.String),
+  /** Every page was read: pass as `since` later for only what changed. */
+  checkpoint: Schema.optional(Schema.String),
+});
+export type ThreadSearchResult = typeof ThreadSearchResult.Type;
+
 const ThreadIdParameter = Schema.String.annotate({
   description: "Thread id from thread_start or thread_list.",
 });
@@ -287,7 +344,7 @@ export const ThreadAgentsTool = loadedOnDemand(
 export const ThreadStartTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_start", {
-      description: `Start up to ${CHILD_THREADS_PER_CALL} parallel threads. Each gets a fresh session and worktree off HEAD (shared folder without git) seeing only its self-contained \`prompt\`. Prefer your or a room agent's model (omit \`agent\` for yours); \`access\` clamps to yours; \`runSetup: false\` skips setup; \`checkout\` shares an idle folder; \`computer\` uses your pushed branch or the linked computer's default. \`reportBack\` (default true) wakes you with replies. Returns immediately; don't poll and end your turn when ready.`,
+      description: `Start up to ${CHILD_THREADS_PER_CALL} parallel threads. Each gets a fresh session and worktree off HEAD (shared folder without git) seeing only its self-contained \`prompt\`. Prefer your or a room agent's model (omit \`agent\` for yours); \`access\` clamps to yours; \`runSetup: false\` skips setup; \`checkout\` shares an idle folder; \`computer\` uses your pushed branch or the linked computer's default. \`reportBack\` (default true) wakes you with replies. Returns at once: don't poll, end your turn when ready.`,
       parameters: Schema.Struct({
         threads: Schema.Array(
           Schema.Struct({
@@ -325,6 +382,29 @@ export const ThreadListTool = loadedOnDemand(
   ),
 );
 
+export const ThreadSearchTool = loadedOnDemand(
+  readsThreads(
+    Tool.make("thread_search", {
+      description:
+        "Find any of the user's chats, open or archived, in every project on this computer and linked ones; never wakes or changes them. `query` finds chats with all its words; omit it to list by last activity. Chats you may read come back now; for the rest the user gets a card and you get a message if they allow it, so don't wait. `computers` says what was and wasn't checked: tell the user about gaps. For \"all chats\", follow `next` to the last page. Pass `checkpoint` as `since` later for only what changed. Cite chats as `[title](link)`.",
+      parameters: Schema.Struct({
+        query: Schema.optionalKey(Schema.String),
+        computer: Schema.optionalKey(
+          Schema.String.annotate({ description: "One computer's name (default: all)." }),
+        ),
+        project: Schema.optionalKey(
+          Schema.String.annotate({ description: "Part of a project's name." }),
+        ),
+        since: Schema.optionalKey(
+          Schema.String.annotate({ description: "A `checkpoint` or an ISO time." }),
+        ),
+        next: Schema.optionalKey(Schema.String),
+      }),
+      success: ThreadSearchResult,
+    }).annotate(Tool.Title, "Search the user's chats"),
+  ),
+);
+
 /** thread_read's way to read one message in full, the same for Threadlines' agents and outside ones. */
 export const ThreadReadMessageFields = {
   messageId: Schema.optionalKey(
@@ -343,9 +423,13 @@ export const ThreadReadTool = loadedOnDemand(
   readsThreads(
     Tool.make("thread_read", {
       description:
-        "Read status and recent messages of another project thread or remote child thread (oldest first; `limit` default 20). Messages clip at 4,000 chars: pass `messageId` and `offset` (`nextOffset`) to read in full, or pass `next` as `after` for newer messages.",
+        'Read status and messages of any chat by id, here or on a linked computer (oldest first; `limit` default 20): its newest page, or `from: "start"`. The user may be asked first. Messages clip at 4,000 chars: pass `messageId` and `offset` (`nextOffset`) to read in full, or pass `next` as `after` for newer messages. `gaps` says what\'s left out.',
       parameters: Schema.Struct({
-        threadId: ThreadIdParameter,
+        threadId: Schema.String.annotate({
+          description: "From thread_start, thread_list or thread_search.",
+        }),
+        computer: Schema.optionalKey(Schema.String),
+        from: Schema.optionalKey(Schema.Literal("start")),
         after: Schema.optionalKey(Schema.Finite),
         limit: Schema.optionalKey(Schema.Finite),
         ...ThreadReadMessageFields,
@@ -520,6 +604,7 @@ export const ThreadToolkit = Toolkit.make(
   ThreadAgentsTool,
   ThreadStartTool,
   ThreadListTool,
+  ThreadSearchTool,
   ThreadReadTool,
   ThreadSendTool,
   ThreadPeerSendTool,

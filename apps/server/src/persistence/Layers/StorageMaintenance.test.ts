@@ -1029,6 +1029,15 @@ layer("StorageMaintenance", (it) => {
             ('plan-del', 'thread-del-full', 'turn-1', '# Plan', ${NOW_ISO}, ${NOW_ISO}),
             ('plan-keep', 'thread-keep-full', 'turn-1', '# Keep', ${NOW_ISO}, ${NOW_ISO})
         `;
+        // Migration 155's triggers number each new message and plan for agents' searches.
+        const changeCount = sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM chat_message_changes
+          WHERE item_id IN (
+            'msg-del-user', 'child-report:req-remote-1', 'plan:plan-del',
+            'msg-keep-user', 'plan:plan-keep'
+          )
+        `;
+        assert.equal((yield* changeCount)[0]?.count, 5);
         yield* sql`
           INSERT INTO projection_turns (
             thread_id, turn_id, state, requested_at, checkpoint_files_json
@@ -1146,6 +1155,8 @@ layer("StorageMaintenance", (it) => {
           assert.equal(delCount?.count, 0, `${table} should be empty for deleted thread`);
           assert.equal(keepCount?.count, 1, `${table} should remain intact for live thread`);
         }
+
+        assert.equal((yield* changeCount)[0]?.count, 2);
 
         // Second pass must execute zero DELETE statements against already-cleaned deleted threads.
         const executedDeletes: string[] = [];

@@ -555,6 +555,10 @@
       "types": "./src/showMe.ts",
       "import": "./src/showMe.ts"
     },
+    "./chatReads": {
+      "types": "./src/chatReads.ts",
+      "import": "./src/chatReads.ts"
+    },
     "./placeHref": {
       "types": "./src/placeHref.ts",
       "import": "./src/placeHref.ts"

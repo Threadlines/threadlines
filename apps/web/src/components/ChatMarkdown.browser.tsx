@@ -1235,6 +1235,8 @@ describe("find in chat reads what ChatMarkdown draws", () => {
         "",
         "Turn on [Agents can start threads](threadlines-place:threads.agentThreads), [](threadlines-place:fleet.worksWith) and [the old switch](threadlines-place:threads.renamedSince).",
         "",
+        "Decided in [Sign the build](threadlines-chat:mac/thread-1), [](threadlines-chat:mac/thread-2) and [a cut link](threadlines-chat:mac).",
+        "",
         "Plain `inline code` and `http://localhost:5173/app` and http://localhost:3000 bare.",
       ].join("\n"),
     },

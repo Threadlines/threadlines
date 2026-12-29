@@ -1,5 +1,6 @@
 import { MessageId, type OrchestrationQueuedFollowUp } from "@threadlines/contracts";
 
+import { isChatReadAnswerMessage } from "./chatReads.ts";
 import { isAgentOrigin } from "./roomAgentRequests.ts";
 import { commandRunIdOfOutputMessage } from "./commandRuns.ts";
 import { secretRequestIdOfAnswerMessage } from "./secretRequests.ts";
@@ -25,6 +26,7 @@ export function isUserQueuedFollowUp(
     !isQuestionAnswerMessageId(item.messageId) &&
     commandRunIdOfOutputMessage(item.messageId) === null &&
     secretRequestIdOfAnswerMessage(item.messageId) === null &&
+    !isChatReadAnswerMessage(item.messageId) &&
     item.scheduledTaskId === undefined &&
     item.afterMove !== true
   );

@@ -81,6 +81,7 @@ import { peerDestinationPreview } from "@threadlines/shared/peerDestination";
 import { type GoalWaitMark, goalWaitOf, turnAboutToStart } from "@threadlines/shared/goalWaitPause";
 import { LEAD_WITHOUT_TOOLS_TEXT, leadRoleText } from "@threadlines/shared/projectLead";
 import {
+  agentChatReadingMode,
   agentInvitesMode,
   agentThreadsMode,
   resolveEffectiveSourceControlSettings,
@@ -2329,14 +2330,14 @@ const make = Effect.gen(function* () {
     // Every other local thread still gets the app guide, alone: asked why
     // it can't start threads, its agent can say where that is turned on.
     const guideTools = !fencedOff && !roomToolsWanted;
-    const [hasLinkedComputers, hasAssistantReceivers] = yield* Effect.all(
+    const [linkedComputers, hasAssistantReceivers] = yield* Effect.all(
       [
-        !fencedOff && threadsOn && Option.isSome(computerLinkRepository)
+        !fencedOff && Option.isSome(computerLinkRepository)
           ? computerLinkRepository.value.list.pipe(
               Effect.map((rows) => rows.some(isUsableLink)),
               Effect.orElseSucceed(() => true),
             )
-          : Effect.succeed(true),
+          : Effect.succeed(undefined),
         project?.kind === "general-chat"
           ? Effect.succeed(false)
           : !fencedOff && Option.isSome(assistantAlertRepository)
@@ -2370,6 +2371,10 @@ const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded" },
     );
+    const hasLinkedComputers = !threadsOn || (linkedComputers ?? true);
+    // As the room endpoint lists them (McpRoomServer's resolveRoomListing).
+    const readsChats =
+      threadsOn || agentChatReadingMode(toolSettings) !== "off" || linkedComputers === true;
     // ACP negotiates native suggestions only at startup. Avoid requesting
     // them where replies go to someone else (shouldSuggestNextMessage). Local
     // samplers and Claude gate each turn.
@@ -2388,6 +2393,7 @@ const make = Effect.gen(function* () {
           inRoom: threadInRoom,
           invitesOn,
           threadsOn,
+          readsChats,
           hasLinkedComputers,
           hasAssistantReceivers,
           hasProjectNotes,
@@ -3154,6 +3160,7 @@ const make = Effect.gen(function* () {
         (yield* mcpSessionRegistry.lastListedRoomScope(sessionKey)) ??
         sessionsStartedRoomScope.get(sessionKey);
       const appToolsExpanded =
+        (readsChats && startedRoomScope?.readsChats === false) ||
         (hasAssistantReceivers && startedRoomScope?.hasAssistantReceivers === false) ||
         (hasProjectNotes && startedRoomScope?.hasProjectNotes === false) ||
         (noteWriteOn && startedRoomScope?.noteWriteOn === false);

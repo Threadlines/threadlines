@@ -1,3 +1,4 @@
+import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { threadlinesAuthor } from "@threadlines/shared/messageAuthor";
 import { pastesCarriedInto } from "@threadlines/shared/pastedText";
 
@@ -11,8 +12,8 @@ const RECALL_LIMIT = 50;
  * What the user wrote in this thread, newest first, the way the composer's Up
  * arrow walks it: their own messages only (no agent's words, side questions,
  * invites, a child thread's report, an outside agent's prompt or what
- * Threadlines wrote for the agent, about a move or to continue after a
- * restart), each one once in a row.
+ * Threadlines wrote for the agent, about a move, chats it may read or to
+ * continue after a restart), each one once in a row.
  */
 export function recallablePrompts(messages: ReadonlyArray<ChatMessage>): string[] {
   const prompts: string[] = [];
@@ -32,6 +33,7 @@ function recalledText(message: ChatMessage): string {
     message.fromThread !== undefined ||
     message.fromOutside !== undefined ||
     threadlinesAuthor(message) !== undefined ||
+    isChatReadAnswerMessage(message.id) ||
     message.sideTurnId !== undefined ||
     message.requestKind !== undefined
   ) {
