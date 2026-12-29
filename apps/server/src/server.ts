@@ -869,9 +869,6 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       ThreadContextSeedBuilderLive,
       AgentPages.layer,
       CommandRuns.layer,
-      // Answers to agents' settings changes; it settles at startup what a
-      // previous run left mid-change.
-      AgentSettingsChanges.layer,
       // Answers to agents' requests for keys; it settles at startup what a
       // previous run left mid-save and sets saved files' expiry timers.
       AgentSecretRequests.layer.pipe(Layer.provide(ProcessRunnerLive)),
@@ -892,14 +889,19 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       // The theme library, over its own tables,
       // and the Showcase, which shares from it and tells it which saves came
       // from the Showcase. Sharing posts through `gh`, like Report a problem.
-      ThemeLibraryLive.pipe(
+      // Settings cards use the same serialized library writes as the gallery.
+      AgentSettingsChanges.layer.pipe(
         Layer.provideMerge(
-          ThemeShowcaseLive.pipe(
-            Layer.provide(ThemeShowcaseRepositoryLive),
-            Layer.provide(GitHubCli.layer.pipe(Layer.provide(VcsProcess.layer))),
+          ThemeLibraryLive.pipe(
+            Layer.provideMerge(
+              ThemeShowcaseLive.pipe(
+                Layer.provide(ThemeShowcaseRepositoryLive),
+                Layer.provide(GitHubCli.layer.pipe(Layer.provide(VcsProcess.layer))),
+              ),
+            ),
+            Layer.provide(ThemeLibraryRepositoryLive),
           ),
         ),
-        Layer.provide(ThemeLibraryRepositoryLive),
       ),
     ).pipe(
       // Getting themes ready, for the library and the theme tools: their

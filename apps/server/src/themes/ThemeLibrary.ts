@@ -29,6 +29,7 @@
 import { randomUUID } from "node:crypto";
 
 import {
+  type SettingsThemeEntry,
   type ThemeContent,
   type ThemeEntry,
   type ThemeEntryIdInput,
@@ -45,6 +46,7 @@ import {
   type ThemeReplaceInput,
   type ThemeSaveInput,
 } from "@threadlines/contracts";
+import { themeEntryMatches } from "@threadlines/shared/settingsEdits";
 import {
   compareThemeRevisions,
   nextThemeRevision,
@@ -84,8 +86,11 @@ export interface ThemeLibraryShape {
    * the new content, at a new revision.
    */
   readonly replace: (input: ThemeReplaceInput) => Effect.Effect<ThemeEntrySummary, ThemeError>;
-  /** Tombstones an entry; deleting a tombstone changes nothing. */
-  readonly delete: (input: ThemeEntryIdInput) => Effect.Effect<ThemeEntrySummary, ThemeError>;
+  /** A card supplies the exact revision the user saw. Manual deletion stays idempotent. */
+  readonly delete: (
+    input: ThemeEntryIdInput,
+    expected?: SettingsThemeEntry,
+  ) => Effect.Effect<ThemeEntrySummary, ThemeError>;
   /** Brings a tombstoned entry back; restoring a live one changes nothing. */
   readonly restore: (input: ThemeEntryIdInput) => Effect.Effect<ThemeEntrySummary, ThemeError>;
   /** Keeps whichever of this computer's copy and the given one wins the revision order. */
@@ -257,17 +262,18 @@ const make = Effect.gen(function* () {
             ),
           );
         const fields = yield* change(entry);
-        if (fields !== null) {
-          yield* repo
-            .putEntry({
-              ...entry,
-              ...fields,
-              ...(yield* nextRevision),
-              updatedAt: yield* nowIso,
-            })
-            .pipe(stored);
-        }
-        return yield* summaryOf(entryId);
+        if (fields === null) return yield* summaryOf(entryId);
+        // A tombstone keeps its content. Read the summary first so a failed
+        // read can never turn a completed deletion into a reported failure.
+        const before = fields.deleted === true ? yield* summaryOf(entryId) : null;
+        const next = {
+          ...entry,
+          ...fields,
+          ...(yield* nextRevision),
+          updatedAt: yield* nowIso,
+        };
+        yield* repo.putEntry(next).pipe(stored);
+        return before ? { ...before, ...next } : yield* summaryOf(entryId);
       }),
     );
 
@@ -310,10 +316,16 @@ const make = Effect.gen(function* () {
       return summary;
     });
 
-  const remove: ThemeLibraryShape["delete"] = (input) =>
+  const remove: ThemeLibraryShape["delete"] = (input, expected) =>
     Effect.gen(function* () {
       const removed: { hash: string | null } = { hash: null };
       const summary = yield* revise(input.entryId, (entry) => {
+        // Compare inside the same write lock as rename, replace, restore and sync.
+        if (expected !== undefined && !themeEntryMatches(expected, entry)) {
+          return Effect.fail(
+            new ThemeError({ detail: "That saved theme changed. Ask for a new request." }),
+          );
+        }
         if (entry.deleted) return Effect.succeed(null);
         removed.hash = entry.hash;
         return Effect.succeed({ deleted: true });

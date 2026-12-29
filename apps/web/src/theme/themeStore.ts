@@ -435,6 +435,11 @@ export function useActiveTheme(): ActiveTheme {
   return useThemeSelector((state) => state.active);
 }
 
+/** A recovery window deliberately ignores the device's saved choice. */
+export function useThemeBypass(): boolean {
+  return useThemeSelector((state) => state.bypass);
+}
+
 export function useThemeTrial(): ThemeTrial | null {
   return useThemeSelector((state) => state.trial);
 }

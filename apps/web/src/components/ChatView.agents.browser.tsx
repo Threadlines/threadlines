@@ -32,6 +32,7 @@ import {
 } from "@threadlines/contracts";
 import { createModelCapabilities } from "@threadlines/shared/model";
 import { secretAnswerMessageId } from "@threadlines/shared/secretRequests";
+import { themeActionValue } from "@threadlines/shared/settingsEdits";
 import * as Effect from "effect/Effect";
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -100,6 +101,14 @@ import {
 import { selectSidebarThreadSummaryByRef, useStore } from "../store";
 import { resolveThreadStatusPill } from "./Sidebar.logic";
 import { readThemePreference } from "../hooks/useTheme";
+import {
+  applyThemePick,
+  endThemeTrial,
+  readThemeState,
+  rememberSystemPair,
+  startThemeTrial,
+} from "../theme/themeStore";
+import { useThemeLibraryStore } from "../themeLibrary/themeLibraryState";
 import { nextFrames } from "../lib/frameProbe.browser-harness";
 
 vi.mock("../lib/gitStatusState", () => ({
@@ -2397,6 +2406,320 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       });
       return { promise, resolve };
     };
+
+    it("previews both System modes and commits the pair together after approval", async () => {
+      localStorage.setItem("threadlines:theme", "dark");
+      const themeAction = {
+        kind: "pair",
+        light: { kind: "starter", id: "meadow" },
+        dark: { kind: "starter", id: "aurora" },
+      } as const;
+      const request = settingsRequest("settings-request-pair", [
+        { place: "appearance.systemThemes", value: themeActionValue(themeAction), themeAction },
+      ]);
+      const answer = deferred<unknown>();
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: snapshotWith([request]),
+        resolveRpc: (body) =>
+          body._tag === WS_METHODS.settingsChangeRespond ? answer.promise : undefined,
+      });
+      try {
+        const card = await panel();
+        await vi.waitFor(() => expect(card.textContent).toContain("Light → Meadow"));
+        expect(card.textContent).toContain("Dark → Aurora");
+        expect(card.textContent).toContain("switch from Dark to System");
+        expect(card.textContent).toContain("Same theme on all my devices");
+        expect(button(card, "Delete")).toBeUndefined();
+
+        button(card, "Change").click();
+        await vi.waitFor(() => expect(respondRequests()).toHaveLength(1));
+        expect(readThemeState().committed).toEqual({ kind: "builtin", id: "dark" });
+        answer.resolve({ outcome: "changed", makeDeviceChanges: true });
+        await vi.waitFor(() => expect(readThemeState().committed).toEqual(themeAction), {
+          timeout: 8000,
+        });
+        expect(readThemeState().systemPair).toEqual(themeAction);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it.each(["failed", "uncertain"] as const)(
+      "keeps the device theme when the live pair result is %s before the answer",
+      async (ending) => {
+        localStorage.setItem("threadlines:theme", "dark");
+        const themeAction = {
+          kind: "pair",
+          light: { kind: "builtin", id: "light" },
+          dark: { kind: "builtin", id: "dark" },
+        } as const;
+        const request = settingsRequest(`settings-pair-${ending}`, [
+          { place: "appearance.systemThemes", value: themeActionValue(themeAction), themeAction },
+        ]);
+        const answer = deferred<unknown>();
+        const mounted = await mountChatView({
+          viewport: DEFAULT_VIEWPORT,
+          snapshot: snapshotWith([request]),
+          resolveRpc: (body) =>
+            body._tag === WS_METHODS.settingsChangeRespond ? answer.promise : undefined,
+        });
+        try {
+          button(await panel(), "Change").click();
+          await vi.waitFor(() => expect(respondRequests()).toHaveLength(1));
+          const claim = respondRequests()[0]!["claim"] as { claimId: string; deviceLabel: string };
+          sendLive("thread.settings-change-claimed", {
+            threadId: THREAD_ID,
+            requestId: request.requestId,
+            claim,
+            claimedAt: isoAt(302),
+          });
+          await vi.waitFor(async () =>
+            expect(button(await panel(), "Changing…").disabled).toBe(true),
+          );
+
+          sendLive("thread.settings-change-settled", {
+            threadId: THREAD_ID,
+            requestId: request.requestId,
+            ending,
+            settledAt: isoAt(303),
+          });
+
+          await vi.waitFor(() =>
+            expect(document.querySelector('[data-testid="settings-change-panel"]')).toBeNull(),
+          );
+          expect(readThemePreference()).toBe("dark");
+          expect(reportRequests()).toHaveLength(0);
+        } finally {
+          answer.resolve({ outcome: ending, makeDeviceChanges: false });
+          await mounted.cleanup();
+        }
+      },
+    );
+
+    it("shows the active System defaults when a previous pair is remembered", async () => {
+      const themeAction = {
+        kind: "pair",
+        light: { kind: "starter", id: "meadow" },
+        dark: { kind: "starter", id: "aurora" },
+      } as const;
+      rememberSystemPair(themeAction);
+      applyThemePick({ kind: "builtin", id: "system" }, null);
+      const request = settingsRequest("settings-active-system", [
+        { place: "appearance.systemThemes", value: themeActionValue(themeAction), themeAction },
+      ]);
+
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: snapshotWith([request]),
+      });
+
+      try {
+        const card = await panel();
+        await vi.waitFor(() => expect(card.textContent).toContain("Light → Meadow"));
+        expect(card.textContent).toContain("Dark → Aurora");
+        expect(card.textContent).toContain("remembers Meadow and Aurora");
+        expect(respondRequests()).toHaveLength(0);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it("identifies the System side that will stay the same", async () => {
+      applyThemePick({ kind: "builtin", id: "system" }, null);
+      const themeAction = {
+        kind: "pair",
+        light: { kind: "builtin", id: "light" },
+        dark: { kind: "starter", id: "aurora" },
+      } as const;
+      const request = settingsRequest("settings-same-light", [
+        { place: "appearance.systemThemes", value: themeActionValue(themeAction), themeAction },
+      ]);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: snapshotWith([request]),
+      });
+      try {
+        const card = await panel();
+        await vi.waitFor(() => expect(card.textContent).toContain("Already Light"));
+        expect(card.textContent).toContain("Dark → Aurora");
+        expect(respondRequests()).toHaveLength(0);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    const dusk = {
+      kind: "library",
+      entryId: "dusk-entry",
+      hash: "a".repeat(64),
+      name: "Dusk",
+      revision: 4,
+      revisedBy: "desk",
+      base: "dark",
+    } as const;
+    const duskEntry = {
+      ...dusk,
+      deleted: false,
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+      backdropMode: null,
+      background: "#251934",
+      foreground: "#ede5fa",
+      accent: "#cc9aff",
+      thumbnail: null,
+    };
+    const deleteDusk = {
+      place: "appearance.themes",
+      value: dusk.name,
+      themeAction: { kind: "delete", theme: dusk },
+    } as const;
+
+    it.each([
+      { choice: "Not now", allow: false, outcome: "declined", claim: undefined },
+      {
+        choice: "Delete",
+        allow: true,
+        outcome: "changed",
+        claim: expect.objectContaining({ deleteThemeEntryId: dusk.entryId }),
+      },
+    ])(
+      "confirms only the saved theme shown on the phone card: $choice",
+      async ({ choice, allow, outcome, claim }) => {
+        const request = settingsRequest(`settings-delete-${choice}`, [deleteDusk]);
+        const mounted = await mountChatView({
+          viewport: PHONE_VIEWPORT,
+          snapshot: snapshotWith([request]),
+          resolveRpc: (body) =>
+            body._tag === WS_METHODS.settingsChangeRespond
+              ? { outcome, makeDeviceChanges: allow }
+              : undefined,
+        });
+        try {
+          useThemeLibraryStore.getState().put(LOCAL_ENVIRONMENT_ID, { entries: [duskEntry] });
+          const card = await panel();
+          await vi.waitFor(() => expect(card.querySelector("[data-theme-preview]")).not.toBeNull());
+          expect(card.textContent).toContain("Dusk");
+          expect(card.textContent).toContain("every computer");
+          expect(button(card, "Change")).toBeUndefined();
+
+          button(card, choice).click();
+          await vi.waitFor(() => expect(respondRequests()).toHaveLength(1));
+          const sent = respondRequests()[0]!;
+          expect(sent.allow).toBe(allow);
+          expect(sent.claim).toEqual(claim);
+          expect(wsRequests.some((item) => item._tag === WS_METHODS.themesDelete)).toBe(false);
+        } finally {
+          useThemeLibraryStore.getState().keepOnly(new Set());
+          await mounted.cleanup();
+        }
+      },
+    );
+
+    it("distinguishes deleting a remembered System theme from changing the active pair", async () => {
+      const current = {
+        kind: "pair",
+        light: { kind: "starter", id: "meadow" },
+        dark: { kind: "starter", id: "aurora" },
+      } as const;
+      const request = settingsRequest("settings-delete-remembered", [deleteDusk]);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: snapshotWith([]),
+        resolveRpc: (body) =>
+          body._tag === WS_METHODS.settingsChangeRespond
+            ? { outcome: "changed", makeDeviceChanges: true }
+            : undefined,
+      });
+      try {
+        applyThemePick(current, null);
+        rememberSystemPair({
+          kind: "pair",
+          light: { kind: "builtin", id: "light" },
+          dark: { ...dusk, environmentId: LOCAL_ENVIRONMENT_ID },
+        });
+        sendLive("thread.settings-change-requested", { threadId: THREAD_ID, request });
+        const card = await panel();
+        useThemeLibraryStore.getState().put(LOCAL_ENVIRONMENT_ID, { entries: [duskEntry] });
+        await vi.waitFor(() => expect(button(card, "Delete").disabled).toBe(false));
+        expect(card.textContent).not.toContain("System will use Dark");
+        expect(card.textContent).toContain("clear its remembered System pair");
+        expect(card.textContent).toContain("Your current theme will stay the same");
+
+        button(card, "Delete").click();
+        await vi.waitFor(() => expect(readThemeState().systemPair).toBeNull());
+        expect(readThemeState().committed).toEqual(current);
+      } finally {
+        useThemeLibraryStore.getState().keepOnly(new Set());
+        await mounted.cleanup();
+      }
+    });
+
+    it("names the saved theme while a trial prevents approval", async () => {
+      const request = settingsRequest("settings-delete-trial", [deleteDusk]);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: snapshotWith([]),
+      });
+      const trial = startThemeTrial({ choice: { kind: "builtin", id: "light" }, manifest: null });
+      try {
+        sendLive("thread.settings-change-requested", { threadId: THREAD_ID, request });
+        const card = await panel();
+        await vi.waitFor(() => expect(card.textContent).toContain("Finish trying the theme"));
+        expect(card.textContent).toContain("Dusk");
+        expect(button(card, "Delete").disabled).toBe(true);
+        expect(respondRequests()).toHaveLength(0);
+      } finally {
+        endThemeTrial(trial.id);
+        await mounted.cleanup();
+      }
+    });
+
+    it("waits for the first library snapshot before enabling Delete", async () => {
+      const request = settingsRequest("settings-delete-loading", [deleteDusk]);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: snapshotWith([request]),
+      });
+      const library = useThemeLibraryStore.getState();
+      try {
+        library.keepOnly(new Set());
+        const card = await panel();
+        await vi.waitFor(() => expect(card.textContent).toContain("Waiting for this computer"));
+        expect(button(card, "Delete").disabled).toBe(true);
+
+        library.put(LOCAL_ENVIRONMENT_ID, { entries: [duskEntry] });
+
+        await vi.waitFor(() => expect(button(card, "Delete").disabled).toBe(false));
+        expect(card.textContent).not.toContain("Waiting for this computer");
+        expect(respondRequests()).toHaveLength(0);
+      } finally {
+        library.keepOnly(new Set());
+        await mounted.cleanup();
+      }
+    });
+
+    it("disables Delete when the saved theme changes while the card is open", async () => {
+      const request = settingsRequest("settings-delete-stale", [deleteDusk]);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: snapshotWith([request]),
+      });
+      try {
+        const library = useThemeLibraryStore.getState();
+        library.put(LOCAL_ENVIRONMENT_ID, { entries: [duskEntry] });
+        const card = await panel();
+        await vi.waitFor(() => expect(button(card, "Delete").disabled).toBe(false));
+        library.put(LOCAL_ENVIRONMENT_ID, { entries: [{ ...duskEntry, revision: 5 }] });
+        await vi.waitFor(() => expect(button(card, "Delete").disabled).toBe(true));
+        expect(card.textContent).toContain("Ask the agent for a new request");
+        button(card, "Delete").click();
+        expect(respondRequests()).toHaveLength(0);
+      } finally {
+        useThemeLibraryStore.getState().keepOnly(new Set());
+        await mounted.cleanup();
+      }
+    });
 
     it("shows each setting and where it lands, and makes this device's changes once its claim wins", async () => {
       localStorage.setItem("threadlines:theme", "dark");

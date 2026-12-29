@@ -11,6 +11,7 @@ import type {
   SettingsChangeDeviceReport,
   SettingsChangeItem,
   SettingsChangeValue,
+  SettingsThemeAction,
 } from "@threadlines/contracts";
 import {
   type EditValue,
@@ -138,9 +139,13 @@ export function checkDeviceChanges(
   request: Pick<OrchestrationSettingsChangeRequest, "changes">,
   device: SettingsChangeDevice,
 ): SettingsChangeDeviceCheck {
-  const changes = request.changes.filter((change) => settingsChangeLands(change) === "device");
+  // Filtering out computer settings must never turn a mixed request into a
+  // valid, standalone approval for a theme action.
+  const changes = request.changes.some((change) => change.themeAction !== undefined)
+    ? request.changes
+    : request.changes.filter((change) => settingsChangeLands(change) === "device");
   if (changes.length === 0) return { kind: "ready", edits: [] };
-  const checked = checkEdits(changes.map(({ place, value }) => ({ place, value })));
+  const checked = checkEdits(changes);
   if (!("edits" in checked)) return { kind: "update" };
   const needsDesktop = checked.edits.some(({ place }) => {
     const spec = placeById(place);
@@ -217,7 +222,49 @@ export function settingsChangeResultNotice(input: {
     readonly detail?: string | undefined;
   };
   readonly device: SettingsChangeDeviceReport | null;
+  readonly themeAction?: SettingsThemeAction | undefined;
 }): SettingsChangeNotice {
+  // Deletion itself happens on the computer. Only the local fallback can fail afterwards.
+  const { themeAction, computer, device } = input;
+  if (themeAction) {
+    const deleting = themeAction.kind === "delete";
+    if (computer.ending !== "changed") {
+      const uncertain = computer.ending === "uncertain" && deleting;
+      return {
+        type: "warning",
+        title: uncertain
+          ? "Check your theme library"
+          : deleting
+            ? "Theme not deleted"
+            : "System themes didn't change",
+        description: computer.detail
+          ? sentence(computer.detail)
+          : uncertain
+            ? "Couldn't confirm the deletion."
+            : "Ask the agent for a new request.",
+      };
+    }
+    if (!device?.applied.length) {
+      return {
+        type: "warning",
+        title: deleting
+          ? "Theme deleted. Check this device’s theme."
+          : "System themes didn't change",
+        description: device?.failed[0]?.detail ?? "Check your theme in Appearance.",
+      };
+    }
+    return deleting
+      ? {
+          type: "success",
+          title: "Theme deleted",
+          description: `${themeAction.theme.name} was removed from your library.`,
+        }
+      : {
+          type: "success",
+          title: "System themes changed",
+          description: input.lines[0]?.to ?? "This device now follows System.",
+        };
+  }
   const computerLines = input.lines.filter((line) => line.lands === "computer");
   const deviceLines = input.lines.filter((line) => line.lands === "device");
   const applied = new Set(input.device?.applied ?? []);

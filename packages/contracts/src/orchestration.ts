@@ -46,6 +46,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { PullRequestMergeMethod } from "./pullRequest.ts";
 import { ProjectRevisionFileResult } from "./project.ts";
 import { TerminalReuseIds } from "./terminal.ts";
+import { ThemeBase, ThemeContentHash, ThemeEntryId } from "./themes.ts";
 import {
   AwaitedWorkflowProgress,
   OrchestrationWorkflowRun,
@@ -1941,11 +1942,44 @@ export type OrchestrationCommandRequest = typeof OrchestrationCommandRequest.Typ
 export const SettingsChangeValue = Schema.Union([Schema.Boolean, Schema.String, Schema.Number]);
 export type SettingsChangeValue = typeof SettingsChangeValue.Type;
 
+/** Bind an approval to a saved copy and its exact revision, without copying art into chat. */
+export const SettingsThemeEntry = Schema.Struct({
+  kind: Schema.Literal("library"),
+  entryId: ThemeEntryId,
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(60)),
+  hash: ThemeContentHash,
+  revision: NonNegativeInt,
+  revisedBy: TrimmedNonEmptyString,
+  base: ThemeBase,
+});
+export type SettingsThemeEntry = typeof SettingsThemeEntry.Type;
+
+/** A System slot can also use a theme shipped with the app. */
+export const SettingsThemeSide = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("builtin"), id: ThemeBase }),
+  Schema.Struct({ kind: Schema.Literal("starter"), id: TrimmedNonEmptyString }),
+  SettingsThemeEntry,
+]);
+export type SettingsThemeSide = typeof SettingsThemeSide.Type;
+
+/** A complete System pair or a single deletion, each confirmed on its own card. */
+export const SettingsThemeAction = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("pair"),
+    light: SettingsThemeSide,
+    dark: SettingsThemeSide,
+  }),
+  Schema.Struct({ kind: Schema.Literal("delete"), theme: SettingsThemeEntry }),
+]);
+export type SettingsThemeAction = typeof SettingsThemeAction.Type;
+
 /** One setting on a card. */
 export const SettingsChangeItem = Schema.Struct({
   /** A place id from the catalog (packages/shared/src/appPlaces.ts) agents may change. */
   place: TrimmedNonEmptyString,
   value: SettingsChangeValue,
+  /** The server resolved these targets. The scalar value stays readable on older clients. */
+  themeAction: Schema.optional(SettingsThemeAction),
   /** Computer settings only: the value when the agent asked, checked again on Change. */
   from: Schema.optional(SettingsChangeValue),
 });
@@ -1982,6 +2016,8 @@ export type SettingsChangeDeviceReport = typeof SettingsChangeDeviceReport.Type;
 /** The app that pressed Change: only it makes the device changes, once its claim wins. */
 export const SettingsChangeClaim = Schema.Struct({
   claimId: TrimmedNonEmptyString,
+  /** Only the dedicated Delete button confirms removal of this library entry. */
+  deleteThemeEntryId: Schema.optional(ThemeEntryId),
   /** That app's device, read after "on" in the agent's note: "iPhone", "Chrome on macOS", a computer's name. */
   deviceLabel: TrimmedNonEmptyString,
 });
