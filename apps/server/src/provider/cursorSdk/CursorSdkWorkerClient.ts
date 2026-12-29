@@ -177,12 +177,8 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
     return previous ? Fiber.interrupt(previous) : Effect.void;
   });
 
-  const failPendingAndClose = (worker: ActiveWorkerProcess, reason: string) => {
-    if (worker.closed) return;
-    worker.closed = true;
-    if (activeWorker === worker) {
-      activeWorker = null;
-    }
+  /** Fails what still waits on this worker and tells its sessions they are over. */
+  const abandonWorker = (worker: ActiveWorkerProcess, reason: string, planned: boolean) => {
     for (const [id, deferred] of worker.pending.entries()) {
       worker.pending.delete(id);
       Deferred.doneUnsafe(
@@ -197,7 +193,20 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
         ),
       );
     }
-    PubSub.publishUnsafe(eventsPubSub, { type: "worker.exited", detail: reason });
+    PubSub.publishUnsafe(eventsPubSub, {
+      type: "worker.exited",
+      detail: reason,
+      ...(planned ? { planned: true as const } : {}),
+    });
+  };
+
+  const failPendingAndClose = (worker: ActiveWorkerProcess, reason: string) => {
+    if (worker.closed) return;
+    worker.closed = true;
+    if (activeWorker === worker) {
+      activeWorker = null;
+    }
+    abandonWorker(worker, reason, false);
     void Effect.runPromise(Scope.close(worker.leaseScope, Exit.void).pipe(Effect.ignore));
   };
 
@@ -649,6 +658,13 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
         }),
       );
       if (target) {
+        // The next worker knows none of this one's sessions, so end them before a message
+        // reaches it.
+        abandonWorker(
+          target,
+          "Grok Build restarted to load another version, so this turn ended early. Try again.",
+          true,
+        );
         yield* stopWorker(target);
       }
     }),

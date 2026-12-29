@@ -477,7 +477,11 @@ export interface DetectedBackgroundRunState {
   urls: ReadonlyArray<string>;
   pids?: ReadonlyArray<number> | undefined;
   command?: string | null | undefined;
+  /** The agent's commands that started it: `npm run dev` for the `node server.mjs` it runs. */
+  startedByCommands?: ReadonlyArray<string> | undefined;
 }
+
+type DetectedRunCommands = Pick<DetectedBackgroundRunState, "command" | "startedByCommands">;
 
 function stripOuterCommandQuotes(command: string): string {
   const trimmed = command.trim();
@@ -707,12 +711,13 @@ export function backgroundRunIntentLabelFromCommand(
 /**
  * The provider-tracked run a detected process stands in for: the same
  * process, else the same page, else the same command. The detected row
- * replaces it in the list, so it carries that run's name and output file
- * forward. The surest match wins: two runs can share a command (two dev
- * servers) but never a process.
+ * replaces it in the list, so it carries that run's name, output file and Stop
+ * forward (`withMatchedProviderRuns`). The surest match wins: two runs can
+ * share a command (two dev servers) but never a process.
  */
 export function matchDetectedProviderRun(input: {
   readonly command: string | null | undefined;
+  readonly startedByCommands?: ReadonlyArray<string> | undefined;
   readonly urls?: ReadonlyArray<string> | undefined;
   readonly pid?: number | null | undefined;
   readonly providerBackgroundRuns: ReadonlyArray<ProviderBackgroundRunState>;
@@ -722,13 +727,64 @@ export function matchDetectedProviderRun(input: {
   return (
     (pid != null ? runs.find((run) => run.pids.includes(pid)) : undefined) ??
     runs.find((run) => urls.some((url) => run.urls.includes(url))) ??
-    runs.find(
-      (run) =>
-        backgroundRunCommandsMatch(run.command, input.command) ||
-        run.commandHints.some((hint) => backgroundRunCommandsMatch(hint, input.command)),
-    ) ??
+    runs.find((run) => providerRunIsDetected(run, input)) ??
     null
   );
+}
+
+function detectedRunCommands(run: DetectedRunCommands): ReadonlyArray<string> {
+  return [...(run.command ? [run.command] : []), ...(run.startedByCommands ?? [])];
+}
+
+function providerRunIsDetected(
+  run: ProviderBackgroundRunState,
+  detected: DetectedRunCommands,
+): boolean {
+  return detectedRunCommands(detected).some((command) => providerRunHasCommand(run, command));
+}
+
+function providerRunHasCommand(
+  run: ProviderBackgroundRunState,
+  command: string | null | undefined,
+): boolean {
+  return (
+    backgroundRunCommandsMatch(run.command, command) ||
+    run.commandHints.some((hint) => backgroundRunCommandsMatch(hint, command))
+  );
+}
+
+/**
+ * Detected processes' rows with the name, output file and Stop of the provider runs they replace.
+ * Two servers can share a command, so a row matched by command alone takes the run's Stop only
+ * when no other row or run could be meant. Without it, Stop ends the row's own process.
+ */
+export function withMatchedProviderRuns<
+  T extends DetectedBackgroundRunState & { readonly pid?: number | null | undefined },
+>(
+  detectedRuns: ReadonlyArray<T>,
+  providerBackgroundRuns: ReadonlyArray<ProviderBackgroundRunState>,
+): Array<T & Partial<Pick<ProviderBackgroundRunState, "label" | "outputFile" | "providerTaskId">>> {
+  const matches = detectedRuns.map((run) =>
+    matchDetectedProviderRun({ ...run, command: run.command ?? "", providerBackgroundRuns }),
+  );
+  return detectedRuns.map((run, index) => {
+    const match = matches[index];
+    if (!match) return run;
+    const sameProcessOrPage =
+      (run.pid != null && match.pids.includes(run.pid)) ||
+      run.urls.some((url) => match.urls.includes(url));
+    const onlyPair =
+      matches.filter((other) => other === match).length === 1 &&
+      providerBackgroundRuns.filter((other) => providerRunIsDetected(other, run)).length === 1;
+    return {
+      ...run,
+      label: match.label,
+      outputFile: match.outputFile ?? null,
+      ...(match.providerTaskId !== undefined && (sameProcessOrPage || onlyPair)
+        ? { providerTaskId: match.providerTaskId }
+        : {}),
+    };
+  });
 }
 
 export function deriveDetectedBackgroundRunLabel(input: {
@@ -759,14 +815,12 @@ export function filterUnresolvedProviderBackgroundRuns<
 }): T[] {
   const detectedUrlSet = new Set(input.detectedBackgroundRuns.flatMap((run) => run.urls));
   const detectedPidSet = new Set(input.detectedBackgroundRuns.flatMap((run) => run.pids ?? []));
+  const detectedCommands = input.detectedBackgroundRuns.flatMap(detectedRunCommands);
   const detectedCommandSet = new Set(
-    input.detectedBackgroundRuns
-      .map((run) => commandFingerprint(run.command))
+    detectedCommands
+      .map((command) => commandFingerprint(command))
       .filter((command): command is string => command !== null),
   );
-  const detectedCommands = input.detectedBackgroundRuns
-    .map((run) => run.command)
-    .filter((command): command is string => Boolean(command));
   return input.providerBackgroundRuns.filter((run) => {
     if (run.urls.length > 0) {
       return !run.urls.every((url) => detectedUrlSet.has(url));
@@ -781,13 +835,7 @@ export function filterUnresolvedProviderBackgroundRuns<
     if (run.commandHints.some((hint) => detectedCommandSet.has(commandFingerprint(hint) ?? ""))) {
       return false;
     }
-    if (
-      detectedCommands.some(
-        (detectedCommand) =>
-          backgroundRunCommandsMatch(run.command, detectedCommand) ||
-          run.commandHints.some((hint) => backgroundRunCommandsMatch(hint, detectedCommand)),
-      )
-    ) {
+    if (detectedCommands.some((detectedCommand) => providerRunHasCommand(run, detectedCommand))) {
       return false;
     }
     return true;

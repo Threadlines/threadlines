@@ -65,19 +65,24 @@ import {
 import { cursorSdkToolsDir } from "./CursorSdkPaths.ts";
 
 export const CURSOR_SDK_PACKAGE_NAME = "@cursor/sdk";
-export const CURSOR_SDK_PINNED_VERSION = "1.6.0";
+export const CURSOR_SDK_PINNED_VERSION = "1.7.0";
 export const MINIMUM_CURSOR_TOOL_APPROVAL_VERSION = "1.6.0";
+/** The first version whose Smart Auto follows rules in a project's `.cursor/permissions.json`. */
+const MINIMUM_CURSOR_PROJECT_AUTO_RULES_VERSION = "1.7.0";
 
 export const CURSOR_SDK_PEER_ZOD_VERSION = "4.6.7";
 export const CURSOR_SDK_UPDATE_LOCK = "cursor-sdk-runtime";
 
-export function cursorSdkSupportsToolApprovals(version: string | undefined): boolean {
-  return (
-    version !== undefined &&
-    parseSemver(version) !== null &&
-    compareSemverVersions(version, MINIMUM_CURSOR_TOOL_APPROVAL_VERSION) >= 0
-  );
-}
+const isAtLeast = (version: string | undefined, minimum: string): boolean =>
+  version !== undefined &&
+  parseSemver(version) !== null &&
+  compareSemverVersions(version, minimum) >= 0;
+
+export const cursorSdkSupportsToolApprovals = (version: string | undefined): boolean =>
+  isAtLeast(version, MINIMUM_CURSOR_TOOL_APPROVAL_VERSION);
+
+export const cursorSdkReadsProjectAutoRules = (version: string | undefined): boolean =>
+  isAtLeast(version, MINIMUM_CURSOR_PROJECT_AUTO_RULES_VERSION);
 
 /** Platforms for which `@cursor/sdk` publishes a native platform package. */
 const CURSOR_SDK_PLATFORM_PACKAGES: Readonly<Record<string, string>> = {

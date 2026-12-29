@@ -2234,6 +2234,23 @@ describe("deriveWorkLogEntries", () => {
     });
   });
 
+  it("notes a project's own rules for Auto as a calm line, not a warning", () => {
+    const message = "This project's .cursor/permissions.json has 1 allow rule for Smart Auto.";
+    const [entry] = deriveWorkLogEntries([
+      makeActivity({
+        id: "project-rules",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        kind: "runtime.warning",
+        summary: "Runtime warning",
+        tone: "warning",
+        turnId: "turn-1",
+        payload: { message, warningKind: "project-auto-rules" },
+      }),
+    ]);
+    expect(entry).toMatchObject({ tone: "info", label: message });
+    expect(entry?.detail).toBeUndefined();
+  });
+
   it("keeps unrelated runtime warnings as separate rows", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

@@ -1334,6 +1334,51 @@ function descendantPidsForMatches(input: {
   return result;
 }
 
+/** Whether a process's command line holds a command whole: not `npm run dev` in `pnpm run dev:api`. */
+function runsCommand(commandLine: string, command: string): boolean {
+  const start = commandLine.lastIndexOf(command);
+  return (
+    start >= 0 &&
+    !/[\w.-]/.test(commandLine[start - 1] ?? "") &&
+    !/[\w:./-]/.test(commandLine[start + command.length] ?? "")
+  );
+}
+
+/**
+ * The hinted commands that started a process: `npm run dev` for the `node server.mjs` it runs. The
+ * nearest parent running one decides, so two servers keep apart. Two hints can name the same
+ * command, as `cd web && npm run dev` and `cd api && npm run dev` do. None when the process runs a
+ * hinted command itself.
+ */
+function commandHintsThatStarted(input: {
+  readonly pid: number;
+  readonly serverPid: number;
+  readonly processRowsByPid: ReadonlyMap<number, ProcessRow>;
+  readonly commandHints: ReadonlyArray<string>;
+}): string[] {
+  const hints = input.commandHints
+    // A command's last step is the one that keeps running.
+    .map((hint) => ({
+      hint,
+      command: normalizeCommandSearchText(hint.split(/&&|;/).at(-1) ?? hint),
+    }))
+    .filter(({ command }) => command.length >= 6);
+  const visited = new Set<number>([input.serverPid]);
+  let row = input.processRowsByPid.get(input.pid);
+  while (row && !visited.has(row.pid)) {
+    visited.add(row.pid);
+    const commandLine = normalizeCommandSearchText(row.command);
+    const matches = hints.filter(({ command }) => runsCommand(commandLine, command));
+    if (matches.length > 0) {
+      if (row.pid === input.pid) return [];
+      const longest = Math.max(...matches.map(({ command }) => command.length));
+      return matches.filter(({ command }) => command.length === longest).map(({ hint }) => hint);
+    }
+    row = input.processRowsByPid.get(row.ppid);
+  }
+  return [];
+}
+
 const processOnlyWrapperExecutables = new Set([
   "bash",
   "cmd",
@@ -1575,6 +1620,16 @@ export function resolveBackgroundRunsFromListeningPorts(input: {
     ).values(),
   ];
 
+  const startedBy = (pid: number) => {
+    const startedByCommands = commandHintsThatStarted({
+      pid,
+      serverPid,
+      processRowsByPid,
+      commandHints: input.commandHints ?? [],
+    });
+    return startedByCommands.length > 0 ? { startedByCommands } : {};
+  };
+
   return {
     runs: [
       ...[...rowsByPort.values()].map((row) => {
@@ -1589,6 +1644,7 @@ export function resolveBackgroundRunsFromListeningPorts(input: {
           port: row.port,
           pid: row.pid,
           command,
+          ...startedBy(row.pid),
           detail: `PID ${row.pid} on localhost:${row.port} - ${command}`,
           ...(processElapsedByPid.get(row.pid)
             ? { elapsed: processElapsedByPid.get(row.pid) }
@@ -1607,6 +1663,7 @@ export function resolveBackgroundRunsFromListeningPorts(input: {
           port: null,
           pid: row.pid,
           command,
+          ...startedBy(row.pid),
           detail: `PID ${row.pid} - ${command}`,
           ...(processElapsedByPid.get(row.pid)
             ? { elapsed: processElapsedByPid.get(row.pid) }
@@ -1699,7 +1756,7 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
           return port === null ? [] : [port];
         });
         const queryAllPorts = ports.length === 0 && commandHints.length > 0;
-        const [portRows, processRows] = yield* Effect.all(
+        const [portRows, recentProcessRows] = yield* Effect.all(
           [
             readListeningPortRows(ports, { all: queryAllPorts }).pipe(
               Effect.withTracerEnabled(false),
@@ -1715,6 +1772,18 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
           ],
           { concurrency: "unbounded" },
         );
+        // The shared list can be older than the ports, and miss a server that only just started.
+        const missesOwner = portRows.some(
+          ({ port, pid }) =>
+            ports.includes(port) && !recentProcessRows.some((row) => row.pid === pid),
+        );
+        const processRows = missesOwner
+          ? yield* readAllProcessRows().pipe(
+              Effect.withTracerEnabled(false),
+              provideSpawnerEnv,
+              Effect.catch(() => Effect.succeed(recentProcessRows)),
+            )
+          : recentProcessRows;
         const result = resolveBackgroundRunsFromListeningPorts({
           urls: input.urls,
           pids,

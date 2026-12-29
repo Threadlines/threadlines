@@ -683,6 +683,52 @@ describe("ProcessDiagnostics", () => {
     expect(result.runs.map((run) => run.elapsed)).toEqual(["02:13", "00:37"]);
   });
 
+  it("names the hinted command that started a server running under another name", () => {
+    const processRow = (
+      pid: number,
+      ppid: number,
+      command: string,
+    ): ProcessDiagnostics.ProcessRow => ({
+      pid,
+      ppid,
+      pgid: pid,
+      status: "S",
+      cpuPercent: 0,
+      rssBytes: 1024,
+      elapsed: "",
+      command,
+    });
+    const commandHints = ["npm run dev", "npm run dev:api", "cd docs && pnpm run dev"];
+    const result = ProcessDiagnostics.resolveBackgroundRunsFromListeningPorts({
+      urls: [5173, 5174, 5175, 5176].map((port) => `http://localhost:${port}`),
+      commandHints,
+      serverPid: 100,
+      processRows: [
+        processRow(200, 100, "npm run dev   "),
+        processRow(201, 200, "node server.mjs"),
+        processRow(300, 100, "/bin/zsh -c npm run dev:api"),
+        processRow(301, 300, "node api.mjs"),
+        processRow(400, 100, "node /opt/bin/pnpm run dev"),
+        processRow(401, 400, "node docs.mjs"),
+        // Nothing the agent started.
+        processRow(500, 1, "node other.mjs"),
+      ],
+      portRows: [
+        { port: 5173, pid: 201, command: "node" },
+        { port: 5174, pid: 301, command: "node" },
+        { port: 5175, pid: 401, command: "node" },
+        { port: 5176, pid: 500, command: "node" },
+      ],
+    });
+
+    expect(result.runs.map((run) => [run.pid, run.startedByCommands])).toEqual([
+      [201, ["npm run dev"]],
+      [301, ["npm run dev:api"]],
+      [401, ["cd docs && pnpm run dev"]],
+      [500, undefined],
+    ]);
+  });
+
   it("uses structured command hints to resolve agent-owned background processes", () => {
     const result = ProcessDiagnostics.resolveBackgroundRunsFromListeningPorts({
       urls: [],
@@ -856,6 +902,48 @@ describe("ProcessDiagnostics", () => {
 
     expect(result.runs).toEqual([]);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "reads the processes again when a server started after the shared list was read",
+    async () => {
+      let processReads = 0;
+      const spawnerLayer = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag === "StandardCommand" && command.command === "lsof") {
+            return Effect.succeed(mockHandle({ stdout: "p201\ncnode\nn*:5173\n" }));
+          }
+          processReads += 1;
+          const before = " 100 1 100 Ss 0.0 1024 01:00 0:01.50 threadlines";
+          const started = [
+            " 200 100 200 S 0.0 1024 00:01 0:00.10 npm run dev",
+            " 201 200 200 S 0.0 1024 00:01 0:00.10 node server.mjs",
+          ];
+          const rows = processReads === 1 ? [before] : [before, ...started];
+          return Effect.succeed(mockHandle({ stdout: rows.join("\n") }));
+        }),
+      );
+      const layer = ProcessDiagnostics.layer.pipe(
+        Layer.provide(ProcessDiagnostics.processSnapshotLayer),
+        Layer.provide(spawnerLayer),
+      );
+
+      const { runs } = await Effect.service(ProcessDiagnostics.ProcessDiagnostics).pipe(
+        Effect.flatMap((diagnostics) =>
+          diagnostics.resolveBackgroundRuns({
+            urls: ["http://localhost:5173"],
+            commandHints: ["npm run dev"],
+          }),
+        ),
+        Effect.provide(layer),
+        Effect.runPromise,
+      );
+
+      expect(runs).toMatchObject([
+        { pid: 201, command: "node server.mjs", startedByCommands: ["npm run dev"] },
+      ]);
+    },
+  );
 
   itEffect("does not allow signaling the diagnostics query process", () =>
     Effect.gen(function* () {

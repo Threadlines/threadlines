@@ -149,7 +149,10 @@ export const ActivityStepDetail = memo(function ActivityStepDetail({
         </pre>
       ) : null}
       {!hasBody && meta.length === 0 ? (
-        <p className="font-sans text-muted-foreground">No details recorded for this step.</p>
+        // A notice is all in its line, which a narrow window cuts short.
+        <p className="font-sans text-muted-foreground">
+          {step.icon === "info" ? step.label : "No details recorded for this step."}
+        </p>
       ) : null}
       {meta.length > 0 || command || tail ? (
         <p className="mt-0.5 flex flex-wrap items-center gap-x-2.5 font-sans text-[10px] text-muted-foreground">

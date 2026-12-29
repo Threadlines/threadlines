@@ -542,7 +542,6 @@ import {
   buildLocalDraftThread,
   createLocalDispatchSnapshot,
   deriveDetectedBackgroundRunLabel,
-  matchDetectedProviderRun,
   deriveFailedTurnRetryMessageId,
   deriveComposerSendState,
   deriveProviderAuthReconnectPrompt,
@@ -572,6 +571,7 @@ import {
   type QueuedFollowUpSendNowMode,
   reconcileMountedTerminalThreadIds,
   resolveSendEnvMode,
+  withMatchedProviderRuns,
   revokeUserMessagePreviewUrls,
   shouldRefreshThreadDetailAfterEventLoopStall,
   shouldOfferFailedTurnRetry,
@@ -4443,6 +4443,22 @@ export default function ChatView(props: ChatViewProps) {
     () => deriveSubagentSpawnCallIds(derivationThreadKey, subagentHistory, subagentProgress?.items),
     [derivationThreadKey, subagentHistory, subagentProgress?.items],
   );
+  // Every task the session lists, a room's other agents' included, so a command left running keeps
+  // its name and Stop once its start is too far back to be among the recent activities.
+  const awaitedBackgroundTasks = activeThread?.session?.awaitedBackgroundTasks;
+  const leftRunningTasks = activeThread?.session?.leftRunningTasks;
+  const otherAgentsTasks = activeThread?.session?.otherAgentsLeftRunningTasks;
+  const listedBackgroundTasks = useMemo(
+    () =>
+      leftRunningTasks?.length || otherAgentsTasks?.length
+        ? [
+            ...(awaitedBackgroundTasks ?? []),
+            ...(leftRunningTasks ?? []),
+            ...(otherAgentsTasks ?? []),
+          ]
+        : awaitedBackgroundTasks,
+    [awaitedBackgroundTasks, leftRunningTasks, otherAgentsTasks],
+  );
   const providerBackgroundSnapshot = useMemo(
     () =>
       deriveThreadProviderBackgroundRuns(
@@ -4455,12 +4471,12 @@ export default function ChatView(props: ChatViewProps) {
           ? (activeThread?.session?.activeTurnId ?? activeLatestTurn?.turnId ?? null)
           : null,
         subagentSpawnCallIds,
-        activeThread?.session?.awaitedBackgroundTasks,
+        listedBackgroundTasks,
         activeThread?.workflowRuns,
       ),
     [
       activeLatestTurn?.turnId,
-      activeThread?.session?.awaitedBackgroundTasks,
+      listedBackgroundTasks,
       activeThread?.workflowRuns,
       activeThread?.session?.pendingBackgroundTaskCount,
       activeThread?.session?.activeTurnId,
@@ -4657,6 +4673,7 @@ export default function ChatView(props: ChatViewProps) {
                   providerBackgroundRuns: [],
                 }),
                 command: run.command,
+                startedByCommands: run.startedByCommands,
                 detail: run.detail,
                 cwd: null,
                 statusLabel: run.statusLabel,
@@ -4698,22 +4715,7 @@ export default function ChatView(props: ChatViewProps) {
     if (detectedBackgroundRuns.length === 0 || providerBackgroundSnapshot.runs.length === 0) {
       return detectedBackgroundRuns;
     }
-    return detectedBackgroundRuns.map((run) => {
-      const providerRun = matchDetectedProviderRun({
-        command: run.command ?? "",
-        urls: run.urls,
-        pid: run.pid ?? null,
-        providerBackgroundRuns: providerBackgroundSnapshot.runs,
-      });
-      if (!providerRun) {
-        return run;
-      }
-      return {
-        ...run,
-        label: providerRun.label,
-        outputFile: providerRun.outputFile ?? null,
-      };
-    });
+    return withMatchedProviderRuns(detectedBackgroundRuns, providerBackgroundSnapshot.runs);
   }, [detectedBackgroundRuns, providerBackgroundSnapshot.runs]);
 
   const backgroundRuns = useMemo(() => {

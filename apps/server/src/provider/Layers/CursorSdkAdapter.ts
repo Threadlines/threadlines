@@ -125,6 +125,11 @@ import {
   parseCursorSdkResumeCursor,
 } from "../cursorSdk/CursorSdkCursor.ts";
 import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.ts";
+import {
+  type CursorAutoRules,
+  cursorAutoRulesNotice,
+  readCursorAutoRules,
+} from "../cursorSdk/CursorSdkAutoRules.ts";
 import { resolveCursorSdkModelSelection } from "../cursorSdk/CursorSdkModels.ts";
 import { cursorSdkInstancePaths } from "../cursorSdk/CursorSdkPaths.ts";
 import type {
@@ -148,7 +153,10 @@ import {
   identifyCursorSdkToolCall,
   isCursorSdkToolCallError,
 } from "../cursorSdk/CursorSdkToolItems.ts";
-import { cursorSdkSupportsToolApprovals } from "../cursorSdk/CursorSdkRuntime.ts";
+import {
+  cursorSdkReadsProjectAutoRules,
+  cursorSdkSupportsToolApprovals,
+} from "../cursorSdk/CursorSdkRuntime.ts";
 import type {
   CursorSdkWorkerClientShape,
   CursorSdkWorkerError,
@@ -159,6 +167,8 @@ const PROVIDER = ProviderDriverKind.make("cursor");
 const START_TIMEOUT = Duration.seconds(60);
 const SEND_TIMEOUT = Duration.seconds(60);
 const CONTROL_TIMEOUT = Duration.seconds(30);
+/** How long a stopped start may hold up what comes after it. Shorter than the timeouts above. */
+const STOPPED_START_WAIT = Duration.seconds(15);
 const PREWARM_TIMEOUT = Duration.seconds(25);
 const AGENT_USAGE_TIMEOUT = Duration.seconds(4);
 const MAX_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -189,6 +199,10 @@ interface ActiveRunState {
   readonly isPlanMode: boolean;
   readonly isCompaction: boolean;
   readonly done: Deferred.Deferred<void>;
+  /** The one-time context this run's message carried. */
+  readonly carried: { readonly instructions: boolean; readonly seed: string | undefined };
+  /** Whether Grok has reported anything, so it has the message. */
+  sawUpdate: boolean;
   assistantItemId: RuntimeItemId | undefined;
   reasoningItemId: RuntimeItemId | undefined;
   autoCompactionItemId: RuntimeItemId | undefined;
@@ -219,6 +233,11 @@ interface PendingApproval {
   readonly turnId: TurnId;
   readonly itemId?: RuntimeItemId;
   responding?: ProviderApprovalDecision;
+}
+
+interface BackgroundCommand {
+  readonly toolCallId: string | undefined;
+  readonly description: string;
 }
 
 interface SessionState {
@@ -257,6 +276,14 @@ interface SessionState {
   instructionsDelivered: boolean;
   hasCompletedAnySend: boolean;
   activeRun: ActiveRunState | undefined;
+  /** The turn whose message is on its way to Grok, so a stop can still catch it. */
+  startingTurn: { stopRequested: boolean } | undefined;
+  /** Commands Grok left running, which outlive their turn. */
+  readonly backgroundCommands: Map<string, BackgroundCommand>;
+  /** Whether the SDK this session runs on follows a project's own Smart Auto rules. */
+  readonly followsProjectAutoRules: boolean;
+  /** Fingerprint of the project rules this chat last mentioned. */
+  mentionedAutoRules: string | undefined;
   readonly pendingRunEvents: Array<RunEvent>;
   attachingRun: boolean;
   stopped: boolean;
@@ -690,6 +717,97 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         },
       };
     });
+
+  const resumeCursorFor = (ctx: SessionState) =>
+    makeCursorSdkResumeCursor({
+      agentId: ctx.agentId,
+      stateRoot: instancePaths.sessionsDir,
+      turns: ctx.turns,
+      autoRules: ctx.mentionedAutoRules,
+    });
+
+  /** Ends the read grants of runs whose messages are no longer in the conversation. */
+  const dropStagedPaths = (ctx: SessionState, runIds: ReadonlyArray<string>) => {
+    for (const runId of runIds) ctx.stagedPathsByRun.delete(runId);
+    ctx.stagedAttachmentPaths.clear();
+    for (const paths of ctx.stagedPathsByRun.values()) {
+      for (const path of paths) ctx.stagedAttachmentPaths.add(path);
+    }
+  };
+
+  /** Every command still running, as one level signal. */
+  const publishBackgroundCommands = (ctx: SessionState) =>
+    Effect.gen(function* () {
+      yield* emit({
+        type: "task.snapshot.updated",
+        ...(yield* eventBase(ctx, ctx.activeRun?.turnId)),
+        payload: {
+          tasks: [...ctx.backgroundCommands].map(([taskId, command]) => ({
+            taskId: RuntimeTaskId.make(taskId),
+            taskType: "local_bash",
+            kind: "command" as const,
+            description: command.description,
+            stoppable: true,
+            // Grok never wakes for a command that ends, so nothing waits on one.
+            awaited: false,
+            ...(command.toolCallId !== undefined ? { toolUseId: command.toolCallId } : {}),
+          })),
+        },
+      });
+    });
+
+  const startBackgroundCommand = (
+    ctx: SessionState,
+    event: Extract<CursorSdkWorkerEvent, { readonly type: "background.started" }>,
+  ) =>
+    Effect.gen(function* () {
+      const description = event.title?.trim() || event.command.trim();
+      ctx.backgroundCommands.set(event.taskId, { toolCallId: event.toolCallId, description });
+      yield* emit({
+        type: "task.started",
+        ...(yield* eventBase(ctx, ctx.activeRun?.turnId)),
+        payload: {
+          taskId: RuntimeTaskId.make(event.taskId),
+          taskType: "local_bash",
+          ...(event.toolCallId !== undefined ? { toolUseId: event.toolCallId } : {}),
+          isBackgrounded: true,
+          pendingCountManagedBySnapshot: true,
+          description,
+          stoppable: true,
+        },
+      });
+      yield* publishBackgroundCommands(ctx);
+    });
+
+  const endBackgroundCommands = (
+    ctx: SessionState,
+    taskIds: ReadonlyArray<string>,
+    status: "completed" | "failed" | "stopped",
+  ) =>
+    Effect.gen(function* () {
+      let ended = false;
+      for (const taskId of taskIds) {
+        const command = ctx.backgroundCommands.get(taskId);
+        if (!command) continue;
+        ctx.backgroundCommands.delete(taskId);
+        ended = true;
+        yield* emit({
+          type: "task.completed",
+          ...(yield* eventBase(ctx, ctx.activeRun?.turnId)),
+          payload: {
+            taskId: RuntimeTaskId.make(taskId),
+            taskType: "local_bash",
+            ...(command.toolCallId !== undefined ? { toolUseId: command.toolCallId } : {}),
+            pendingCountManagedBySnapshot: true,
+            status,
+          },
+        });
+      }
+      if (ended) yield* publishBackgroundCommands(ctx);
+    });
+
+  const endAllBackgroundCommands = (ctx: SessionState) =>
+    endBackgroundCommands(ctx, [...ctx.backgroundCommands.keys()], "stopped");
 
   const resolveApproval = (
     ctx: SessionState,
@@ -1445,6 +1563,17 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       );
       yield* closeOpenTasks(ctx, run, wasInterrupted || failed ? "stopped" : "completed");
 
+      if (wasInterrupted && !run.sawUpdate && !run.isCompaction) {
+        // Stopped before Grok took the message in: its conversation has neither the message nor
+        // the context in front of it, so the next message carries that context again.
+        ctx.turns = ctx.turns.map((entry) =>
+          entry.runId === run.runId ? { ...entry, runId: "" } : entry,
+        );
+        if (run.carried.instructions) ctx.instructionsDelivered = false;
+        ctx.pendingContextSeed ??= run.carried.seed;
+        dropStagedPaths(ctx, [run.runId]);
+      }
+
       if (run.isCompaction) {
         const compactionItemId = run.assistantItemId ?? RuntimeItemId.make(yield* randomUUIDv4);
         const compactionError =
@@ -1533,11 +1662,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         ...ctx.session,
         status: "ready",
         activeTurnId: undefined,
-        resumeCursor: makeCursorSdkResumeCursor({
-          agentId: ctx.agentId,
-          stateRoot: instancePaths.sessionsDir,
-          turns: ctx.turns,
-        }),
+        resumeCursor: resumeCursorFor(ctx),
         updatedAt: yield* nowIso,
       };
 
@@ -1596,6 +1721,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         return;
       }
       if (event.type === "run.delta") {
+        run.sawUpdate = true;
         yield* handleDeltaUpdate(ctx, run, event.update);
         return;
       }
@@ -1661,11 +1787,14 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               });
               yield* Deferred.succeed(run.done, undefined);
             }
+            yield* endAllBackgroundCommands(ctx);
             sessions.delete(ctx.threadId);
             yield* emit({
               type: "session.exited",
               ...(yield* eventBase(ctx, undefined)),
-              payload: { exitKind: "error", reason: event.detail },
+              payload: event.planned
+                ? { exitKind: "graceful" }
+                : { exitKind: "error", reason: event.detail },
             });
             yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
           }
@@ -1676,6 +1805,15 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
         const ctx = sessions.get(event.sessionKey as ThreadId);
         if (!ctx || (ctx.stopped && !ctx.closing)) return;
+
+        if (event.type === "background.started") {
+          yield* startBackgroundCommand(ctx, event);
+          return;
+        }
+        if (event.type === "background.ended") {
+          yield* endBackgroundCommands(ctx, [event.taskId], event.status);
+          return;
+        }
 
         if (event.type === "run.connection_state") {
           if (ctx.closing) return;
@@ -1779,6 +1917,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               });
               yield* Deferred.succeed(activeRun.done, undefined);
             }
+            yield* endAllBackgroundCommands(ctx);
 
             yield* emit({
               type: "session.exited",
@@ -2055,6 +2194,8 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         let resumed = false;
         let resumeFailed = legacyNonSdkCursor;
         let turns: Array<CursorSdkTurnRunEntry> = [];
+        const mentionedAutoRules = parsedCursor?.autoRules;
+        let loadedSdkVersion: string | undefined;
 
         if (parsedCursor && parsedCursor.stateRoot === instancePaths.sessionsDir) {
           const resumeResult = yield* options.worker
@@ -2075,6 +2216,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
           if (resumeResult.resumed && resumeResult.agentId) {
             agentId = resumeResult.agentId;
+            loadedSdkVersion = resumeResult.sdkVersion;
             resumed = true;
             turns = [...(parsedCursor.turns ?? [])];
           } else {
@@ -2101,6 +2243,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               )
               .pipe(Effect.mapError(toAdapterRequestError("agent.create")));
             agentId = created.agentId;
+            loadedSdkVersion = created.sdkVersion;
           }
         } else {
           if (parsedCursor && parsedCursor.stateRoot !== instancePaths.sessionsDir) {
@@ -2128,6 +2271,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             )
             .pipe(Effect.mapError(toAdapterRequestError("agent.create")));
           agentId = created.agentId;
+          loadedSdkVersion = created.sdkVersion;
         }
 
         const now = yield* nowIso;
@@ -2135,6 +2279,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           agentId,
           stateRoot: instancePaths.sessionsDir,
           turns,
+          autoRules: mentionedAutoRules,
         });
         const session: ProviderSession = {
           provider: PROVIDER,
@@ -2193,9 +2338,15 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           startedRunCount: 0,
           initialContextSeed,
           pendingContextSeed: initialContextSeed,
-          instructionsDelivered: resumed,
+          instructionsDelivered: resumed && turns.some((entry) => entry.runId !== ""),
           hasCompletedAnySend: resumed,
           activeRun: undefined,
+          startingTurn: undefined,
+          backgroundCommands: new Map(),
+          followsProjectAutoRules:
+            flags.autoReview &&
+            cursorSdkReadsProjectAutoRules(loadedSdkVersion ?? options.sdkVersion?.()),
+          mentionedAutoRules,
           pendingRunEvents: [],
           attachingRun: false,
           pendingUserInputs: new Map(),
@@ -2223,6 +2374,13 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       }).pipe(Effect.onError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)));
     });
 
+  const cancelInWorker = (ctx: SessionState) =>
+    options.worker.request(
+      "agent.cancel",
+      { sessionKey: String(ctx.threadId) },
+      { timeout: CONTROL_TIMEOUT },
+    );
+
   const sendTurn: ProviderAdapterShape<ProviderAdapterError>["sendTurn"] = (input) =>
     Effect.gen(function* () {
       const ctx = yield* requireSession(input.threadId);
@@ -2241,6 +2399,8 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               detail: "A turn is already active on this session.",
             });
           }
+          const starting = { stopRequested: false };
+          ctx.startingTurn = starting;
 
           const { images, fileNotes, stagedPaths } = yield* encodeAttachmentsForSdk(
             input.attachments,
@@ -2276,20 +2436,59 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           const done = yield* Deferred.make<void>();
           const modelSlug = model?.id ?? ctx.session.model ?? "default";
 
-          const sendResult = yield* options.worker
-            .request(
-              "agent.send",
-              {
-                sessionKey: String(ctx.threadId),
-                text,
-                ...(images.length > 0 ? { images } : {}),
-                ...(model ? { model } : {}),
-                mode: nextPlanMode ? "plan" : "agent",
-                mcpServers: buildSessionMcpServers(ctx),
-              },
-              { timeout: SEND_TIMEOUT },
-            )
-            .pipe(Effect.mapError(toAdapterRequestError("agent.send")));
+          const autoRules: CursorAutoRules | undefined = ctx.followsProjectAutoRules
+            ? yield* readCursorAutoRules(ctx.directory)
+            : undefined;
+
+          const sendResult = starting.stopRequested
+            ? undefined
+            : yield* options.worker
+                .request(
+                  "agent.send",
+                  {
+                    sessionKey: String(ctx.threadId),
+                    text,
+                    ...(images.length > 0 ? { images } : {}),
+                    ...(model ? { model } : {}),
+                    mode: nextPlanMode ? "plan" : "agent",
+                    mcpServers: buildSessionMcpServers(ctx),
+                  },
+                  { timeout: SEND_TIMEOUT },
+                )
+                .pipe(
+                  // We gave up on this start, but the worker has not: Grok would answer unseen.
+                  Effect.tapError((error) =>
+                    error.code === "timeout" ? Effect.ignore(cancelInWorker(ctx)) : Effect.void,
+                  ),
+                  Effect.catchIf(
+                    () => starting.stopRequested && !ctx.stopped,
+                    () => Effect.succeed(undefined),
+                  ),
+                  Effect.mapError(toAdapterRequestError("agent.send")),
+                );
+
+          if (sendResult === undefined) {
+            // Stopped before it became a run. The turn still counts, or a later rewind would
+            // land one turn off, and the next message carries whatever this one was to deliver.
+            ctx.turns.push({
+              turnId: String(turnId),
+              runId: "",
+              ...(input.messageId !== undefined ? { userMessageId: String(input.messageId) } : {}),
+            });
+            const resumeCursor = resumeCursorFor(ctx);
+            ctx.session = { ...ctx.session, resumeCursor, updatedAt: yield* nowIso };
+            yield* emit({
+              type: "turn.started",
+              ...(yield* eventBase(ctx, turnId)),
+              payload: { model: modelSlug },
+            });
+            yield* emit({
+              type: "turn.completed",
+              ...(yield* eventBase(ctx, turnId)),
+              payload: { state: "interrupted" },
+            });
+            return { threadId: ctx.threadId, turnId, resumeCursor, undelivered: true as const };
+          }
 
           // Mark instructions and context seed delivered ONLY after agent.send accepted them.
           if (sendingInstructions) ctx.instructionsDelivered = true;
@@ -2312,6 +2511,8 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             isPlanMode: nextPlanMode,
             isCompaction: false,
             done,
+            carried: { instructions: sendingInstructions, seed: sendingSeed },
+            sawUpdate: false,
             assistantItemId: undefined,
             reasoningItemId: undefined,
             autoCompactionItemId: undefined,
@@ -2326,11 +2527,10 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             tools: new Map(),
           };
 
-          const resumeCursor = makeCursorSdkResumeCursor({
-            agentId: ctx.agentId,
-            stateRoot: instancePaths.sessionsDir,
-            turns: ctx.turns,
-          });
+          const autoRulesChanged =
+            ctx.followsProjectAutoRules && autoRules?.fingerprint !== ctx.mentionedAutoRules;
+          if (autoRulesChanged) ctx.mentionedAutoRules = autoRules?.fingerprint;
+          const resumeCursor = resumeCursorFor(ctx);
           yield* attachRun(
             ctx,
             activeRun,
@@ -2349,15 +2549,46 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
                 ...(yield* eventBase(ctx, turnId)),
                 payload: { model: modelSlug },
               });
+              if (autoRules && autoRulesChanged) {
+                yield* emit({
+                  type: "runtime.warning",
+                  ...(yield* eventBase(ctx, turnId)),
+                  payload: {
+                    message: cursorAutoRulesNotice(autoRules),
+                    warningKind: "project-auto-rules",
+                  },
+                });
+              }
             }),
           );
+          if (starting.stopRequested) {
+            // The stop crossed this message on its way to the worker, so ask again. Until the run
+            // ends, nobody knows whether Grok took in the message and the context in front of it.
+            activeRun.stopRequested = true;
+            yield* Effect.ignore(cancelInWorker(ctx));
+            yield* Deferred.await(done).pipe(Effect.timeoutOption(STOPPED_START_WAIT));
+            if (ctx.activeRun !== activeRun && !activeRun.sawUpdate) {
+              return {
+                threadId: ctx.threadId,
+                turnId,
+                resumeCursor: resumeCursorFor(ctx),
+                undelivered: true as const,
+              };
+            }
+          }
 
           return {
             threadId: ctx.threadId,
             turnId,
             resumeCursor,
           };
-        }),
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              ctx.startingTurn = undefined;
+            }),
+          ),
+        ),
       );
     });
 
@@ -2394,11 +2625,15 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     Effect.gen(function* () {
       const ctx = yield* requireSession(threadId);
       const activeRun = ctx.activeRun;
-      if (!activeRun) return;
+      if (!activeRun) {
+        if (!ctx.startingTurn) return;
+        ctx.startingTurn.stopRequested = true;
+        // Whatever this reaches, `sendTurn` sees the mark and settles the turn as stopped.
+        yield* Effect.ignore(cancelInWorker(ctx));
+        return;
+      }
       activeRun.stopRequested = true;
-      yield* options.worker
-        .request("agent.cancel", { sessionKey: String(ctx.threadId) }, { timeout: CONTROL_TIMEOUT })
-        .pipe(Effect.mapError(toAdapterRequestError("agent.cancel")));
+      yield* cancelInWorker(ctx).pipe(Effect.mapError(toAdapterRequestError("agent.cancel")));
       if (ctx.activeRun === activeRun)
         yield* closeUserInputs(ctx, PENDING_REQUEST_INTERRUPTED_REASON);
     });
@@ -2422,7 +2657,10 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           const result = yield* options.worker
             .request(
               "agent.summarize",
-              { sessionKey: String(ctx.threadId) },
+              {
+                sessionKey: String(ctx.threadId),
+                startWaitMs: Duration.toMillis(STOPPED_START_WAIT),
+              },
               { timeout: SEND_TIMEOUT },
             )
             .pipe(Effect.mapError(toAdapterRequestError("agent.summarize")));
@@ -2434,6 +2672,8 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             isPlanMode: false,
             isCompaction: true,
             done,
+            carried: { instructions: false, seed: undefined },
+            sawUpdate: false,
             assistantItemId: compactionItemId,
             reasoningItemId: undefined,
             autoCompactionItemId: undefined,
@@ -2508,17 +2748,22 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             };
           }
 
-          const rewindResult = yield* options.worker
-            .request(
-              "agent.rewind",
-              {
-                sessionKey: String(ctx.threadId),
-                agentId: ctx.agentId,
-                targetRunId: targetEntry.runId,
-              },
-              { timeout: CONTROL_TIMEOUT },
-            )
-            .pipe(Effect.mapError(toAdapterRequestError("agent.rewind")));
+          // A turn stopped before it reached Grok left nothing to rewind, so go to the next that did.
+          const firstRun = ctx.turns.slice(targetIndex).find((entry) => entry.runId !== "");
+          const rewindResult = firstRun
+            ? yield* options.worker
+                .request(
+                  "agent.rewind",
+                  {
+                    sessionKey: String(ctx.threadId),
+                    agentId: ctx.agentId,
+                    targetRunId: firstRun.runId,
+                    startWaitMs: Duration.toMillis(STOPPED_START_WAIT),
+                  },
+                  { timeout: CONTROL_TIMEOUT },
+                )
+                .pipe(Effect.mapError(toAdapterRequestError("agent.rewind")))
+            : { rolledBack: true, clearedAll: false };
 
           if (!rewindResult.rolledBack) {
             return {
@@ -2528,44 +2773,41 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             };
           }
 
-          for (const turn of ctx.turns.splice(targetIndex)) ctx.stagedPathsByRun.delete(turn.runId);
-          ctx.stagedAttachmentPaths.clear();
-          for (const paths of ctx.stagedPathsByRun.values()) {
-            for (const path of paths) ctx.stagedAttachmentPaths.add(path);
-          }
+          dropStagedPaths(
+            ctx,
+            ctx.turns.splice(targetIndex).map((turn) => turn.runId),
+          );
           if (rewindResult.clearedAll) {
             ctx.instructionsDelivered = false;
             ctx.hasCompletedAnySend = false;
             ctx.pendingContextSeed = ctx.initialContextSeed;
           }
-          // Re-resume the agent handle inside the worker so the next send sees the rewound checkpoint.
-          const model = resolveCursorSdkModelSelection(
-            ctx.session.model ? { model: ctx.session.model } : undefined,
-            options.catalog(),
-          );
-          yield* options.worker
-            .request(
-              "agent.resume",
-              {
-                sessionKey: String(ctx.threadId),
-                agentId: ctx.agentId,
-                cwd: ctx.directory,
-                model,
-                mode: ctx.planMode ? "plan" : "agent",
-                autoReview: ctx.autoReview,
-                sandboxEnabled: ctx.sandboxEnabled,
-                toolApprovalEnabled: ctx.toolApprovalEnabled,
-                hostMcpBridgeUrls: ctx.hostMcpBridgeUrls,
-              },
-              { timeout: START_TIMEOUT },
-            )
-            .pipe(Effect.mapError(toAdapterRequestError("agent.resume")));
+          if (firstRun) {
+            // Re-resume the agent handle inside the worker so the next send sees the rewound checkpoint.
+            const model = resolveCursorSdkModelSelection(
+              ctx.session.model ? { model: ctx.session.model } : undefined,
+              options.catalog(),
+            );
+            yield* options.worker
+              .request(
+                "agent.resume",
+                {
+                  sessionKey: String(ctx.threadId),
+                  agentId: ctx.agentId,
+                  cwd: ctx.directory,
+                  model,
+                  mode: ctx.planMode ? "plan" : "agent",
+                  autoReview: ctx.autoReview,
+                  sandboxEnabled: ctx.sandboxEnabled,
+                  toolApprovalEnabled: ctx.toolApprovalEnabled,
+                  hostMcpBridgeUrls: ctx.hostMcpBridgeUrls,
+                },
+                { timeout: START_TIMEOUT },
+              )
+              .pipe(Effect.mapError(toAdapterRequestError("agent.resume")));
+          }
 
-          const resumeCursor = makeCursorSdkResumeCursor({
-            agentId: ctx.agentId,
-            stateRoot: instancePaths.sessionsDir,
-            turns: ctx.turns,
-          });
+          const resumeCursor = resumeCursorFor(ctx);
           ctx.session = {
             ...ctx.session,
             resumeCursor,
@@ -2726,6 +2968,24 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       return measured.exists ? [{ path: agentDir, bytes: measured.bytes }] : [];
     });
 
+  const stopBackgroundTask: NonNullable<
+    ProviderAdapterShape<ProviderAdapterError>["stopBackgroundTask"]
+  > = (threadId, taskId) =>
+    Effect.gen(function* () {
+      const ctx = sessions.get(threadId);
+      if (!ctx?.backgroundCommands.has(taskId)) return false;
+      const { stopping } = yield* options.worker
+        .request(
+          "agent.background.stop",
+          { sessionKey: String(ctx.threadId), taskId },
+          { timeout: CONTROL_TIMEOUT },
+        )
+        .pipe(Effect.mapError(toAdapterRequestError("agent.background.stop")));
+      // Already over in the worker, so no end is coming to close its row.
+      if (!stopping) yield* endBackgroundCommands(ctx, [taskId], "stopped");
+      return true;
+    });
+
   const listProcesses: NonNullable<
     ProviderAdapterShape<ProviderAdapterError>["listProcesses"]
   > = () =>
@@ -2750,7 +3010,15 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     deleteStoredSession,
     measureStoredSession,
     listProcesses,
-    listSessions: () => Effect.sync(() => [...sessions.values()].map((ctx) => ctx.session)),
+    stopBackgroundTask,
+    listSessions: () =>
+      Effect.sync(() =>
+        [...sessions.values()].map((ctx) =>
+          ctx.backgroundCommands.size > 0
+            ? { ...ctx.session, pendingBackgroundTaskCount: ctx.backgroundCommands.size }
+            : ctx.session,
+        ),
+      ),
     hasSession: (threadId) =>
       Effect.sync(() => {
         const ctx = sessions.get(threadId);
