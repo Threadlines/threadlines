@@ -2490,7 +2490,7 @@ describe("OrchestrationEngine", () => {
           HEAVY_TABLES.some((table) => sql.includes(table)),
       );
 
-    it("boots from shell without querying heavy child tables and skips hydration on shell-only commands", async () => {
+    async function seedParentAndChild() {
       const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-boot-"));
       onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
       const dbPath = path.join(dir, "state.sqlite");
@@ -2500,7 +2500,6 @@ describe("OrchestrationEngine", () => {
         model: "gpt-5-codex",
       };
 
-      // Seed a parent + attached child with messages and plans, then shut down.
       const seed = await createOrchestrationSystem(undefined, { dbPath });
       await seed.run(
         seed.engine.dispatch({
@@ -2561,6 +2560,11 @@ describe("OrchestrationEngine", () => {
           createdAt,
         }),
       );
+      return { seed, dbPath, createdAt };
+    }
+
+    it("boots from shell without querying heavy child tables and skips hydration on shell-only commands", async () => {
+      const { seed, dbPath, createdAt } = await seedParentAndChild();
       await seed.dispose();
 
       // Restart with SQL probe: boot must execute ZERO reads from the 5 heavy child tables.
@@ -2657,6 +2661,197 @@ describe("OrchestrationEngine", () => {
         }),
       );
       expect(heavyReadsFrom(probed.queries)).toEqual([]);
+    });
+
+    it("unarchives a parent and its child after restart without loading their histories", async () => {
+      const { seed, dbPath } = await seedParentAndChild();
+      const threadId = ThreadId.make("thread-parent");
+      const archived = await seed.run(
+        seed.engine.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("cmd-lazy-archive"),
+          threadId,
+        }),
+      );
+      await seed.dispose();
+
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      probed.clearQueries();
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make("cmd-lazy-unarchive"),
+          threadId,
+        }),
+      );
+
+      expect(heavyReadsFrom(probed.queries)).toEqual([]);
+      const events = await restarted.run(
+        Stream.runCollect(restarted.engine.readEvents(archived.sequence)),
+      );
+      expect(events.map((event) => [event.type, event.aggregateId])).toEqual([
+        ["thread.unarchived", "thread-parent"],
+        ["thread.unarchived", "thread-child"],
+      ]);
+    });
+
+    function bindTurn(
+      threadId: ThreadId,
+      turnId: TurnId,
+      messageId: MessageId,
+      createdAt: string,
+    ): OrchestrationCommand {
+      return {
+        type: "thread.session.set",
+        commandId: CommandId.make(`cmd-bind-${threadId}`),
+        threadId,
+        turnStartedBy: { messageId, turnId },
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      };
+    }
+
+    it("runs a turn in a child after restart without loading the parent's history", async () => {
+      const { seed, dbPath, createdAt } = await seedParentAndChild();
+      await seed.dispose();
+
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      probed.clearQueries();
+      const threadId = ThreadId.make("thread-child");
+      const turnId = asTurnId("turn-child");
+      const messageId = asMessageId("msg-child");
+      const reply = { threadId, turnId, messageId: asMessageId("reply-child"), createdAt };
+      const send = (command: OrchestrationCommand) =>
+        restarted.run(restarted.engine.dispatch(command));
+      await send({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-child-turn"),
+        threadId,
+        message: { messageId, role: "user", text: "Continue", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      });
+      await send(bindTurn(threadId, turnId, messageId, createdAt));
+      await send({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make("cmd-child-delta"),
+        ...reply,
+        delta: "Finished",
+      });
+      await send({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-child-diff"),
+        threadId,
+        turnId,
+        checkpointTurnCount: 1,
+        checkpointRef: asCheckpointRef("refs/threadlines/checkpoints/thread-child/turn/1"),
+        status: "ready",
+        files: [],
+        completedAt: createdAt,
+        completesTurn: false,
+        createdAt,
+      });
+      await send({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make("cmd-child-reply"),
+        ...reply,
+        completesTurn: true,
+      });
+      await send({
+        type: "thread.turn.complete",
+        commandId: CommandId.make("cmd-child-finish"),
+        threadId,
+        turnId,
+        state: "completed",
+        completedAt: createdAt,
+        createdAt,
+      });
+
+      const reads = heavyReadsFrom(probed.queries);
+      expect(reads.some(({ params }) => params.includes(threadId))).toBe(true);
+      expect(reads.filter(({ params }) => params.includes("thread-parent"))).toEqual([]);
+      const model = await restarted.run(restarted.snapshotQuery.getCommandReadModel());
+      expect(model.threads.find((t) => t.id === threadId)?.messages.map((m) => m.text)).toEqual([
+        "Continue",
+        "Finished",
+      ]);
+    });
+
+    it("loads the parent for a request that a new child turn settles after restart", async () => {
+      const { seed, dbPath, createdAt } = await seedParentAndChild();
+      const parentId = ThreadId.make("thread-parent");
+      const childId = ThreadId.make("thread-child");
+      const callerTurnId = asTurnId("parent-turn");
+      const requestId = ChildRequestId.make("child-request");
+      const send = (command: OrchestrationCommand) => seed.run(seed.engine.dispatch(command));
+      await send(bindTurn(parentId, callerTurnId, asMessageId("msg-parent-1"), createdAt));
+      await send({
+        type: "thread.child.send",
+        commandId: CommandId.make("cmd-parent-send"),
+        threadId: parentId,
+        childThreadId: childId,
+        childMessageId: asMessageId("child-message"),
+        requestId,
+        callerTurnId,
+        from: { participantId: null },
+        text: "Check the tests",
+        createdAt,
+      });
+      await send({
+        type: "thread.child-request.update",
+        commandId: CommandId.make("cmd-parent-wait"),
+        threadId: parentId,
+        requestId,
+        status: "awaiting_background",
+        candidateTurnId: asTurnId("previous-turn"),
+        createdAt,
+      });
+      await seed.dispose();
+
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      probed.clearQueries();
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-next-turn"),
+          threadId: childId,
+          message: {
+            messageId: asMessageId("msg-next"),
+            role: "user",
+            text: "Next",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        }),
+      );
+      expect(heavyReadsFrom(probed.queries).some(({ params }) => params.includes(parentId))).toBe(
+        true,
+      );
+      const model = await restarted.run(restarted.snapshotQuery.getCommandReadModel());
+      const parent = model.threads.find((t) => t.id === parentId);
+      expect(parent?.childRequests.open).toEqual([]);
+      expect(parent?.messages).toMatchObject([
+        { text: "hello parent" },
+        { fromThread: { kind: "report", requestId } },
+      ]);
     });
 
     /** Restart with an accepted child request so the parent has only its shell in memory. */
