@@ -132,6 +132,7 @@ vi.mock("~/composerDraftStore", () => ({
   markPromotedDraftThreadsByRef: vi.fn(),
   useComposerDraftStore: {
     getState: () => ({
+      draftsByThreadKey: {},
       getDraftThreadByRef: vi.fn(() => null),
       listDraftThreadKeys: vi.fn(() => []),
       clearDraftThread: vi.fn(),

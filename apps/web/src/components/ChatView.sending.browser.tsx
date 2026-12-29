@@ -3047,6 +3047,69 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     }
   });
 
+  it.each(["type", "change chats"])(
+    "sends while a file is saving even if I immediately %s",
+    async (action) => {
+      const other = "another-chat" as ThreadId;
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: addThreadToSnapshot(
+          createSnapshotForTargetUser({
+            targetMessageId: "msg-saving" as MessageId,
+            targetText: "initial",
+          }),
+          other,
+        ),
+      });
+      const file = new File(["png"], "policy.png", { type: "image/png" });
+      let completeSave!: (buffer: ArrayBuffer) => void;
+      const saving = new Promise<ArrayBuffer>((resolve) => {
+        completeSave = resolve;
+      });
+      vi.spyOn(file, "arrayBuffer").mockReturnValue(saving);
+      try {
+        const store = useComposerDraftStore.getState();
+        store.setPrompt(THREAD_REF, "Ship it");
+        store.addAttachments(THREAD_REF, [
+          {
+            type: "image",
+            id: "saving",
+            file,
+            name: file.name,
+            mimeType: file.type,
+            sizeBytes: file.size,
+            previewUrl: "data:image/png;base64,iVBORw0KGgo=",
+          },
+        ]);
+        await waitForComposerText("Ship it");
+        await vi.waitFor(() => expect(file.arrayBuffer).toHaveBeenCalled());
+        (await waitForSendButton()).click();
+        if (action === "type") store.setPrompt(THREAD_REF, "Next idea");
+        else
+          await mounted.router.navigate({
+            to: "/$environmentId/$threadId",
+            params: { environmentId: LOCAL_ENVIRONMENT_ID, threadId: other },
+          });
+        await vi.waitFor(() => {
+          expect(
+            wsRequests.filter((request) => request.type === "thread.turn.start"),
+          ).toMatchObject([
+            {
+              threadId: THREAD_ID,
+              message: { text: "Ship it", attachments: [{ name: file.name }] },
+            },
+          ]);
+        });
+        expect(store.getComposerDraft(THREAD_REF)?.prompt ?? "").toBe(
+          action === "type" ? "Next idea" : "",
+        );
+      } finally {
+        completeSave(new ArrayBuffer(file.size));
+        await mounted.cleanup();
+      }
+    },
+  );
+
   it("sends attachment-only messages with empty text", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

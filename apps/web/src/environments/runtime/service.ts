@@ -34,10 +34,12 @@ import {
 } from "@threadlines/client-runtime";
 
 import {
+  COMPOSER_DRAFT_STORAGE_KEY,
   markPromotedDraftThreadByRef,
   markPromotedDraftThreadsByRef,
   useComposerDraftStore,
 } from "~/composerDraftStore";
+import { checkDraftSendThreads, waitForDraftSend } from "~/draftSend";
 import { ensureLocalApi } from "~/localApi";
 import { collectActiveTerminalThreadIds } from "~/lib/terminalStateCleanup";
 import { settleComposerPullRequestDismissals } from "~/lib/composerPullRequestDismissals";
@@ -2062,6 +2064,7 @@ function createEnvironmentConnectionHandlers() {
       ) {
         useStore.getState().syncServerShellSnapshot(snapshot, environmentId);
         markAppliedProjectionSnapshot(environmentId, snapshot);
+        checkDraftSendThreads(environmentId, snapshot.threads);
         settleComposerPullRequestDismissals({
           environmentId,
           sequence: snapshot.snapshotSequence,
@@ -3069,6 +3072,18 @@ function subscribeBrowserResumeReconnects(
     wakeOnNewNetwork(restartConnectingEnvironments());
   };
 
+  // If the sending tab closes, an already open chat needs a fresh transcript too.
+  const handleDraftChange = (event: StorageEvent) => {
+    if (event.key !== COMPOSER_DRAFT_STORAGE_KEY || !navigator.locks) return;
+    const drafts = useComposerDraftStore.getState().draftsByThreadKey;
+    for (const [key, { send }] of Object.entries(drafts)) {
+      if (!send || !key.startsWith("sending/") || event.oldValue?.includes(JSON.stringify(key)))
+        continue;
+      waitForDraftSend(send, threadDetails.refresh);
+    }
+  };
+
+  window.addEventListener("storage", handleDraftChange);
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("pageshow", handlePageShow);
   window.addEventListener("online", handleOnline);
@@ -3078,6 +3093,7 @@ function subscribeBrowserResumeReconnects(
     document.removeEventListener("visibilitychange", handleVisibilityChange);
     window.removeEventListener("pageshow", handlePageShow);
     window.removeEventListener("online", handleOnline);
+    window.removeEventListener("storage", handleDraftChange);
   };
 }
 

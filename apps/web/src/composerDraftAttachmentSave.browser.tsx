@@ -1,12 +1,15 @@
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
-import { EnvironmentId, MessageId, ThreadId } from "@threadlines/contracts";
+import { CommandId, EnvironmentId, MessageId, ThreadId } from "@threadlines/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { runPromptStashStartupMaintenance } from "./lib/attachmentBlobMaintenance";
 import { addFilesToThreadDraft } from "./components/chat/threadDraftFiles";
 import { saveComposerDraftAttachments } from "./composerDraftAttachmentSave";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
   type ComposerAttachment,
+  finishDraftSend,
+  unchangedDraftSend,
   ensureDraftAttachmentsHydrated,
   hydrateAttachmentsFromPersisted,
   useComposerDraftStore,
@@ -83,6 +86,131 @@ describe("saveComposerDraftAttachments", () => {
     localStorage.removeItem(COMPOSER_DRAFT_STORAGE_KEY);
     localStorage.removeItem("t3code:composer-drafts:v1");
     await clearAttachmentBlobsForTest();
+  });
+
+  const send = {
+    commandId: CommandId.make("command"),
+    messageId: MessageId.make("message"),
+    threadKey,
+  };
+
+  async function reloadDrafts() {
+    window.dispatchEvent(new Event("beforeunload"));
+    useComposerDraftStore.setState({ draftsByThreadKey: {} });
+    await useComposerDraftStore.persist.rehydrate();
+    await waitForComposerDraftHydration();
+  }
+
+  it("joins interrupted and later drafts after reload, keeping both files", async () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "Explain the charts");
+    store.addAttachments(threadRef, [file("notes", 512)]);
+    const saving = saveComposerDraftAttachments(threadRef);
+    store.clearComposerContent(threadRef, send);
+    store.setPrompt(threadRef, "Check the source too");
+    store.addAttachments(threadRef, [file("source", 256)]);
+    await saveComposerDraftAttachments(threadRef);
+    await saving;
+    await reloadDrafts();
+    finishDraftSend(send, "missing");
+    await ensureDraftAttachmentsHydrated(threadRef);
+    const recovered = store.getComposerDraft(threadRef);
+    expect(recovered?.prompt).toBe("Explain the charts\n\nCheck the source too");
+    expect(recovered?.attachments.map((item) => item.file.size).sort()).toEqual([256, 512]);
+    expect(unchangedDraftSend(recovered)).toBeUndefined();
+    expect(Object.keys(useComposerDraftStore.getState().draftsByThreadKey)).toEqual([threadKey]);
+  });
+
+  it("keeps both files when one is replaced mid-save and the message is sent at once", async () => {
+    const backend = createMemoryAttachmentBlobBackend();
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    setAttachmentBlobBackendForTest({
+      ...backend,
+      put: async (...args) => {
+        await slow;
+        return backend.put(...args);
+      },
+    });
+    const store = useComposerDraftStore.getState();
+    store.addAttachments(threadRef, [file("one", 128), file("two", 128)]);
+    const older = saveComposerDraftAttachments(threadRef);
+    store.removeAttachment(threadRef, "two");
+    store.addAttachments(threadRef, [file("three", 128)]);
+    const newer = saveComposerDraftAttachments(threadRef);
+    store.clearComposerContent(threadRef, send);
+    release();
+    await Promise.all([older, newer]);
+    await vi.waitFor(async () =>
+      expect((await readAttachmentBlob(draftAttachmentBlobKey("two"))).status).toBe("not-found"),
+    );
+    await reloadDrafts();
+    finishDraftSend(send, "missing");
+    await ensureDraftAttachmentsHydrated(threadRef);
+    expect(store.getComposerDraft(threadRef)?.attachments.map((item) => item.id)).toEqual([
+      "one",
+      "three",
+    ]);
+  });
+
+  it("keeps a recovered draft and its file days later even if an older client rewrote storage", async () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "Explain the charts");
+    store.addAttachments(threadRef, [file("notes", 512)]);
+    await saveComposerDraftAttachments(threadRef);
+    store.clearComposerContent(threadRef, send);
+    // An older client writes only the draft fields it knows.
+    const stored = JSON.parse(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)!);
+    for (const draft of Object.values(stored.state.draftsByThreadKey)) {
+      delete (draft as { send?: unknown }).send;
+    }
+    localStorage.setItem(COMPOSER_DRAFT_STORAGE_KEY, JSON.stringify(stored));
+    await reloadDrafts();
+    finishDraftSend(send, "missing");
+    expect(unchangedDraftSend(store.getComposerDraft(threadRef))).toEqual(send);
+    vi.setSystemTime(Date.now() + 7 * 86_400_000);
+    try {
+      await reloadDrafts();
+      finishDraftSend(send, "missing");
+      await ensureDraftAttachmentsHydrated(threadRef);
+      const recovered = store.getComposerDraft(threadRef);
+      expect(recovered?.prompt).toBe("Explain the charts");
+      expect(recovered?.attachments[0]?.file.size).toBe(512);
+      expect(unchangedDraftSend(recovered)).toEqual(send);
+      store.removeAttachment(threadRef, "notes");
+      expect(unchangedDraftSend(store.getComposerDraft(threadRef))).toBeUndefined();
+      finishDraftSend(send, "accepted");
+      expect(store.getComposerDraft(threadRef)?.prompt).toBe("Explain the charts");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a pending send through the startup sweep and releases its bytes on acceptance", async () => {
+    const backend = createMemoryAttachmentBlobBackend();
+    setAttachmentBlobBackendForTest(backend);
+    const store = useComposerDraftStore.getState();
+    store.addAttachments(threadRef, [file("old", 512)]);
+    await saveComposerDraftAttachments(threadRef);
+    const key = draftAttachmentBlobKey("old");
+    await backend.put(key, new Blob(["kept"]), 1);
+    await backend.put("draft:unused", new Blob(["unused"]), 1);
+    store.clearComposerContent(threadRef, send);
+    await runPromptStashStartupMaintenance({
+      getEntries: () => [],
+      setEntries: () => {},
+      readPersistedEntries: () => [],
+      persistEntries: () => {},
+      hydratePersistedComposerAttachment: () => null,
+      collectLiveStashKeys: () => new Set(),
+      waitForDraftHydration: waitForComposerDraftHydration,
+    });
+    expect((await readAttachmentBlob("draft:unused")).status).toBe("not-found");
+    expect((await readAttachmentBlob(key)).status).toBe("ok");
+    finishDraftSend(send, "accepted");
+    await vi.waitFor(async () => expect((await readAttachmentBlob(key)).status).toBe("not-found"));
   });
 
   it("saves large multi-MB attachments in IndexedDB without storing base64 in localStorage, and restores them after reload", async () => {

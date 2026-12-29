@@ -1297,6 +1297,9 @@ describe("composerDraftStore project draft thread mapping", () => {
     expect(useComposerDraftStore.getState().getDraftThreadByProjectRef(projectRef)).toBeNull();
     expect(useComposerDraftStore.getState().getDraftThread(draftId)).toBeNull();
     expect(draftByKey(draftId)).toBeUndefined();
+    expect(store.getComposerDraft(scopeThreadRef(TEST_ENVIRONMENT_ID, threadId))?.prompt).toBe(
+      "promote me",
+    );
   });
 
   it("resets envMode to local when clearing a concrete worktree path back to local", () => {

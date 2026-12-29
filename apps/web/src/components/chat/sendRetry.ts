@@ -23,10 +23,15 @@ import type {
 
 import {
   useComposerDraftStore,
+  unchangedDraftSend,
+  finishDraftSend,
   type ComposerAttachment,
   type ComposerThreadDraftState,
   type DraftId,
 } from "../../composerDraftStore";
+import { holdDraftSend } from "../../draftSend";
+import { refreshThreadDetailSubscription } from "../../environments/runtime/service";
+import { isUncertainDispatchFailure } from "../../rpc/transportError";
 import { readEnvironmentApi } from "../../environmentApi";
 import { cloneComposerAttachmentForRetry } from "../ChatView.logic";
 import { isGoalSettingUpThread } from "./goalThreadSetups";
@@ -168,7 +173,9 @@ export async function retryFailedSend(
   latestFailureByThread.delete(failed.threadKey);
   const generation = sendGenerationByThread.get(failed.threadKey);
   // Out of the box while it goes, as a send does, so Send can't send it twice.
-  drafts.clearComposerContent(failed.draftTarget);
+  const send = unchangedDraftSend(draft);
+  const release = send && holdDraftSend(send);
+  drafts.clearComposerContent(failed.draftTarget, send);
   const takeBackSending = await failed.showSending(draft.attachments);
   try {
     const api = readEnvironmentApi(failed.environmentId);
@@ -177,14 +184,23 @@ export async function retryFailedSend(
   } catch (error) {
     takeBackSending();
     // Back in the box, unless something new went in meanwhile.
-    if (isComposerEmpty(useComposerDraftStore.getState().getComposerDraft(failed.draftTarget))) {
-      putBackInComposer(failed.draftTarget, draft);
+    const empty = isComposerEmpty(
+      useComposerDraftStore.getState().getComposerDraft(failed.draftTarget),
+    );
+    if (empty) putBackInComposer(failed.draftTarget, draft);
+    if (send) {
+      if (!isUncertainDispatchFailure(error)) finishDraftSend(send, "refused", empty);
+      else if (empty) finishDraftSend(send, "missing", true);
+      else if ("threadId" in failed.command && failed.command.threadId)
+        refreshThreadDetailSubscription(failed.environmentId, failed.command.threadId);
     }
     return {
       outcome: "failed",
       error,
       latest: sendGenerationByThread.get(failed.threadKey) === generation,
     };
+  } finally {
+    release?.();
   }
   try {
     await failed.onAccepted();
