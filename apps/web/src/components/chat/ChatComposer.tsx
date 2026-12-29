@@ -3739,12 +3739,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const sideStopButton = hasActiveTurn ? (
     <ComposerStopButton
       onInterrupt={handleInterruptPrimaryAction}
-      preserveComposerFocusOnPointerDown={isMobileViewport}
+      preserveComposerFocus={isMobileViewport}
     />
   ) : isWaitingOnBackgroundWork ? (
     <ComposerStopButton
       onInterrupt={handleStopBackgroundWorkPrimaryAction}
-      preserveComposerFocusOnPointerDown={isMobileViewport}
+      preserveComposerFocus={isMobileViewport}
       stops="background-work"
     />
   ) : null;
@@ -3770,12 +3770,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         roomDelivery={roomDelivery}
         onRoomDeliveryChange={handleRoomDeliveryChange}
         disabled={approvalSendDisabled}
-        preserveComposerFocusOnPointerDown={isMobileViewport}
+        preserveComposerFocus={isMobileViewport}
       />
     ) : (
       <ComposerDeclineAndSendButton
         disabled={approvalSendDisabled}
-        preserveComposerFocusOnPointerDown={isMobileViewport}
+        preserveComposerFocus={isMobileViewport}
       />
     );
   const handleImplementPlanInNewThreadPrimaryAction = useCallback(() => {
@@ -5109,7 +5109,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       hasSendableContent={
                         !hasBlockingQuestion && composerSendState.hasSendableContent
                       }
-                      preserveComposerFocusOnPointerDown={isMobileViewport}
+                      preserveComposerFocus={isMobileViewport}
                       runtimeMode={accessLevel.shown}
                       runtimeModeOptions={accessLevel.options}
                       onRuntimeModeChange={handleRuntimeModeChange}
