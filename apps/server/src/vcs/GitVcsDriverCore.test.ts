@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { setTimeout as sleepRealTime } from "node:timers/promises";
 
@@ -1185,6 +1186,72 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
             "",
           );
         }),
+    );
+
+    it.effect("knows a repository opened through a link as the one its worktrees share", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const repo = pathService.join(yield* makeTmpDir(), "repo");
+        yield* fileSystem.makeDirectory(repo);
+        const { initialBranch } = yield* initRepoWithCommit(repo);
+        yield* writeTextFile(repo, "packages/app/index.txt", "app\n");
+        const worktree = pathService.join(yield* makeTmpDir(), "linked");
+        yield* git(repo, ["worktree", "add", "-b", "linked", worktree]);
+        const links = yield* makeTmpDir();
+        const cwd = pathService.join(links, "repo-link");
+        const subfolder = pathService.join(links, "app-link");
+        // A junction on Windows, which any user can make; a symlink elsewhere.
+        symlinkSync(repo, cwd, "junction");
+        symlinkSync(pathService.join(repo, "packages", "app"), subfolder, "junction");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        // No remote yet, so no background fetch can refresh the list instead.
+        for (const [root, refName] of [
+          [cwd, "seen-from-repo-link"],
+          [subfolder, "seen-from-app-link"],
+        ] as const) {
+          const branches = driver
+            .listRefs({ cwd: root })
+            .pipe(Effect.map(({ refs }) => refs.map(({ name }) => name)));
+          assert.include(yield* branches, initialBranch);
+          yield* driver.createRef({ cwd: worktree, refName });
+          assert.include(yield* branches, refName);
+        }
+
+        let holding = 0;
+        let mostHolding = 0;
+        const hold = Effect.promise(async () => {
+          mostHolding = Math.max(mostHolding, ++holding);
+          await sleepRealTime(200);
+          holding--;
+        });
+        yield* Effect.forEach(
+          [cwd, subfolder, worktree],
+          (root) => driver.withWorktreeMutationPermit!(root, hold),
+          { concurrency: "unbounded" },
+        );
+        assert.equal(mostHolding, 1);
+
+        const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(repo, ["remote", "add", "origin", remote]);
+        yield* git(repo, ["push", "-u", "origin", initialBranch]);
+        yield* git(worktree, ["push", "-u", "origin", "linked"]);
+        let fetches = 0;
+        const tracer = Tracer.make({
+          span: (options) => {
+            if (options.name === "GitVcsDriver.fetchRemoteForStatus") fetches++;
+            return new Tracer.NativeSpan(options);
+          },
+        });
+        yield* Effect.forEach(
+          [cwd, subfolder, worktree],
+          (root) => driver.statusDetailsRemote(root),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.withTracer(tracer));
+        assert.equal(fetches, 1);
+      }),
     );
 
     it.effect("rechecks missing owners after 30 minutes but excludes siblings for four hours", () =>
@@ -3991,8 +4058,11 @@ it.live.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       yield* removePinned(worktreePath);
       assert.equal(yield* fileSystem.exists(worktreePath), true);
 
+      // The retry finds the same folder even when asked for it through a link.
+      const link = pathService.join(yield* makeTmpDir(), "link");
+      symlinkSync(pathService.dirname(worktreePath), link, "junction");
       yield* fileSystem.chmod(pinnedDirectory, 0o755);
-      yield* driver.removeWorktree({ cwd, path: worktreePath, force: true });
+      yield* driver.removeWorktree({ cwd, path: pathService.join(link, "stuck"), force: true });
       assert.equal(yield* fileSystem.exists(worktreePath), false);
 
       // Something else moved in at that path after the failure: a retry must

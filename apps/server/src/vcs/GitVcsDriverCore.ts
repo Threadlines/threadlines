@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 
 import * as Cache from "effect/Cache";
@@ -292,18 +293,40 @@ type TraceTailState = {
   remainder: string;
 };
 
-const normalizeGitCommonDirKey = (gitCommonDir: string, platform = process.platform): string =>
-  platform === "win32" ? normalizeFilesystemPathForComparison(gitCommonDir) : gitCommonDir;
+/**
+ * One key per repository, however its folder was opened. Git names the real
+ * folder in a linked worktree, but the main checkout keeps the path it was
+ * opened with, which can go through a link or a Windows short name. Only for
+ * comparing: Git still runs with the path it was given.
+ */
+const normalizeGitCommonDirKey = (gitCommonDir: string, platform = process.platform): string => {
+  let directory = gitCommonDir;
+  try {
+    // Only the native call knows short names. On a Mac it would also change
+    // letter case, and Git's own paths are compared by their exact spelling.
+    directory = (platform === "win32" ? NodeFS.realpathSync.native : NodeFS.realpathSync)(
+      gitCommonDir,
+    );
+  } catch {
+    // Gone or unreadable: the path itself has to do.
+  }
+  return platform === "win32" ? normalizeFilesystemPathForComparison(directory) : directory;
+};
 
 type RemoteRefKind = "branches" | "tags";
 
-class RemoteRefsRefreshCacheKey extends Data.Class<{ directory: string; kind: RemoteRefKind }> {
+/** A cache entry about one repository. `part` says which one of its entries. */
+class GitCommonDirCacheKey<Part extends string | number> extends Data.Class<{
+  directory: string;
+  part: string | number;
+}> {
+  declare readonly part: Part;
   // Effect also compares prototype getters. Keep the original spelling in a
   // private field behind a method so it never participates in cache equality.
   readonly #gitCommonDir: string;
 
-  constructor(gitCommonDir: string, kind: RemoteRefKind, platform: NodeJS.Platform) {
-    super({ directory: normalizeGitCommonDirKey(gitCommonDir, platform), kind });
+  constructor(gitCommonDir: string, part: Part, directory: string) {
+    super({ directory, part });
     this.#gitCommonDir = gitCommonDir;
   }
 
@@ -318,8 +341,8 @@ export const makeRemoteRefsRefresh = Effect.fn("makeRemoteRefsRefresh")(function
 ) {
   let completed = 0;
   const cache = yield* Cache.makeWith(
-    (key: RemoteRefsRefreshCacheKey) =>
-      fetch(key.executionDirectory(), key.kind).pipe(
+    (key: GitCommonDirCacheKey<RemoteRefKind>) =>
+      fetch(key.executionDirectory(), key.part).pipe(
         Effect.result,
         Effect.map((result) => ({ result, sequence: ++completed })),
       ),
@@ -339,7 +362,8 @@ export const makeRemoteRefsRefresh = Effect.fn("makeRemoteRefsRefresh")(function
     ) {
       const beforeRequest = completed;
       const gitCommonDir = yield* resolveDirectory;
-      const branches = new RemoteRefsRefreshCacheKey(gitCommonDir, "branches", platform);
+      const directory = normalizeGitCommonDirKey(gitCommonDir, platform);
+      const branches = new GitCommonDirCacheKey(gitCommonDir, "branches", directory);
       if (options?.force) {
         // invalidateWhen waits for pending lookups and only removes the same entry.
         // Keep any fetch that finished while this caller was resolving its checkout.
@@ -348,22 +372,17 @@ export const makeRemoteRefsRefresh = Effect.fn("makeRemoteRefsRefresh")(function
       const { result } = yield* Cache.get(cache, branches);
       if (options?.includeTags) {
         // The lookup logs tag failures once. Branches remain usable during the cooldown.
-        yield* Cache.get(cache, new RemoteRefsRefreshCacheKey(gitCommonDir, "tags", platform));
+        yield* Cache.get(cache, new GitCommonDirCacheKey(gitCommonDir, "tags", directory));
       }
       if (Result.isFailure(result)) return yield* result.failure;
     }),
     // Detach even pending lookups after a mutation. The next callers share one
     // replacement behind the repository's existing mutation permit.
     invalidate: Effect.fnUntraced(function* (gitCommonDir: string, changed: "branches" | "all") {
-      yield* Cache.invalidate(
-        cache,
-        new RemoteRefsRefreshCacheKey(gitCommonDir, "branches", platform),
-      );
+      const directory = normalizeGitCommonDirKey(gitCommonDir, platform);
+      yield* Cache.invalidate(cache, new GitCommonDirCacheKey(gitCommonDir, "branches", directory));
       if (changed === "all") {
-        yield* Cache.invalidate(
-          cache,
-          new RemoteRefsRefreshCacheKey(gitCommonDir, "tags", platform),
-        );
+        yield* Cache.invalidate(cache, new GitCommonDirCacheKey(gitCommonDir, "tags", directory));
       }
     }),
   };
@@ -398,16 +417,6 @@ function tagRefreshDiagnostic(stderr: string) {
     )?.[0] ?? (stderr.trim() ? "unrecognized Git error" : "empty stderr")
   );
 }
-
-class ListRefsSnapshotCacheKey extends Data.Class<{
-  gitCommonDir: string;
-  epoch: number;
-}> {}
-
-class ListRefsRefreshCacheKey extends Data.Class<{
-  gitCommonDir: string;
-  generation: number;
-}> {}
 
 interface ListRefsRepositoryContext {
   readonly gitCommonDir: string;
@@ -1917,12 +1926,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
   };
 
+  // From a subfolder Git answers with `../.git`, counted from the real folder.
+  // Opened through a link, the same steps can lead somewhere else.
+  const absoluteGitCommonDir = Effect.fnUntraced(function* (cwd: string, reported: string) {
+    if (path.isAbsolute(reported)) return reported;
+    const fromCwd = path.resolve(cwd, reported);
+    if (!reported.startsWith("..")) return fromCwd;
+    const fromRealCwd = path.resolve(yield* realPathOrSelf(cwd), reported);
+    return (yield* realPathOrSelf(fromCwd)) === fromRealCwd ? fromCwd : fromRealCwd;
+  });
+
   const resolveGitCommonDir = Effect.fn("resolveGitCommonDir")(function* (cwd: string) {
     const gitCommonDir = yield* runGitStdout("GitVcsDriver.resolveGitCommonDir", cwd, [
       "rev-parse",
       "--git-common-dir",
     ]).pipe(Effect.map((stdout) => stdout.trim()));
-    return path.isAbsolute(gitCommonDir) ? gitCommonDir : path.resolve(cwd, gitCommonDir);
+    return yield* absoluteGitCommonDir(cwd, gitCommonDir);
   });
 
   const withGitMutationPermitForCwd = <A, E, R>(
@@ -2753,7 +2772,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       remoteNames,
       (remoteName) => fetchRemoteRefsForRemote(gitCommonDir, remoteName),
       { discard: true, concurrency: "unbounded" },
-    ).pipe(Effect.ensuring(markRemoteRefsFetchedByCommonDir(path.normalize(gitCommonDir))));
+    ).pipe(Effect.ensuring(markRemoteRefsFetchedByCommonDir(gitCommonDir)));
   });
 
   const remoteRefs = yield* makeRemoteRefsRefresh(refreshRemoteRefsCacheEntry);
@@ -6593,9 +6612,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (rawGitCommonDir.length === 0) {
       return null;
     }
-    return path.isAbsolute(rawGitCommonDir)
-      ? path.normalize(rawGitCommonDir)
-      : path.normalize(path.resolve(cwd, rawGitCommonDir));
+    return path.normalize(yield* absoluteGitCommonDir(cwd, rawGitCommonDir));
   });
 
   /**
@@ -7491,9 +7508,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     const rawGitCommonDir = result.stdout.trim();
-    const gitCommonDir = path.isAbsolute(rawGitCommonDir)
-      ? path.normalize(rawGitCommonDir)
-      : path.normalize(path.resolve(cwd, rawGitCommonDir));
+    const gitCommonDir = path.normalize(yield* absoluteGitCommonDir(cwd, rawGitCommonDir));
     const resolvedCwd = yield* fileSystem
       .realPath(cwd)
       .pipe(Effect.catch(() => Effect.succeed(path.resolve(cwd))));
@@ -7626,52 +7641,47 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   let listRefsGenerationSequence = 0;
   const setBoundedListRefsState = (
     state: Map<string, number>,
-    gitCommonDir: string,
+    key: string,
     value: number,
   ): number => {
-    state.delete(gitCommonDir);
-    state.set(gitCommonDir, value);
+    state.delete(key);
+    state.set(key, value);
     if (state.size > LIST_REFS_SNAPSHOT_CACHE_CAPACITY) {
       const oldestKey = state.keys().next().value;
       if (oldestKey !== undefined) state.delete(oldestKey);
     }
     return value;
   };
-  const bumpListRefsEpoch = (gitCommonDir: string): number =>
-    setBoundedListRefsState(listRefsEpochByCommonDir, gitCommonDir, ++listRefsEpochSequence);
-  const currentListRefsGeneration = (gitCommonDir: string): number => {
-    const current = listRefsGenerationByCommonDir.get(gitCommonDir);
-    return current === undefined
-      ? setBoundedListRefsState(
-          listRefsGenerationByCommonDir,
-          gitCommonDir,
-          ++listRefsGenerationSequence,
-        )
-      : setBoundedListRefsState(listRefsGenerationByCommonDir, gitCommonDir, current);
-  };
-  const bumpListRefsGeneration = (gitCommonDir: string): number =>
+  const bumpListRefsEpoch = (key: string): number =>
+    setBoundedListRefsState(listRefsEpochByCommonDir, key, ++listRefsEpochSequence);
+  const currentListRefsGeneration = (key: string): number =>
     setBoundedListRefsState(
       listRefsGenerationByCommonDir,
-      gitCommonDir,
-      ++listRefsGenerationSequence,
+      key,
+      listRefsGenerationByCommonDir.get(key) ?? ++listRefsGenerationSequence,
     );
+  const bumpListRefsGeneration = (key: string): number =>
+    setBoundedListRefsState(listRefsGenerationByCommonDir, key, ++listRefsGenerationSequence);
 
   const listRefsSnapshotCache = yield* Cache.makeWith(
-    (cacheKey: ListRefsSnapshotCacheKey) => readListRefsSnapshot(cacheKey.gitCommonDir),
+    /** By epoch. */
+    (cacheKey: GitCommonDirCacheKey<number>) => readListRefsSnapshot(cacheKey.executionDirectory()),
     {
       capacity: LIST_REFS_SNAPSHOT_CACHE_CAPACITY,
       timeToLive: (exit) => (Exit.isSuccess(exit) ? LIST_REFS_SNAPSHOT_CACHE_TTL : Duration.zero),
     },
   );
   const listRefsRefreshCache = yield* Cache.makeWith(
-    (cacheKey: ListRefsRefreshCacheKey) =>
+    /** By generation. */
+    (cacheKey: GitCommonDirCacheKey<number>) =>
       Effect.suspend(() =>
         Cache.get(
           listRefsSnapshotCache,
-          new ListRefsSnapshotCacheKey({
-            gitCommonDir: cacheKey.gitCommonDir,
-            epoch: bumpListRefsEpoch(cacheKey.gitCommonDir),
-          }),
+          new GitCommonDirCacheKey(
+            cacheKey.executionDirectory(),
+            bumpListRefsEpoch(cacheKey.directory),
+            cacheKey.directory,
+          ),
         ),
       ),
     {
@@ -7683,20 +7693,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     gitCommonDir: string,
     refresh: boolean,
   ) {
+    const key = normalizeGitCommonDirKey(gitCommonDir);
     while (true) {
-      const generation = currentListRefsGeneration(gitCommonDir);
-      const currentEpoch = listRefsEpochByCommonDir.get(gitCommonDir);
+      const generation = currentListRefsGeneration(key);
+      const currentEpoch = listRefsEpochByCommonDir.get(key);
       const snapshot =
         refresh || currentEpoch === undefined
           ? yield* Cache.get(
               listRefsRefreshCache,
-              new ListRefsRefreshCacheKey({ gitCommonDir, generation }),
+              new GitCommonDirCacheKey(gitCommonDir, generation, key),
             )
           : yield* Cache.get(
               listRefsSnapshotCache,
-              new ListRefsSnapshotCacheKey({ gitCommonDir, epoch: currentEpoch }),
+              new GitCommonDirCacheKey(gitCommonDir, currentEpoch, key),
             );
-      if (currentListRefsGeneration(gitCommonDir) === generation) {
+      if (currentListRefsGeneration(key) === generation) {
         return snapshot;
       }
     }
@@ -7706,8 +7717,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // while it landed may predate it, so it reads again (resolveListRefsSnapshot).
   invalidateListRefsSnapshotByCommonDir = (gitCommonDir) =>
     Effect.sync(() => {
-      bumpListRefsGeneration(gitCommonDir);
-      bumpListRefsEpoch(gitCommonDir);
+      const key = normalizeGitCommonDirKey(gitCommonDir);
+      bumpListRefsGeneration(key);
+      bumpListRefsEpoch(key);
     });
   // The background fetch of remote branches finished. The next listing reads
   // them, but one already reading keeps its answer, as if it had come a
@@ -7715,15 +7727,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // for every listing a fetch landed during, roughly every two minutes.
   markRemoteRefsFetchedByCommonDir = (gitCommonDir) =>
     Effect.suspend(() => {
-      bumpListRefsEpoch(gitCommonDir);
+      const key = normalizeGitCommonDirKey(gitCommonDir);
+      bumpListRefsEpoch(key);
       // Fresh reads are shared for a few seconds per generation; the one from
       // before the fetch mustn't be handed out again.
       return Cache.invalidate(
         listRefsRefreshCache,
-        new ListRefsRefreshCacheKey({
-          gitCommonDir,
-          generation: currentListRefsGeneration(gitCommonDir),
-        }),
+        new GitCommonDirCacheKey(gitCommonDir, currentListRefsGeneration(key), key),
       );
     });
   const invalidateRefCaches = (
@@ -7734,8 +7744,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.tap((dir) =>
         remoteChanged ? remoteRefs.invalidate(dir, remoteChanged) : Effect.void,
       ),
-      // Match the spelling used by readListRefsRepositoryContext on Windows.
-      Effect.flatMap((dir) => invalidateListRefsSnapshotByCommonDir(path.normalize(dir))),
+      Effect.flatMap((dir) => invalidateListRefsSnapshotByCommonDir(dir)),
       Effect.catch(() => Effect.void),
     );
 
@@ -9725,7 +9734,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return false;
     });
 
-    const removalKey = path.resolve(input.path);
+    // The first attempt gets the path Git lists. A retry gets the one it was
+    // asked for, which can go through a link.
+    const removalKey = path.join(
+      yield* realPathOrSelf(path.dirname(path.resolve(input.path))),
+      path.basename(input.path),
+    );
     const failedToDelete = () =>
       createGitCommandError(
         "GitVcsDriver.removeWorktree",

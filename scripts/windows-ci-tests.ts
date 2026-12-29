@@ -33,6 +33,7 @@ export const WINDOWS_CI_SUITES = [
   "providers-cleanup",
   "builds",
   "index",
+  "git-driver",
 ] as const;
 
 export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
@@ -42,8 +43,9 @@ export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
   "@threadlines/monorepo",
 ] as const;
 
-// Keep the two slowest files on their own runners. Each takes up to
-// 80 seconds, about as long as all the smaller Git tests together.
+// Keep the slowest files on their own runners. `builds` and `index` each take
+// up to 80 seconds, about as long as all the smaller Git tests together.
+// `git-driver` is one file that takes about three minutes.
 const serverSuites = {
   server: [
     "src/auth/Layers/ServerSecretStore.test.ts",
@@ -118,6 +120,7 @@ const serverSuites = {
     "src/vcs/WorktreeBuildFiles.recovery.test.ts",
   ],
   index: ["src/vcs/scratchIndex.test.ts"],
+  "git-driver": ["src/vcs/GitVcsDriverCore.test.ts"],
   cleanup: ["src/vcs/WorktreeAutoCleanupSweeper.test.ts", "src/vcs/WorktreeCleanupScripts.test.ts"],
 } as const;
 
