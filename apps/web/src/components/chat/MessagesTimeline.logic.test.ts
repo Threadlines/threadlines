@@ -2131,6 +2131,64 @@ describe("finished turns and the live step", () => {
     ]);
   });
 
+  const imported = (entry: ReturnType<typeof assistantEntry>) => ({
+    ...entry,
+    message: { ...entry.message, turnId: null, imported: true as const },
+  });
+
+  it("knows an imported message once the line the move left is no longer loaded", () => {
+    const rows = derive([
+      imported(assistantEntry("answer-there", "2026-01-01T00:00:01Z")),
+      userEntry("user-1", "2026-01-01T00:00:02Z"),
+      assistantEntry("answer-here", "2026-01-01T00:00:03Z"),
+    ]);
+    expect(
+      rows.flatMap((row) => (row.agentLine ? [[row.id, row.agentLine.brought ?? false]] : [])),
+    ).toEqual([
+      ["answer-there-entry", true],
+      ["answer-here-entry", false],
+    ]);
+  });
+
+  it("knows which rows a moved chat brought from the computer it came from", () => {
+    const movedIn = (
+      id: string,
+      createdAt: string,
+      agentGot: "memory" | "fell_back",
+    ): Parameters<typeof derive>[0][number] => ({
+      id,
+      kind: "moved-in",
+      createdAt,
+      movedIn: {
+        id,
+        createdAt,
+        fromLabel: "Mac mini",
+        movedAt: createdAt,
+        agentGot,
+        brought: [],
+        left: [],
+      },
+    });
+    const rows = derive([
+      imported(assistantEntry("answer-there", "2026-01-01T00:00:01Z")),
+      workEntry("step-there", "2026-01-01T00:00:02Z", { turnId: null }),
+      movedIn("moved-in", "2026-01-01T00:00:03Z", "memory"),
+      userEntry("user-1", "2026-01-01T00:00:04Z"),
+      workEntry("step-here", "2026-01-01T00:00:05Z"),
+      // Its session couldn't be resumed here. The step above is still this computer's.
+      movedIn("fell-back", "2026-01-01T00:00:06Z", "fell_back"),
+      workEntry("later-step-here", "2026-01-01T00:00:07Z", { turnId: "turn-2" as never }),
+    ]);
+    expect(
+      rows.flatMap((row) => (row.agentLine ? [[row.id, row.agentLine.brought ?? false]] : [])),
+    ).toEqual([
+      ["answer-there-entry", true],
+      ["step-there", true],
+      ["step-here", false],
+      ["later-step-here", false],
+    ]);
+  });
+
   it("folds a stretch once the agent writes again, and keeps the one it is on open", () => {
     const entries = [
       userEntry("user-1", "2026-01-01T00:00:00Z"),

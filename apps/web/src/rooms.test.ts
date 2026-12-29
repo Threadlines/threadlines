@@ -1,14 +1,22 @@
-import { ProviderInstanceId, ThreadParticipantId } from "@threadlines/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadParticipantId,
+} from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { providerAccountMark, type ProviderInstanceEntry } from "./providerInstances";
 import {
+  buildOwnAgentLabels,
   buildRoomAgentLabels,
   hasRoomHistory,
   isRoom,
+  messageAgentLabels,
   resolveRoomRecipient,
   roomAgentKey,
   roomSlotModelSelection,
   roomSlotRole,
+  type RoomAgentLabel,
 } from "./rooms";
 
 const astraId = ThreadParticipantId.make("agent-astra");
@@ -135,6 +143,37 @@ describe("rooms", () => {
     expect(
       buildRoomAgentLabels(guestOnly, [], (model) => model.name)?.get(roomAgentKey(astraId)),
     ).toMatchObject({ name: "gpt-6-astra", guest: true });
+  });
+
+  it("names no account here for what an agent did on another computer", () => {
+    const codex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driverKind: ProviderDriverKind.make("codex"),
+      displayName: "Codex · Work",
+      accentColor: "#00347D",
+      isDefault: false,
+      models: [],
+    } as unknown as ProviderInstanceEntry;
+    const thread = { modelSelection: astra.modelSelection, participants: [astra] };
+    const markOf = (label: RoomAgentLabel | undefined) => providerAccountMark(label!.entry!);
+    const elsewhere = { name: "gpt-6-astra", entry: { displayName: "Codex" } };
+
+    const room = buildRoomAgentLabels(thread, [codex], (model) => model.name);
+    const labelOf = (message: { readonly imported?: true }) =>
+      messageAgentLabels(room, message, null)?.get(roomAgentKey(null));
+    expect(labelOf({ imported: true })).toMatchObject(elsewhere);
+    expect(markOf(labelOf({ imported: true }))).toBeNull();
+    expect(labelOf({})?.entry).toBe(codex);
+
+    const own = buildOwnAgentLabels(
+      { ...thread, movedHere: true },
+      { byTurn: new Map(), latest: null },
+      [codex],
+      (model) => model.name,
+    );
+    expect(own.unrecorded).toMatchObject(elsewhere);
+    expect(markOf(own.unrecorded)).toBeNull();
+    expect(own.latest.entry).toBe(codex);
   });
 
   it("reads as a plain thread once its added agents all left, keeping their names", () => {
