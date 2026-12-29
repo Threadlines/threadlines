@@ -960,6 +960,27 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("keeps UTF-8 paths and line counts when staging a Git-quoted file", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["config", "core.quotePath", "true"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const path = "docs/résumé draft.md";
+        yield* writeTextFile(cwd, path, "one\ntwo\n");
+
+        const before = yield* driver.statusDetails(cwd);
+        const paths = before.workingTree.files.map((file) => file.path);
+        assert.deepStrictEqual(paths, [path]);
+        assert.equal(before.workingTree.files[0]?.unstagedInsertions, 2);
+
+        yield* driver.stageChanges({ cwd, filePaths: paths });
+        const after = yield* driver.statusDetails(cwd);
+        assert.equal(after.workingTree.files[0]?.path, path);
+        assert.equal(after.workingTree.files[0]?.stagedInsertions, 2);
+      }),
+    );
+
     (process.platform === "win32" ? it.effect.skip : it.effect)(
       "decodes Git-quoted working tree paths with escaped control characters",
       () =>
