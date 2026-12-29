@@ -54,6 +54,7 @@ export const DEFAULT_REQUIRED_CHECKS = [
   "Windows Test (providers-cleanup)",
   "Windows Test (builds)",
   "Windows Test (index)",
+  "Windows Test (git-driver)",
   "Browser Test (1/6)",
   "Browser Test (2/6)",
   "Browser Test (3/6)",

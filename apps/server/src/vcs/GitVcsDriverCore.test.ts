@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { setTimeout as sleepRealTime } from "node:timers/promises";
 
@@ -1187,6 +1188,72 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect("knows a repository opened through a link as the one its worktrees share", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const repo = pathService.join(yield* makeTmpDir(), "repo");
+        yield* fileSystem.makeDirectory(repo);
+        const { initialBranch } = yield* initRepoWithCommit(repo);
+        yield* writeTextFile(repo, "packages/app/index.txt", "app\n");
+        const worktree = pathService.join(yield* makeTmpDir(), "linked");
+        yield* git(repo, ["worktree", "add", "-b", "linked", worktree]);
+        const links = yield* makeTmpDir();
+        const cwd = pathService.join(links, "repo-link");
+        const subfolder = pathService.join(links, "app-link");
+        // A junction on Windows, which any user can make; a symlink elsewhere.
+        symlinkSync(repo, cwd, "junction");
+        symlinkSync(pathService.join(repo, "packages", "app"), subfolder, "junction");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        // No remote yet, so no background fetch can refresh the list instead.
+        for (const [root, refName] of [
+          [cwd, "seen-from-repo-link"],
+          [subfolder, "seen-from-app-link"],
+        ] as const) {
+          const branches = driver
+            .listRefs({ cwd: root })
+            .pipe(Effect.map(({ refs }) => refs.map(({ name }) => name)));
+          assert.include(yield* branches, initialBranch);
+          yield* driver.createRef({ cwd: worktree, refName });
+          assert.include(yield* branches, refName);
+        }
+
+        let holding = 0;
+        let mostHolding = 0;
+        const hold = Effect.promise(async () => {
+          mostHolding = Math.max(mostHolding, ++holding);
+          await sleepRealTime(200);
+          holding--;
+        });
+        yield* Effect.forEach(
+          [cwd, subfolder, worktree],
+          (root) => driver.withWorktreeMutationPermit!(root, hold),
+          { concurrency: "unbounded" },
+        );
+        assert.equal(mostHolding, 1);
+
+        const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(repo, ["remote", "add", "origin", remote]);
+        yield* git(repo, ["push", "-u", "origin", initialBranch]);
+        yield* git(worktree, ["push", "-u", "origin", "linked"]);
+        let fetches = 0;
+        const tracer = Tracer.make({
+          span: (options) => {
+            if (options.name === "GitVcsDriver.fetchRemoteForStatus") fetches++;
+            return new Tracer.NativeSpan(options);
+          },
+        });
+        yield* Effect.forEach(
+          [cwd, subfolder, worktree],
+          (root) => driver.statusDetailsRemote(root),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.withTracer(tracer));
+        assert.equal(fetches, 1);
+      }),
+    );
+
     it.effect("rechecks missing owners after 30 minutes but excludes siblings for four hours", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -1327,6 +1394,7 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           yield* git(olderLive, ["push", "-u", "origin", "feature/older-live"]);
 
           let firstDeadWorktree = "";
+          const deadBranches: string[] = [];
           for (let index = 1; index <= 28; index += 1) {
             const branch = `merged/dead-${String(index).padStart(2, "0")}`;
             const wtDir = pathService.join(
@@ -1335,12 +1403,12 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
             );
             if (index === 1) firstDeadWorktree = wtDir;
             yield* git(cwd, ["worktree", "add", "--no-checkout", "-b", branch, wtDir]);
-            yield* git(cwd, ["config", `branch.${branch}.remote`, "origin"]);
-            yield* git(cwd, ["config", `branch.${branch}.merge`, `refs/heads/${branch}`]);
-            // Create the stale local remote-tracking ref so `@{upstream}` resolves
-            // just like a branch pushed earlier and later deleted on the remote.
-            yield* git(cwd, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
+            deadBranches.push(branch);
           }
+          // Push them, then delete them on the remote itself, so the stale local
+          // remote-tracking refs stay and `@{upstream}` still resolves.
+          yield* git(cwd, ["push", "-u", "origin", ...deadBranches]);
+          yield* git(remote, ["branch", "-D", ...deadBranches]);
 
           // Ensure liveSibling has a strictly newer HEAD mtime than the dead worktrees.
           yield* Effect.promise(() => sleepRealTime(20));
@@ -1450,18 +1518,15 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           yield* git(cwd, ["push", "-u", "origin", initialBranch]);
 
           const worktrees: string[] = [cwd];
-          const pushSpecs: string[] = [];
+          const branches: string[] = [];
           for (let index = 1; index <= 29; index += 1) {
             const branch = `active/wt-${String(index).padStart(2, "0")}`;
             const wtDir = pathService.join(worktreeParent, `wt-${String(index).padStart(2, "0")}`);
             yield* git(cwd, ["worktree", "add", "--no-checkout", "-b", branch, wtDir]);
-            yield* git(cwd, ["config", `branch.${branch}.remote`, "origin"]);
-            yield* git(cwd, ["config", `branch.${branch}.merge`, `refs/heads/${branch}`]);
-            yield* git(cwd, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
-            pushSpecs.push(`HEAD:${branch}`);
+            branches.push(branch);
             worktrees.push(wtDir);
           }
-          yield* git(cwd, ["push", "origin", ...pushSpecs]);
+          yield* git(cwd, ["push", "-u", "origin", ...branches]);
 
           let fetches = 0;
           let lsRemotes = 0;
@@ -1570,6 +1635,8 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           assert.equal(fetches - fetchesBeforeSharedUnicode, 1);
           assert.equal(lsRemotes - lsRemotesBeforeUnicode, 1);
         }),
+      // Over a minute on Windows even with the machine to itself.
+      240_000,
     );
 
     it.effect("force-refreshes remote refs even while the background fetch cache is warm", () =>
@@ -3991,8 +4058,11 @@ it.live.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       yield* removePinned(worktreePath);
       assert.equal(yield* fileSystem.exists(worktreePath), true);
 
+      // The retry finds the same folder even when asked for it through a link.
+      const link = pathService.join(yield* makeTmpDir(), "link");
+      symlinkSync(pathService.dirname(worktreePath), link, "junction");
       yield* fileSystem.chmod(pinnedDirectory, 0o755);
-      yield* driver.removeWorktree({ cwd, path: worktreePath, force: true });
+      yield* driver.removeWorktree({ cwd, path: pathService.join(link, "stuck"), force: true });
       assert.equal(yield* fileSystem.exists(worktreePath), false);
 
       // Something else moved in at that path after the failure: a retry must
