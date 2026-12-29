@@ -62,7 +62,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
     "@effect/vitest": "catalog:",
     "@modelcontextprotocol/sdk": "1.32.3",
     "@threadlines/contracts": "workspace:*",
