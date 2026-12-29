@@ -6,6 +6,7 @@ import { scopedThreadKey } from "@threadlines/client-runtime";
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@threadlines/contracts";
 
 import { collapseExpandedComposerCursor } from "../../composer-logic";
+import { clearStashableComposerContent } from "../../composerDraftContent";
 import {
   type ComposerAttachment,
   type ComposerThreadTarget,
@@ -514,7 +515,7 @@ export async function runStashCurrentPrompt(ctx: StashCurrentPromptContext): Pro
   if (ctx.getActiveDraftTargetKey() === stashTargetKey) {
     ctx.clearPromptUiOnActiveTarget(capturedRawPrompt);
   }
-  useComposerDraftStore.getState().clearStashableComposerContent(stashTarget, {
+  clearStashableComposerContent(stashTarget, {
     prompt: capturedRawPrompt,
     attachmentIds: attachments.map((attachment) => attachment.id),
     terminalContextIds: capturedTerminalContexts.map((context) => context.id),

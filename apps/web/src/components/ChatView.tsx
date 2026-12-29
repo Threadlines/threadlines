@@ -350,6 +350,7 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
+import { clearComposerContent } from "../composerDraftContent";
 import {
   type ComposerAttachment,
   composerAttachmentFromFile,
@@ -357,12 +358,11 @@ import {
   type DraftThreadEnvMode,
   ensureDraftAttachmentsHydrated,
   composerDraftHasUserContent,
-  finishDraftSend,
   unchangedDraftSend,
   useComposerDraftStore,
   type DraftId,
 } from "../composerDraftStore";
-import { holdDraftSend } from "../draftSend";
+import { finishDraftSend, holdDraftSend } from "../draftSend";
 import {
   saveComposerDraftAttachments,
   saveComposerDraftDrawings,
@@ -1475,7 +1475,6 @@ export default function ChatView(props: ChatViewProps) {
   const setComposerDraftInteractionMode = useComposerDraftStore(
     (store) => store.setInteractionMode,
   );
-  const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const draftThread = useComposerDraftStore((store) =>
     routeKind === "server"
@@ -6756,7 +6755,7 @@ export default function ChatView(props: ChatViewProps) {
     if (standaloneSlashCommand) {
       handleInteractionModeChange(standaloneSlashCommand);
       promptRef.current = "";
-      clearComposerDraftContent(composerDraftTarget);
+      clearComposerContent(composerDraftTarget);
       composerRef.current?.resetCursorState();
       return;
     }
@@ -6804,7 +6803,7 @@ export default function ChatView(props: ChatViewProps) {
         }
       }
       promptRef.current = "";
-      clearComposerDraftContent(composerDraftTarget);
+      clearComposerContent(composerDraftTarget);
       composerRef.current?.resetCursorState();
       if (goalCommand.action === "set") {
         void onSetThreadGoal({ objective: goalCommand.objective });
@@ -7327,7 +7326,7 @@ export default function ChatView(props: ChatViewProps) {
     const releaseSend = holdDraftSend(send);
     if (composerAttachmentsSnapshot.length) void saveComposerDraftAttachments(composerDraftTarget);
     if (composerDrawingContextsSnapshot.length) void saveComposerDraftDrawings(composerDraftTarget);
-    clearComposerDraftContent(composerDraftTarget, send);
+    clearComposerContent(composerDraftTarget, send);
     if (isStillOnSendComposer()) {
       promptRef.current = "";
       composerRef.current?.resetCursorState();

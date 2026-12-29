@@ -2,14 +2,14 @@ import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/c
 import { CommandId, EnvironmentId, MessageId, ProjectId, ThreadId } from "@threadlines/contracts";
 import { MAX_THREAD_MESSAGES } from "@threadlines/shared/threadLimits";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { clearComposerContent } from "./composerDraftContent";
 import {
   DraftId,
-  finishDraftSend,
   unchangedDraftSend,
   useComposerDraftStore,
   type DraftSend,
 } from "./composerDraftStore";
-import { checkDraftSendThreads, reconcileDraftSends } from "./draftSend";
+import { checkDraftSendThreads, finishDraftSend, reconcileDraftSends } from "./draftSend";
 
 describe("interrupted sends", () => {
   const ref = scopeThreadRef(EnvironmentId.make("local"), ThreadId.make("thread"));
@@ -28,7 +28,7 @@ describe("interrupted sends", () => {
     };
     const store = useComposerDraftStore.getState();
     store.setPrompt(ref, text);
-    store.clearComposerContent(ref, send);
+    clearComposerContent(ref, send);
     return send;
   }
 
@@ -138,7 +138,7 @@ describe("interrupted sends", () => {
     expect(getDraft()).toBeNull();
     reconcileDraftSends(ref, { messages: [] });
     await vi.waitFor(() => expect(unchangedDraftSend(getDraft())).toEqual(send));
-    useComposerDraftStore.getState().clearComposerContent(ref, send);
+    clearComposerContent(ref, send);
     useComposerDraftStore.getState().clearDraftThread(ref);
     expect(saved()).toHaveLength(0);
   });
@@ -147,7 +147,7 @@ describe("interrupted sends", () => {
     interrupt();
     const store = useComposerDraftStore.getState();
     store.setPrompt(ref, "And the tables");
-    store.clearComposerContent(ref, {
+    clearComposerContent(ref, {
       commandId: CommandId.make("second"),
       messageId: MessageId.make("another"),
       threadKey,

@@ -21,15 +21,15 @@ import type {
   ScopedThreadRef,
 } from "@threadlines/contracts";
 
+import { clearComposerContent } from "../../composerDraftContent";
 import {
   useComposerDraftStore,
   unchangedDraftSend,
-  finishDraftSend,
   type ComposerAttachment,
   type ComposerThreadDraftState,
   type DraftId,
 } from "../../composerDraftStore";
-import { holdDraftSend } from "../../draftSend";
+import { finishDraftSend, holdDraftSend } from "../../draftSend";
 import { refreshThreadDetailSubscription } from "../../environments/runtime/service";
 import { isUncertainDispatchFailure } from "../../rpc/transportError";
 import { readEnvironmentApi } from "../../environmentApi";
@@ -175,7 +175,7 @@ export async function retryFailedSend(
   // Out of the box while it goes, as a send does, so Send can't send it twice.
   const send = unchangedDraftSend(draft);
   const release = send && holdDraftSend(send);
-  drafts.clearComposerContent(failed.draftTarget, send);
+  clearComposerContent(failed.draftTarget, send);
   const takeBackSending = await failed.showSending(draft.attachments);
   try {
     const api = readEnvironmentApi(failed.environmentId);

@@ -81,10 +81,10 @@ const isProviderDriverKind = Schema.is(ProviderDriverKind);
 export const COMPOSER_DRAFT_STORAGE_KEY = "threadlines:composer-drafts:v1";
 export const LEGACY_COMPOSER_DRAFT_STORAGE_KEYS = ["t3code:composer-drafts:v1"] as const;
 
-const draftAttachmentBlobKey = (attachmentId: string): string => `draft:${attachmentId}`;
+export const draftAttachmentBlobKey = (attachmentId: string): string => `draft:${attachmentId}`;
 const drawingAttachmentBlobKey = (drawingId: string): string => `drawing:${drawingId}`;
 
-function deleteAttachmentBlobs(keys: ReadonlyArray<string>): void {
+export function deleteAttachmentBlobs(keys: ReadonlyArray<string>): void {
   if (keys.length === 0) return;
   void import("./lib/attachmentBlobStore").then((m) => m.deleteAttachmentBlobs(keys));
 }
@@ -372,9 +372,7 @@ const composerDebouncedStorage: typeof baseComposerDebouncedStorage = {
 
 // Flush pending composer draft writes before page unload to prevent data loss.
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  window.addEventListener("beforeunload", () => {
-    flushDraftSend();
-  });
+  window.addEventListener("beforeunload", flushDraftSend);
 }
 
 export const PersistedComposerAttachment = Schema.Struct({
@@ -657,14 +655,6 @@ const PersistedComposerDraftStoreState = Schema.Struct({
 });
 type PersistedComposerDraftStoreState = typeof PersistedComposerDraftStoreState.Type;
 
-export interface StashableComposerSnapshot {
-  readonly prompt: string;
-  readonly attachmentIds: ReadonlyArray<string>;
-  readonly terminalContextIds: ReadonlyArray<string>;
-  readonly transcriptHighlightContextIds: ReadonlyArray<string>;
-  readonly fileSelectionContextIds: ReadonlyArray<string>;
-  readonly pickedElementContextIds: ReadonlyArray<string>;
-}
 export interface ComposerThreadDraftState {
   send?: DraftSend;
   /** Only in memory. An edit makes the next send a new command. */
@@ -957,8 +947,6 @@ interface ComposerDraftStoreState {
   ) => void;
   /** Marks a draft session as being promoted to a real server thread. */
   markDraftThreadPromoting: (threadRef: ComposerThreadTarget, promotedTo?: ScopedThreadRef) => void;
-  /** Removes draft-session metadata after promotion is complete. */
-  finalizePromotedDraftThread: (threadRef: ComposerThreadTarget) => void;
   clearDraftThread: (threadRef: ComposerThreadTarget) => void;
   setStickyModelSelection: (modelSelection: ModelSelection | null | undefined) => void;
   /**
@@ -1087,17 +1075,6 @@ interface ComposerDraftStoreState {
     threadRef: ComposerThreadTarget,
     drawings: PersistedDrawingContextDraft[],
   ) => Promise<void>;
-  clearComposerContent: (threadRef: ComposerThreadTarget, send?: DraftSend) => void;
-  /**
-   * Clears what a stash took: prompt, attachments and the four persisted chip
-   * types. Drawings stay put, since the stash cannot carry their image. When
-   * `snapshot` is supplied, only the captured prompt, attachment ids, and chip
-   * ids are removed so edits made while stashing stay intact.
-   */
-  clearStashableComposerContent: (
-    threadRef: ComposerThreadTarget,
-    snapshot?: StashableComposerSnapshot,
-  ) => void;
 }
 
 export interface EffectiveComposerModelState {
@@ -1428,7 +1405,7 @@ function withComposerDraft(
   return next;
 }
 
-function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
+export function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
   return (
     draft.prompt.length === 0 &&
     draft.attachments.length === 0 &&
@@ -1798,7 +1775,7 @@ export function deriveEffectiveComposerModelState(input: {
   };
 }
 
-function revokeObjectPreviewUrl(previewUrl: string | undefined): void {
+export function revokeObjectPreviewUrl(previewUrl: string | undefined): void {
   if (previewUrl === undefined || typeof URL === "undefined") {
     return;
   }
@@ -2089,7 +2066,7 @@ function normalizeComposerTarget(
   return target;
 }
 
-function resolveComposerDraftKey(
+export function resolveComposerDraftKey(
   state: ComposerThreadLookupState,
   target: ComposerThreadTarget,
 ): string | null {
@@ -2320,7 +2297,7 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
   );
 }
 
-function removeDraftThreadReferences(
+export function removeDraftThreadReferences(
   state: Pick<
     ComposerDraftStoreState,
     | "draftThreadsByThreadKey"
@@ -3386,112 +3363,7 @@ let postRehydratePromise: Promise<void> = Promise.resolve();
 
 const composerDraftStore = create<ComposerDraftStoreState>()(
   persist(
-    (setBase, get) => {
-      const set = setBase;
-
-      /**
-       * Empties the composer's content for a target. Sending clears
-       * everything; stashing keeps drawings, and when given a `snapshot`,
-       * removes only the captured prompt, attachments, and chips so edits made
-       * while saving blobs stay intact.
-       */
-      const clearDraftContent = (
-        threadRef: ComposerThreadTarget,
-        options: {
-          includeDrawingContexts: boolean;
-          send?: DraftSend;
-          snapshot?: StashableComposerSnapshot;
-        },
-      ): void => {
-        const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
-        if (threadKey.length === 0) return;
-        const { snapshot } = options;
-        let removedBlobKeys: string[] = [];
-        set((state) => {
-          const current = state.draftsByThreadKey[threadKey];
-          if (!current) return state;
-          const removedAttIds = snapshot ? new Set(snapshot.attachmentIds) : null;
-          if (removedAttIds) {
-            for (const att of current.attachments) {
-              if (removedAttIds.has(att.id)) revokeObjectPreviewUrl(att.previewUrl);
-            }
-            removedBlobKeys = Array.from(removedAttIds, draftAttachmentBlobKey);
-          } else {
-            removedBlobKeys = collectDraftAttachmentBlobKeys(current);
-          }
-          const keepById = <T extends { id: string }>(
-            items: ReadonlyArray<T>,
-            dropIds?: ReadonlyArray<string>,
-          ): T[] => {
-            if (!dropIds) return [];
-            const drop = new Set(dropIds);
-            return items.filter((item) => !drop.has(item.id));
-          };
-          const { pastedTexts, send: _send, submitted: _submitted, ...rest } = current;
-          const promptStays = snapshot !== undefined && current.prompt !== snapshot.prompt;
-          const nextDraft: ComposerThreadDraftState = {
-            ...rest,
-            prompt: promptStays ? current.prompt : "",
-            ...(promptStays && pastedTexts !== undefined ? { pastedTexts } : {}),
-            attachments: removedAttIds
-              ? current.attachments.filter((a) => !removedAttIds.has(a.id))
-              : [],
-            nonPersistedAttachmentIds: removedAttIds
-              ? current.nonPersistedAttachmentIds.filter((id) => !removedAttIds.has(id))
-              : [],
-            persistedAttachments: removedAttIds
-              ? current.persistedAttachments.filter((a) => !removedAttIds.has(a.id))
-              : [],
-            hydratingAttachmentIds: removedAttIds
-              ? current.hydratingAttachmentIds.filter((id) => !removedAttIds.has(id))
-              : [],
-            failedHydrationAttachmentIds: removedAttIds
-              ? current.failedHydrationAttachmentIds.filter((id) => !removedAttIds.has(id))
-              : [],
-            terminalContexts: keepById(current.terminalContexts, snapshot?.terminalContextIds),
-            transcriptHighlightContexts: keepById(
-              current.transcriptHighlightContexts,
-              snapshot?.transcriptHighlightContextIds,
-            ),
-            fileSelectionContexts: keepById(
-              current.fileSelectionContexts,
-              snapshot?.fileSelectionContextIds,
-            ),
-            pickedElementContexts: keepById(
-              current.pickedElementContexts,
-              snapshot?.pickedElementContextIds,
-            ),
-            ...(options.includeDrawingContexts
-              ? {
-                  drawingContexts: [],
-                  persistedDrawingContexts: [],
-                  nonPersistedDrawingContextIds: [],
-                  hydratingDrawingContextIds: [],
-                  failedHydrationDrawingContextIds: [],
-                }
-              : {}),
-          };
-          const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
-          if (options.send) {
-            nextDraftsByThreadKey[sendingKey(options.send)] = {
-              ...current,
-              send: options.send,
-              submitted: submittedContent(current),
-            };
-            removedBlobKeys = [];
-          }
-          if (shouldRemoveDraft(nextDraft)) {
-            delete nextDraftsByThreadKey[threadKey];
-          } else {
-            nextDraftsByThreadKey[threadKey] = nextDraft;
-          }
-          return { draftsByThreadKey: nextDraftsByThreadKey };
-        });
-        if (removedBlobKeys.length > 0) {
-          deleteAttachmentBlobs(removedBlobKeys);
-        }
-      };
-
+    (set, get) => {
       return {
         draftsByThreadKey: {},
         draftThreadsByThreadKey: {},
@@ -3934,30 +3806,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             };
           });
         },
-        finalizePromotedDraftThread: (threadRef) => {
-          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
-          if (threadKey.length === 0) {
-            return;
-          }
-          set((state) => {
-            const existing = state.draftThreadsByThreadKey[threadKey];
-            if (!isDraftThreadPromoting(existing)) {
-              return state;
-            }
-            const content = state.draftsByThreadKey[threadKey];
-            if (existing?.promotedTo && content && composerDraftHasUserContent(content)) {
-              const { [threadKey]: _draft, ...rest } = state.draftsByThreadKey;
-              rest[scopedThreadKey(existing.promotedTo)] = content;
-              return removeDraftThreadReferences({ ...state, draftsByThreadKey: rest }, threadKey);
-            }
-            return removeDraftThreadReferences(state, threadKey);
-          });
-        },
         clearDraftThread: (threadRef) => {
           if (typeof threadRef !== "string") {
-            for (const draft of Object.values(get().draftsByThreadKey)) {
-              if (draft.send?.threadKey === scopedThreadKey(threadRef))
-                finishDraftSend(draft.send, "accepted");
+            for (const [key, draft] of Object.entries(get().draftsByThreadKey)) {
+              if (draft.send?.threadKey === scopedThreadKey(threadRef)) {
+                get().clearDraftThread(DraftId.make(key));
+                flushDraftSend();
+              }
             }
           }
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
@@ -5160,16 +5015,6 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             verifyPersistedDrawingContexts(threadKey, drawings, set);
           });
         },
-        clearComposerContent: (threadRef, send) => {
-          clearDraftContent(threadRef, { includeDrawingContexts: true, ...(send ? { send } : {}) });
-          if (send) flushDraftSend();
-        },
-        clearStashableComposerContent: (threadRef, snapshot) => {
-          clearDraftContent(threadRef, {
-            includeDrawingContexts: false,
-            ...(snapshot ? { snapshot } : {}),
-          });
-        },
       };
     },
     {
@@ -5215,7 +5060,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
 export const useComposerDraftStore = composerDraftStore;
 
-function submittedContent(draft: ComposerThreadDraftState) {
+export function submittedContent(draft: ComposerThreadDraftState) {
   return JSON.stringify([
     draft.prompt,
     collectDraftAttachmentBlobKeys(draft).sort(),
@@ -5241,67 +5086,12 @@ export function sendingKey({ threadKey, commandId, messageId, creatingWorktree }
   return `sending/${JSON.stringify({ threadKey, commandId, messageId, creatingWorktree })}`;
 }
 
-function flushDraftSend() {
+export function flushDraftSend() {
   try {
     composerDebouncedStorage.flush();
   } catch {
     // A full or unavailable store must not prevent sending.
   }
-}
-
-function joinDrafts(older: ComposerThreadDraftState, newer: ComposerThreadDraftState) {
-  const { send: _send, submitted: _submitted, ...joined } = newer;
-  joined.prompt = [older.prompt, newer.prompt].filter(Boolean).join("\n\n");
-  // Each list belongs to the message, including the IDs of files still loading.
-  for (const [field, items] of Object.entries(older)) {
-    if (!Array.isArray(items)) continue;
-    const later = newer[field as keyof ComposerThreadDraftState];
-    Object.assign(joined, { [field]: items.concat(later ?? []) });
-  }
-  return joined;
-}
-
-export function finishDraftSend(
-  send: DraftSend,
-  outcome: "accepted" | "missing" | "refused",
-  restored = false,
-) {
-  const state = composerDraftStore.getState();
-  const ref = parseScopedThreadKey(send.threadKey);
-  const key = ref && resolveComposerDraftKey(state, ref);
-  if (!ref || !key) return;
-  const { [sendingKey(send)]: saved, ...drafts } = state.draftsByThreadKey;
-  const current = drafts[key];
-  if (!saved) {
-    if (
-      outcome === "accepted" &&
-      unchangedDraftSend(current ?? null)?.commandId === send.commandId
-    ) {
-      state.clearComposerContent(ref);
-      flushDraftSend();
-    }
-    return;
-  }
-  if (outcome === "accepted" || (outcome === "refused" && !restored)) {
-    deleteAttachmentBlobs(collectDraftAttachmentBlobKeys(saved));
-  } else if (restored && current) {
-    // The normal failure path already put back the text and cloned the previews.
-    drafts[key] = {
-      ...current,
-      persistedAttachments: [...saved.persistedAttachments, ...current.persistedAttachments],
-      persistedDrawingContexts: [
-        ...saved.persistedDrawingContexts,
-        ...current.persistedDrawingContexts,
-      ],
-      ...(outcome === "missing" ? { send, submitted: submittedContent(current) } : {}),
-    };
-  } else {
-    drafts[key] =
-      current && composerDraftHasUserContent(current) ? joinDrafts(saved, current) : saved;
-  }
-  composerDraftStore.setState({ draftsByThreadKey: drafts });
-  flushDraftSend();
-  if (outcome === "missing") void hydrateDraftAttachmentsByKey(key);
 }
 
 function createDraftHydrationContext() {
@@ -5654,26 +5444,5 @@ export function markPromotedDraftThreads(serverThreadIds: Iterable<ThreadId>): v
 export function markPromotedDraftThreadsByRef(serverThreadRefs: Iterable<ScopedThreadRef>): void {
   for (const threadRef of serverThreadRefs) {
     markPromotedDraftThreadByRef(threadRef);
-  }
-}
-
-export function finalizePromotedDraftThreadByRef(threadRef: ScopedThreadRef): void {
-  const draftStore = useComposerDraftStore.getState();
-  for (const [draftId, draftThread] of Object.entries(draftStore.draftThreadsByThreadKey)) {
-    if (
-      draftThread.promotedTo &&
-      draftThread.promotedTo.environmentId === threadRef.environmentId &&
-      draftThread.promotedTo.threadId === threadRef.threadId
-    ) {
-      draftStore.finalizePromotedDraftThread(DraftId.make(draftId));
-    }
-  }
-}
-
-export function finalizePromotedDraftThreadsByRef(
-  serverThreadRefs: Iterable<ScopedThreadRef>,
-): void {
-  for (const threadRef of serverThreadRefs) {
-    finalizePromotedDraftThreadByRef(threadRef);
   }
 }

@@ -4,11 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { runPromptStashStartupMaintenance } from "./lib/attachmentBlobMaintenance";
 import { addFilesToThreadDraft } from "./components/chat/threadDraftFiles";
+import { finishDraftSend } from "./draftSend";
 import { saveComposerDraftAttachments } from "./composerDraftAttachmentSave";
+import { clearComposerContent } from "./composerDraftContent";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
   type ComposerAttachment,
-  finishDraftSend,
   unchangedDraftSend,
   ensureDraftAttachmentsHydrated,
   hydrateAttachmentsFromPersisted,
@@ -106,7 +107,7 @@ describe("saveComposerDraftAttachments", () => {
     store.setPrompt(threadRef, "Explain the charts");
     store.addAttachments(threadRef, [file("notes", 512)]);
     const saving = saveComposerDraftAttachments(threadRef);
-    store.clearComposerContent(threadRef, send);
+    clearComposerContent(threadRef, send);
     store.setPrompt(threadRef, "Check the source too");
     store.addAttachments(threadRef, [file("source", 256)]);
     await saveComposerDraftAttachments(threadRef);
@@ -140,7 +141,7 @@ describe("saveComposerDraftAttachments", () => {
     store.removeAttachment(threadRef, "two");
     store.addAttachments(threadRef, [file("three", 128)]);
     const newer = saveComposerDraftAttachments(threadRef);
-    store.clearComposerContent(threadRef, send);
+    clearComposerContent(threadRef, send);
     release();
     await Promise.all([older, newer]);
     await vi.waitFor(async () =>
@@ -160,7 +161,7 @@ describe("saveComposerDraftAttachments", () => {
     store.setPrompt(threadRef, "Explain the charts");
     store.addAttachments(threadRef, [file("notes", 512)]);
     await saveComposerDraftAttachments(threadRef);
-    store.clearComposerContent(threadRef, send);
+    clearComposerContent(threadRef, send);
     // An older client writes only the draft fields it knows.
     const stored = JSON.parse(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)!);
     for (const draft of Object.values(stored.state.draftsByThreadKey)) {
@@ -197,7 +198,7 @@ describe("saveComposerDraftAttachments", () => {
     const key = draftAttachmentBlobKey("old");
     await backend.put(key, new Blob(["kept"]), 1);
     await backend.put("draft:unused", new Blob(["unused"]), 1);
-    store.clearComposerContent(threadRef, send);
+    clearComposerContent(threadRef, send);
     await runPromptStashStartupMaintenance({
       getEntries: () => [],
       setEntries: () => {},
@@ -681,7 +682,7 @@ describe("drafts kept across tabs and reloads", () => {
     expect(names()).toEqual({ shown: ["added-there", "second"], saved: ["added-there", "second"] });
 
     // Sent here: what went out with the message is gone, the newcomer waits in the draft.
-    store.clearComposerContent(threadRef);
+    clearComposerContent(threadRef);
     await addFromAnotherWindow("late");
     expect(shown()?.prompt).toBe("");
     expect(names()).toEqual({ shown: ["late"], saved: ["late"] });

@@ -39,7 +39,7 @@ import {
   markPromotedDraftThreadsByRef,
   useComposerDraftStore,
 } from "~/composerDraftStore";
-import { checkDraftSendThreads, waitForDraftSend } from "~/draftSend";
+import { withDraftSends } from "~/draftSendRecovery";
 import { ensureLocalApi } from "~/localApi";
 import { collectActiveTerminalThreadIds } from "~/lib/terminalStateCleanup";
 import { settleComposerPullRequestDismissals } from "~/lib/composerPullRequestDismissals";
@@ -2064,7 +2064,7 @@ function createEnvironmentConnectionHandlers() {
       ) {
         useStore.getState().syncServerShellSnapshot(snapshot, environmentId);
         markAppliedProjectionSnapshot(environmentId, snapshot);
-        checkDraftSendThreads(environmentId, snapshot.threads);
+        withDraftSends((m) => m.checkDraftSendThreads(environmentId, snapshot.threads));
         settleComposerPullRequestDismissals({
           environmentId,
           sequence: snapshot.snapshotSequence,
@@ -3075,12 +3075,7 @@ function subscribeBrowserResumeReconnects(
   // If the sending tab closes, an already open chat needs a fresh transcript too.
   const handleDraftChange = (event: StorageEvent) => {
     if (event.key !== COMPOSER_DRAFT_STORAGE_KEY || !navigator.locks) return;
-    const drafts = useComposerDraftStore.getState().draftsByThreadKey;
-    for (const [key, { send }] of Object.entries(drafts)) {
-      if (!send || !key.startsWith("sending/") || event.oldValue?.includes(JSON.stringify(key)))
-        continue;
-      waitForDraftSend(send, threadDetails.refresh);
-    }
+    withDraftSends((m) => m.watchDraftSends(event.oldValue, threadDetails.refresh));
   };
 
   window.addEventListener("storage", handleDraftChange);

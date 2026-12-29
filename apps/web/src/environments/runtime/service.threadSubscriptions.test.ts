@@ -329,6 +329,7 @@ describe("retainThreadDetailSubscription", () => {
   afterEach(async () => {
     const { resetEnvironmentServiceForTests } = await import("./service");
     await resetEnvironmentServiceForTests();
+    vi.doUnmock("~/draftSend");
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -522,6 +523,7 @@ describe("retainThreadDetailSubscription", () => {
   async function openThreadWithPendingSend() {
     const { retainThreadDetailSubscription, startEnvironmentConnectionService } =
       await import("./service");
+    const { clearComposerContent } = await import("~/composerDraftContent");
     const { useComposerDraftStore } = await import("~/composerDraftStore");
     const stop = startEnvironmentConnectionService(new QueryClient());
     const ref = scopeThreadRef(EnvironmentId.make("env-1"), ThreadId.make("pending"));
@@ -532,7 +534,7 @@ describe("retainThreadDetailSubscription", () => {
     };
     const store = useComposerDraftStore.getState();
     store.setPrompt(ref, "Check the charts");
-    store.clearComposerContent(ref, send);
+    clearComposerContent(ref, send);
     const release = retainThreadDetailSubscription(ref.environmentId, ref.threadId);
     return {
       ref,
@@ -545,11 +547,38 @@ describe("retainThreadDetailSubscription", () => {
     };
   }
 
-  it("removes a recovered steer when its acceptance arrives late", async () => {
-    const { ref, send, store, close } = await openThreadWithPendingSend();
-    const { finishDraftSend } = await import("~/composerDraftStore");
-    finishDraftSend(send, "missing");
+  it("retries recovery on the next snapshot if the chunk failed to load", async () => {
+    const { ref, store, close } = await openThreadWithPendingSend();
+    vi.doMock("~/draftSend", () => {
+      throw new Error("Offline");
+    });
+    deliverThreadSnapshot(ref.threadId);
+    await vi.dynamicImportSettled();
+    expect(store.getComposerDraft(ref)).toBeNull();
+
+    vi.doUnmock("~/draftSend");
+    deliverThreadSnapshot(ref.threadId);
+    await vi.dynamicImportSettled();
     expect(store.getComposerDraft(ref)?.prompt).toBe("Check the charts");
+    close();
+  });
+
+  it("applies a snapshot before a late steer acceptance while recovery loads", async () => {
+    const { ref, send, store, close } = await openThreadWithPendingSend();
+    const { useComposerDraftStore } = await import("~/composerDraftStore");
+    let finishLoading!: () => void;
+    const loading = new Promise<void>((resolve) => {
+      finishLoading = resolve;
+    });
+    vi.doMock("~/draftSend", async (load) => {
+      await loading;
+      return load();
+    });
+    const prompts: Array<string | undefined> = [];
+    const stop = useComposerDraftStore.subscribe(() => {
+      prompts.push(store.getComposerDraft(ref)?.prompt);
+    });
+    deliverThreadSnapshot(ref.threadId);
     const [, listener] = mockSubscribeThread.mock.calls[0]!;
     const createdAt = "2026-04-01T00:00:00.000Z";
     listener({
@@ -575,7 +604,12 @@ describe("retainThreadDetailSubscription", () => {
         },
       },
     });
+    expect(prompts).toEqual([]);
+    finishLoading();
+    await vi.dynamicImportSettled();
+    expect(prompts).toEqual(["Check the charts", undefined]);
     expect(store.getComposerDraft(ref)).toBeNull();
+    stop();
     close();
   });
 
@@ -594,6 +628,7 @@ describe("retainThreadDetailSubscription", () => {
     deliverThreadSnapshot(ref.threadId);
     expect(store.getComposerDraft(ref)).toBeNull();
     expect(subscribedThreadIds()).toEqual([ref.threadId]);
+    await vi.dynamicImportSettled();
     unlock();
     await vi.advanceTimersByTimeAsync(0);
     expect(subscribedThreadIds()).toEqual([ref.threadId, ref.threadId]);

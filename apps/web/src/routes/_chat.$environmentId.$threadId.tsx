@@ -24,7 +24,8 @@ import {
   DiffPanelShell,
   type DiffPanelMode,
 } from "../components/DiffPanelShell";
-import { finalizePromotedDraftThreadByRef, useComposerDraftStore } from "../composerDraftStore";
+import { finalizePromotedDraftThreadByRef } from "../composerDraftContent";
+import { useComposerDraftStore } from "../composerDraftStore";
 import { readEnvironmentDescriptor } from "../environments/runtime";
 import { type DiffRouteSearch, parseDiffRouteSearch } from "../diffRouteSearch";
 import {
