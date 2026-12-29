@@ -37,6 +37,7 @@ import {
   listedBackup,
   mayBill,
   mayShareCap,
+  needsDirectHandoff,
   selectUsageBackup,
   turnSinceSwitch,
   usageBackupReady,
@@ -87,6 +88,7 @@ export interface UsageRoute {
   readonly binding:
     | (ReturnType<typeof usageBinding> & {
         readonly handoff?: true;
+        readonly manualHandoffFrom?: ProviderInstanceId;
         readonly accountPick?: "send" | "retry" | "return";
         readonly pickedInstanceId?: ProviderInstanceId;
       })
@@ -595,6 +597,7 @@ function busy(
   session: OrchestrationSession | null,
   start?: TurnStart,
   sourceProposedPlan?: SourceProposedPlanReference,
+  planFeedback = false,
 ): boolean {
   const planReference = start?.sourceProposedPlan ?? sourceProposedPlan;
   const implementingPlanId =
@@ -603,13 +606,15 @@ function busy(
     hasBackgroundWork(session, "any") ||
     hasLiveSideTurn(thread) ||
     hasPendingChildApproval(thread.childRequests) ||
-    thread.proposedPlans.some(
-      (plan) =>
-        plan.id !== implementingPlanId &&
-        plan.turnId === thread.latestTurn?.turnId &&
-        plan.implementedAt === null &&
-        plan.dismissedAt === null,
-    ) ||
+    // A user's plan-mode message can itself be feedback on the open plan.
+    (!planFeedback &&
+      thread.proposedPlans.some(
+        (plan) =>
+          plan.id !== implementingPlanId &&
+          plan.turnId === thread.latestTurn?.turnId &&
+          plan.implementedAt === null &&
+          plan.dismissedAt === null,
+      )) ||
     collectOpenPendingRequests(thread.activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
     hasUnansweredInput(thread, start) ||
     hasPendingSecretRequest(thread.secretRequests ?? []) ||
@@ -623,6 +628,7 @@ export interface LastAttempt {
   readonly instanceId: ProviderInstanceId;
   readonly sourceInstanceId: ProviderInstanceId;
   readonly accountPick: "send" | "retry" | "return" | null;
+  readonly manualHandoffFrom?: ProviderInstanceId | null;
   /** The account the user picked for the message, wherever it went. */
   readonly pickedInstanceId: ProviderInstanceId | null;
   /** Retry requested a change of session, even if it was going back to the original account. */
@@ -799,6 +805,37 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   command: TurnStart,
   draining: boolean,
 ): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
+  const fromAgent = isAgentOrigin(command);
+  const from = command.handoffFrom;
+  if (from) {
+    // Like settledSession in the picker, ignore a stopped backup that never took the turn.
+    const move = unsentHandoff(thread);
+    const stopped =
+      move &&
+      move.backup.instanceId === thread.session?.providerInstanceId &&
+      move.backup.instanceId !== thread.modelSelection.instanceId;
+    const session = stopped ? null : thread.session;
+    const bound = session?.providerInstanceId ?? thread.modelSelection.instanceId;
+    if (
+      isRoomThread(thread) ||
+      thread.session?.participantId != null ||
+      draining ||
+      fromAgent ||
+      command.participantId != null ||
+      command.scheduledTaskId ||
+      command.pullRequestWatchId ||
+      command.composer === undefined ||
+      command.trigger !== undefined ||
+      !command.modelSelection ||
+      command.modelSelection.instanceId === bound ||
+      from.instanceId !== bound
+    ) {
+      return yield* new OrchestrationCommandInvariantError({
+        commandType: command.type,
+        detail: "This chat changed. Pick the provider again before sending.",
+      });
+    }
+  }
   // A watch belongs to the account that armed it. Don't move it to a backup.
   if (command.pullRequestWatchId !== undefined) return undefined;
   if (isRoomAccountSwitch(command)) {
@@ -815,7 +852,6 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
       });
     }
   } else if (command.participantId != null || command.scheduledTaskId) return undefined;
-  const fromAgent = isAgentOrigin(command);
   // Another agent's message runs on the account the chat is set to.
   const pick =
     command.modelSelection ?? (fromAgent ? thread.modelSelection : sentAgentModel(thread, null));
@@ -825,6 +861,7 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   // elsewhere. A message without a pick of the user's never reaches the backup unchecked.
   const ownPick = command.modelSelection !== undefined && !fromAgent;
   const continuesMove =
+    !from &&
     command.trigger !== "accountSwitch" &&
     (!ownPick || (!move?.wentElsewhere && ownsSlot(thread, thread.session))) &&
     picksBackupOf(move, pick);
@@ -892,7 +929,7 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   // A queued message may have just superseded a starting continuation.
   // Direct starts must never replace an active account under a running turn.
   const state = thread.session?.status;
-  if (route?.binding && (state === "running" || (state === "starting" && !draining))) {
+  if ((route?.binding || from) && (state === "running" || (state === "starting" && !draining))) {
     return yield* new OrchestrationCommandInvariantError({
       commandType: command.type,
       detail: "The agent is still working. Queue a follow-up or wait for it to finish.",
@@ -911,11 +948,24 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   /** How the message a retry or resend repeats was last sent. */
   last?: LastAttempt,
 ): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
-  const manualChoice = start?.trigger === "accountSwitch";
   const thread = "session" in subject ? subject : undefined;
-  // A direct room choice still needs a cap check when a goal precludes automatic switching.
+  // A direct handoff binds both ends to the user's pick. Only the same
+  // undelivered message can repeat it, and only until a turn starts.
+  const repeatPick =
+    thread &&
+    (commandType === "thread.turn.retry" || commandType === "thread.turn.resend") &&
+    last?.manualHandoffFrom != null &&
+    !last.ran &&
+    last.sourceInstanceId === selection.instanceId &&
+    last.instanceId === selection.instanceId &&
+    sentAgentModel(thread, null).instanceId === selection.instanceId;
+  const handoffFrom =
+    start?.handoffFrom?.instanceId ?? (repeatPick ? last.manualHandoffFrom : null);
+  const directPick = handoffFrom != null;
+  const manualChoice = start?.trigger === "accountSwitch" || directPick;
+  // Direct choices still need a cap check when a goal precludes automatic switching.
   const roomChoice = isRoomAccountSwitch(start);
-  if (thread && !roomChoice && !ownsSlot(thread, thread.session)) return undefined;
+  if (thread && !roomChoice && !directPick && !ownsSlot(thread, thread.session)) return undefined;
   const snapshot = yield* yield* UsageRouting;
   const refuse = (detail: string, isUsageRefusal = true) =>
     new OrchestrationCommandInvariantError({
@@ -923,6 +973,17 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       detail,
       ...(isUsageRefusal ? { refusal: "usage_routing" as const } : {}),
     });
+  if (
+    repeatPick &&
+    thread?.session?.providerInstanceId != null &&
+    thread.session.providerInstanceId !== handoffFrom &&
+    thread.session.providerInstanceId !== selection.instanceId
+  ) {
+    return yield* refuse(
+      "Check the selected account and pick the provider again before sending.",
+      false,
+    );
+  }
   if (roomChoice && thread && start) {
     const session = thread.session;
     const saved = activeParticipants(thread).find(
@@ -1019,6 +1080,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       (id) => id !== selection.instanceId,
     );
   const manual = (draftInPool: boolean) =>
+    repeatPick ||
     restoring ||
     namesPick ||
     (thread &&
@@ -1190,9 +1252,27 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     switched: false,
     binding: {
       ...usageBinding(snapshot.providers, instanceId, instanceId),
+      ...(handoffFrom ? { manualHandoffFrom: handoffFrom } : {}),
       ...(pickedInstanceId ? { pickedInstanceId } : {}),
     },
   });
+  // Only the newly permitted move needs this gate. Leave existing manual
+  // sends (including plan feedback with switching off or a backup) alone.
+  if (
+    thread &&
+    directPick &&
+    changedBinding &&
+    !unused &&
+    ownsSlot(thread, session) &&
+    needsDirectHandoff({ ...snapshot, current: bound, selection, runtimeMode: subject.runtimeMode })
+  ) {
+    if (start?.handoffFrom && start.handoffFrom.turnId !== (thread.latestTurn?.turnId ?? null)) {
+      return yield* refuse("This chat changed. Pick the provider again before sending.", false);
+    }
+    const planFeedback = (start?.interactionMode ?? thread.interactionMode) === "plan";
+    if (busy(thread, session, start, sourceProposedPlan, planFeedback))
+      return yield* refuse(cannotSwitchYet, false);
+  }
   if (!thread || manualChoice) return unchangedFor(selection.instanceId);
   // The backup's session holds nothing yet, so any account here starts from a recap.
   // So does one that shares the backup's own history.
@@ -1241,7 +1321,9 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
         return unchangedFor(selection.instanceId);
       }
       return yield* refuse(
-        "Choose an account with the same history or finish the handoff manually outside automatic switching.",
+        pickedOnSend && start?.composer !== undefined && !sameHistory && !goesAsPicked
+          ? "Choose an account with the same history, or pick the new provider again in the message box before sending."
+          : "Choose an account with the same history or finish the handoff manually outside automatic switching.",
         // That pick only lacks room, so a waiting message is tried again later.
         goesAsPicked,
       );

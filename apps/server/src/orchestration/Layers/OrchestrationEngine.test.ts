@@ -2,6 +2,7 @@ import {
   CheckpointRef,
   ChildRequestBatchId,
   ChildRequestId,
+  ClientOrchestrationCommand,
   CommandId,
   EnvironmentId,
   EventId,
@@ -14,6 +15,7 @@ import {
   ThreadId,
   ThreadMoveId,
   TurnId,
+  type UsageSwitchAccount,
   type OrchestrationCommand,
   type OrchestrationEvent,
   ProviderInstanceId,
@@ -35,6 +37,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
@@ -68,7 +71,9 @@ import {
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
+import { normalizeDispatchCommand } from "../Normalizer.ts";
 import { ServerConfig } from "../../config.ts";
+import { WorkspacePathsLive } from "../../workspace/Layers/WorkspacePaths.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { SystemWake } from "../../power/Services/SystemWake.ts";
@@ -79,11 +84,16 @@ const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
 const asCheckpointRef = (value: string): CheckpointRef => CheckpointRef.make(value);
+const decodeClientCommand = Schema.decodeUnknownEffect(ClientOrchestrationCommand);
 
 async function createOrchestrationSystem(
   usage?: readonly ServerProvider[],
-  /** With `backups`, no account is listed for switching inside one provider. */
-  options?: { readonly dbPath?: string; readonly backups?: readonly ModelSelection[] },
+  options?: {
+    readonly dbPath?: string;
+    readonly accounts?: readonly UsageSwitchAccount[];
+    /** With backups alone, no account is listed for switching inside one provider. */
+    readonly backups?: readonly ModelSelection[];
+  },
 ) {
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-orchestration-engine-test-",
@@ -92,9 +102,9 @@ async function createOrchestrationSystem(
   const usageLayer = Layer.merge(
     Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(usage ?? []), refreshInstance }),
     ServerSettingsService.layerTest({
-      usageSwitchAccounts: options?.backups
-        ? []
-        : (usage ?? []).map(({ instanceId }) => ({ instanceId })),
+      usageSwitchAccounts:
+        options?.accounts ??
+        (options?.backups ? [] : (usage ?? []).map(({ instanceId }) => ({ instanceId }))),
       usageSwitchBackups: options?.backups ?? [],
     }),
   );
@@ -135,6 +145,14 @@ async function createOrchestrationSystem(
     sweep: () => runtime.runPromise(sweeper.sweepNow()),
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
     readCommandModel: () => runtime.runPromise(snapshotQuery.getCommandReadModel()),
+    dispatchClient: (command: ClientOrchestrationCommand) =>
+      runtime.runPromise(
+        decodeClientCommand(command).pipe(
+          Effect.flatMap(normalizeDispatchCommand),
+          Effect.provide(WorkspacePathsLive),
+          Effect.flatMap(engine.dispatch),
+        ),
+      ),
     run: <A, E>(effect: Effect.Effect<A, E>) => runtime.runPromise(effect),
     dispose: () => runtime.dispose(),
   };
@@ -395,7 +413,8 @@ describe("OrchestrationEngine", () => {
     expect(result.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom).toBe(sooner);
   });
 
-  it("moves a stopped chat to a listed backup when no account is listed for switching", async () => {
+  /** Enroll the same two providers either as backups or for automatic account switching. */
+  async function startClaudeThread(routing: "backups" | "accounts") {
     const createdAt = new Date().toISOString();
     const login = (driver: string, model: string, usedPercent: number): ServerProvider => ({
       instanceId: ProviderInstanceId.make(driver),
@@ -428,9 +447,19 @@ describe("OrchestrationEngine", () => {
     const picked = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-fable-5" };
     const backup = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
     const providers = [login("claudeAgent", picked.model, 10), login("codex", backup.model, 10)];
-    const system = await createOrchestrationSystem(providers, { backups: [picked, backup] });
+    const system = await createOrchestrationSystem(
+      providers,
+      routing === "backups"
+        ? { backups: [picked, backup] }
+        : {
+            accounts: [
+              { instanceId: picked.instanceId },
+              { instanceId: backup.instanceId, capPercent: 80 },
+            ],
+          },
+    );
     onTestFinished(() => system.dispose());
-    const { engine, run, readModel, sweep } = system;
+    const { engine, run } = system;
     const projectId = asProjectId("backup-project");
     const threadId = ThreadId.make("backup-thread");
     const commandId = CommandId.make("start-backup");
@@ -482,7 +511,14 @@ describe("OrchestrationEngine", () => {
       }),
     );
 
-    providers[0] = login("claudeAgent", picked.model, 100);
+    return { system, providers, login, createdAt, threadId, modes, claude: picked, codex: backup };
+  }
+
+  it("moves a stopped chat to a listed backup when no account is listed for switching", async () => {
+    const { system, providers, login, createdAt, threadId, claude, codex } =
+      await startClaudeThread("backups");
+    const { engine, run, readModel, sweep } = system;
+    providers[0] = login("claudeAgent", claude.model, 100);
     await run(
       engine.dispatch({
         type: "thread.session.set",
@@ -506,7 +542,83 @@ describe("OrchestrationEngine", () => {
 
     expect(await sweep()).toBe(1);
 
-    expect((await readModel()).threads[0]?.modelSelection).toEqual(backup);
+    expect((await readModel()).threads[0]?.modelSelection).toEqual(codex);
+  });
+
+  /** The provider fails to start before it can replace the original Claude session. */
+  async function failManualHandoff() {
+    const { system, providers, login, createdAt, threadId, modes, claude, codex } =
+      await startClaudeThread("accounts");
+    const { engine, run, readModel } = system;
+    const session = (await readModel()).threads[0]!.session!;
+    await run(
+      engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("claude-ready"),
+        threadId,
+        session: { ...session, providerName: "claudeAgent", status: "ready" },
+        createdAt,
+      }),
+    );
+
+    // Only the fresh composer send supplies the source of the handoff.
+    const sentAt = new Date(Date.parse(createdAt) + 1_000).toISOString();
+    const messageId = asMessageId("handoff");
+    await system.dispatchClient({
+      type: "thread.turn.start",
+      commandId: CommandId.make("pick-codex"),
+      threadId,
+      modelSelection: codex,
+      handoffFrom: { instanceId: claude.instanceId, turnId: null },
+      ...modes,
+      composer: "typed",
+      message: { messageId, role: "user", text: "Check the results.", attachments: [] },
+      createdAt: sentAt,
+    });
+    const { sequence } = await run(
+      engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("handoff-failed"),
+        threadId,
+        session: {
+          ...(await readModel()).threads[0]!.session!,
+          status: "error",
+          lastError: "Could not start Codex",
+          updatedAt: sentAt,
+        },
+        createdAt: sentAt,
+      }),
+    );
+    const retry = () =>
+      system.dispatchClient({
+        type: "thread.turn.retry",
+        commandId: CommandId.make("retry-handoff"),
+        threadId,
+        createdAt: sentAt,
+      });
+    return { engine, run, retry, sequence, messageId, claude, codex, providers, login };
+  }
+
+  it("recovers the manual handoff from SQLite when retrying a failed start", async () => {
+    const { engine, run, retry, sequence, messageId, claude, codex } = await failManualHandoff();
+
+    await retry();
+
+    const events = Array.from(await run(Stream.runCollect(engine.readEvents(sequence))));
+    const start = events.find((event) => event.type === "thread.turn-start-requested");
+    expect(start?.payload).toMatchObject({
+      messageId,
+      modelSelection: codex,
+      usageBinding: { sourceInstanceId: codex.instanceId, manualHandoffFrom: claude.instanceId },
+    });
+    expect(start?.payload).not.toHaveProperty("requireSharedHistory");
+  });
+
+  it("refuses a manual handoff retry once the chosen account hits its cap", async () => {
+    const { retry, providers, login, codex } = await failManualHandoff();
+    providers[1] = login("codex", codex.model, 80);
+
+    await expect(retry()).rejects.toThrow("usage cap");
   });
 
   it("bootstraps command handling from persisted projections without reading the full snapshot", async () => {

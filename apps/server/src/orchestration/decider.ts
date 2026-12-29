@@ -2305,7 +2305,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   // Only a real follow-up may bypass routing here. A new direct start from
   // a second client must not slip through just because the slot is occupied.
   const overtaken =
-    submitted.type === "thread.turn.start" && target && isUserTurnStart(submitted, target)
+    submitted.type === "thread.turn.start" &&
+    target &&
+    // A provider pick must pass routing, never steer the account still working.
+    !submitted.handoffFrom &&
+    isUserTurnStart(submitted, target)
       ? continueStillStarting(target, submitted.participantId ?? null)
       : null;
   const usageRoute =

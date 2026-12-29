@@ -64,6 +64,20 @@ will spend before the next usage reading.
   spent blindly. A stale-usage refusal triggers a background refresh automatically so you can
   retry in a moment, or pick another account manually.
 
+## Choose another provider for this chat
+
+When a single-agent chat is idle, pick the new account and model in the message box,
+confirm the switch if asked, then send your message. The new provider gets a recap
+(described below). That send goes only to your pick, even when both accounts are in
+**Switch accounts automatically** and your backup list is empty. The account's caps
+still apply. If the chat changes or you reload it, pick the provider again before sending.
+
+If you pick a provider during a turn and the switch needs a direct send, the message
+box keeps your draft and your choice. Press Send again when the turn ends. Steering
+would reach the agent already working, and a queued message cannot carry this switch.
+If the latest turn left a plan open, give feedback in Plan mode or dismiss the plan
+before switching in Build mode.
+
 ## Continue on another provider
 
 The accounts a thread can switch to above keep its model and conversation. When its own account

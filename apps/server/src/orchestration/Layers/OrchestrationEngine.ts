@@ -423,6 +423,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         json_extract(start.payload_json, '$.usageBinding.accountPick') AS "accountPick",
         json_extract(start.payload_json, '$.usageBinding.pickedInstanceId') AS "pickedInstanceId",
         json_extract(start.payload_json, '$.usageBinding.handoff') AS "handoff",
+        json_extract(start.payload_json, '$.usageBinding.manualHandoffFrom') AS "manualHandoffFrom",
         json_extract(start.payload_json, '$.providerMessageId') IS NOT NULL
           AND json_extract(start.payload_json, '$.requireSharedHistory') IS 1 AS "retrySwitch",
         EXISTS (
@@ -450,6 +451,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               sourceInstanceId: row.sourceInstanceId,
               accountPick: row.accountPick,
               pickedInstanceId: row.pickedInstanceId,
+              manualHandoffFrom: row.manualHandoffFrom ?? null,
               retrySwitch: row.retrySwitch === 1,
               ran: row.ran === 1,
             }
