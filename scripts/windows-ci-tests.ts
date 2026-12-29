@@ -57,6 +57,8 @@ const serverSuites = {
     "src/observability/StallMonitor.test.ts",
     "src/orchestration/Layers/ProjectionSnapshotQuery.offThread.test.ts",
     "src/orchestration/Layers/ThreadStorageEstimator.test.ts",
+    "src/pages/preview/headlessChrome.test.ts",
+    "src/pages/preview/spawnPreview.test.ts",
     "src/persistence/Layers/StorageMaintenance.test.ts",
     "src/persistence/NodeSqliteClient.test.ts",
     "src/persistence/readWorker.test.ts",
