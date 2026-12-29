@@ -76,6 +76,7 @@ import {
   deriveSubagentActivityState,
   deriveTimelineEntries,
   deriveWorkLogEntries,
+  lastSentModelOf,
   type ForkContextEntry,
   type MovedInEntry,
   type SubagentLiveEntry,
@@ -2163,43 +2164,80 @@ export interface FollowedSwitches {
   readonly latestId: MessageId | undefined;
   /** The switch the chat had left again by then. */
   readonly calledOffId: MessageId | undefined;
+  /** What the latest message last went to, when an automatic switch had moved it. */
+  readonly sentOn?: ModelSelection | undefined;
 }
 
 /** Where the draft goes for what the chat did since `before`, or undefined when that is nothing. */
 export function followAutomaticSwitches(
-  thread: SwitchedThread,
+  thread: SwitchedThread & Pick<Thread, "activities">,
   draft: ModelSelection | null,
   before: FollowedSwitches | undefined,
 ): { readonly follows: FollowedSwitches; readonly moved: ModelSelection | undefined } | undefined {
   const calledOff = calledOffSwitch(thread);
   const counts = hadItsTurn(thread);
-  const latestId = thread.messages.findLast(
+  const latest = thread.messages.findLast(
     (message) => message.notSent !== true && message !== calledOff && counts(message),
-  )?.id;
+  );
+  const latestId = latest?.id;
   const calledOffId = calledOff?.id;
+  // Retry sends the same message again and leaves its stamp and the chat's saved pick as they
+  // were, so only the send itself says that the message moved on to another account.
+  const switched = calledOff ?? latest;
+  const sameMessage = before && (before.calledOffId ?? before.latestId) === switched?.id;
+  const switchedTo = switched?.agentModels?.primary?.automaticSwitchFrom
+    ? switched.agentModels.primary.modelSelection
+    : undefined;
+  const sentOn =
+    switched &&
+    switchedTo &&
+    (lastSentModelOf(thread.activities, switched.id) ??
+      (sameMessage ? before.sentOn : undefined) ??
+      switchedTo);
+  const left = sameMessage ? before.sentOn : undefined;
+  const retriedOn =
+    left &&
+    sentOn &&
+    sentOn.instanceId !== left.instanceId &&
+    // A pick made since stays. One made before Retry can be the model it went out with.
+    draft?.instanceId === left.instanceId &&
+    (draft.model === left.model || draft.model === sentOn.model)
+      ? sentOn
+      : undefined;
+  const follows = { latestId, calledOffId, sentOn };
   if (before && before.latestId === latestId && before.calledOffId === calledOffId) {
-    return undefined;
+    return before.sentOn === sentOn ? undefined : { follows, moved: retriedOn };
+  }
+  // After a reload, a draft can hold a pick made since the Retry, so it stays.
+  if (!before && sentOn?.instanceId !== switchedTo?.instanceId) {
+    return { follows, moved: undefined };
   }
   // To the draft, a called-off switch was never sent, and it gives back the pick the chat has now.
   const stamp = calledOff?.agentModels?.primary;
-  const settle = (message: ChatMessage): ChatMessage =>
-    message === calledOff && stamp
-      ? {
-          ...message,
-          notSent: true,
-          agentModels: { primary: { ...stamp, automaticSwitchFromModel: thread.modelSelection } },
-        }
+  const settle = (message: ChatMessage): ChatMessage => {
+    if (message === calledOff && stamp) {
+      return {
+        ...message,
+        notSent: true,
+        agentModels: { primary: { ...stamp, automaticSwitchFromModel: thread.modelSelection } },
+      };
+    }
+    const primary = message.agentModels?.primary;
+    return message === switched && primary && sentOn
+      ? { ...message, agentModels: { primary: { ...primary, modelSelection: sentOn } } }
       : message;
+  };
   const messages = thread.messages.filter(counts).map(settle);
   // On a first view too: a draft saved before Stop can still name the backup it had followed.
   const newlyCalledOff = calledOffId !== before?.calledOffId ? calledOffId : undefined;
   return {
-    follows: { latestId, calledOffId },
+    follows,
     // A draft on the pick the chat has now already followed it there.
     moved:
-      calledOff && draft?.instanceId === thread.modelSelection.instanceId
+      retriedOn ??
+      (calledOff && draft?.instanceId === thread.modelSelection.instanceId
         ? undefined
-        : automaticSwitchForDraft(messages, draft, newlyCalledOff ?? before?.latestId),
+        : automaticSwitchForDraft(messages, draft, newlyCalledOff ?? before?.latestId)),
   };
 }
 

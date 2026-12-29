@@ -3751,6 +3751,64 @@ describe("selectRunningSidebarThreadsAcrossEnvironments", () => {
     expect(threadsOf(sameInstanceFollowUp)[0]?.session?.providerInstanceId).toBe(workClaudeId);
   });
 
+  it.each([
+    { server: "names the message in its sends", sent: { messageId: "message-1" }, kept: true },
+    // The message box has nothing else to follow there.
+    { server: "is too old to name it", sent: {}, kept: false },
+  ])("handles Retry sending a switched message on a third account: the server $server", (row) => {
+    const on = (id: string) => ({ instanceId: ProviderInstanceId.make(id), model: DEFAULT_MODEL });
+    const saved = on("codex_work");
+    const retriedOn = on("codex_home");
+    const messageId = MessageId.make("message-1");
+    const thread = makeThread({
+      modelSelection: saved,
+      messages: [
+        {
+          id: messageId,
+          role: "user",
+          text: "Check",
+          turnId: null,
+          createdAt: "2026-02-27T00:00:00.000Z",
+          streaming: false,
+          agentModels: {
+            primary: {
+              modelSelection: saved,
+              nameIndex: 1,
+              automaticSwitchFrom: ProviderInstanceId.make("codex"),
+            },
+          },
+        },
+      ],
+      activities: [
+        {
+          id: EventId.make("sent"),
+          tone: "info",
+          kind: "provider.turn.preparing",
+          summary: "Preparing provider turn",
+          payload: { phase: "preparing", modelSelection: saved, ...row.sent },
+          turnId: null,
+          createdAt: "2026-02-27T00:00:00.000Z",
+        },
+      ],
+    });
+
+    const next = applyOrchestrationEvent(
+      makeState(thread),
+      makeEvent("thread.turn-start-requested", {
+        threadId: thread.id,
+        messageId,
+        modelSelection: retriedOn,
+        runtimeMode: thread.runtimeMode,
+        interactionMode: thread.interactionMode,
+        createdAt: "2026-02-27T00:00:01.000Z",
+      }),
+      localEnvironmentId,
+    );
+
+    expect(threadsOf(next)[0]?.modelSelection).toEqual(row.kept ? saved : retriedOn);
+    expect(threadsOf(next)[0]?.session?.providerInstanceId).toBe(retriedOn.instanceId);
+  });
+
   it("marks only running turns interrupted on turn-interrupt-requested and stopped session updates", () => {
     const turnId = TurnId.make("turn-1");
     const runningThread = makeThread({

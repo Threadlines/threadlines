@@ -4648,6 +4648,7 @@ describe("ProviderRuntimeIngestion", () => {
     expect(preparingActivity?.createdAt).toBe(requestedAt);
     expect(preparingActivity?.payload).toMatchObject({
       phase: "preparing",
+      messageId: "user-message-preserve-starting",
     });
 
     harness.emit({

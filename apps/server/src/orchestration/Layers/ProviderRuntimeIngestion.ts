@@ -6043,6 +6043,9 @@ const make = Effect.gen(function* () {
           ...(event.payload.modelSelection !== undefined
             ? { modelSelection: event.payload.modelSelection }
             : {}),
+          // A Retry sends the same message again, so apps can tell which message moved accounts.
+          // Only the chat's own agent: another agent's model says nothing about the chat's.
+          ...(event.payload.participantId == null ? { messageId: event.payload.messageId } : {}),
         },
         turnId: null,
         createdAt: event.payload.createdAt,

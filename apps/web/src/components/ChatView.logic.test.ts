@@ -949,6 +949,63 @@ describe("a move to a backup that Stop called off", () => {
 
     expect(followed?.moved).toEqual(goesTo);
   });
+
+  /** The chat after Retry sent the switched message on `ranOn`. Its stamp and saved pick stay. */
+  const retried = (ranOn: ModelSelection): Thread => ({
+    ...chat([asked, switched], backup),
+    activities: [
+      {
+        id: EventId.make("retry-preparing"),
+        tone: "info",
+        kind: "provider.turn.preparing",
+        summary: "Preparing provider turn",
+        payload: { phase: "preparing", modelSelection: ranOn, messageId: switched.id },
+        turnId: null,
+        createdAt: "2026-12-22T00:01:00.000Z",
+      },
+    ],
+  });
+  const newerModel = { ...backupsOther, model: "newer" };
+
+  it.each([
+    { name: "to another account", from: backup, to: backupsOther, goesTo: backupsOther },
+    { name: "on to a third account", from: firstsOther, to: backupsOther, goesTo: backupsOther },
+    { name: "back to the switch's account", from: backupsOther, to: backup, goesTo: backup },
+    {
+      name: "with the model picked for that Retry",
+      from: backup,
+      draft: { ...backup, model: "newer" },
+      to: newerModel,
+      goesTo: newerModel,
+    },
+    { name: "past another account the user picked", from: backup, draft: first, to: backupsOther },
+    {
+      name: "past another model the user picked",
+      from: backup,
+      draft: { ...backup, model: "other" },
+      to: backupsOther,
+    },
+  ])("follows a Retry that switches $name", ({ from, draft = from, to, goesTo }) => {
+    const before = followAutomaticSwitches(retried(from), from, undefined)?.follows;
+
+    expect(followAutomaticSwitches(retried(to), draft, before)?.moved).toEqual(goesTo);
+  });
+
+  it.each([
+    { saved: "where Retry ran", ranOn: first, draft: first },
+    { saved: "the switch had left", ranOn: backupsOther, draft: first },
+    { saved: "the switch chose", ranOn: backupsOther, draft: backup },
+  ])("keeps a saved draft on the account $saved, after a reload", ({ ranOn, draft }) => {
+    expect(followAutomaticSwitches(retried(ranOn), draft, undefined)?.moved).toBeUndefined();
+  });
+
+  it("follows a switch and a Retry of it that came in together", () => {
+    const before = { latestId: asked.id, calledOffId: undefined };
+
+    expect(followAutomaticSwitches(retried(backupsOther), first, before)?.moved).toEqual(
+      backupsOther,
+    );
+  });
 });
 
 describe("deriveFailedTurnRetryMessageId", () => {
