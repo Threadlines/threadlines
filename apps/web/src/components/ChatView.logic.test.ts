@@ -33,6 +33,7 @@ import {
   deriveFailedTurnRetryMessageId,
   deriveProviderBackgroundRuns,
   matchDetectedProviderRun,
+  withMatchedProviderRuns,
   deriveProviderSendPreflight,
   deriveProviderAuthReconnectPrompt,
   desktopCapturedScreenshotToFile,
@@ -1266,6 +1267,38 @@ describe("matchDetectedProviderRun", () => {
         providerBackgroundRuns: [first, second],
       })?.outputFile,
     ).toBe("/tmp/tasks/b.output");
+  });
+
+  it("gives a process row the agent's own Stop, unless it could be another server's", () => {
+    // Known by command alone, as Grok's are.
+    const task = (id: string) => ({
+      ...run(id, 0, ""),
+      pids: [] as number[],
+      providerTaskId: `task-${id}`,
+    });
+    const server = (port: number) => ({
+      command: "node server.mjs",
+      startedByCommands: ["npm run dev"],
+      urls: [`http://localhost:${port}`],
+      pid: port,
+    });
+    const stops = (servers: number[], tasks: ReturnType<typeof task>[]) =>
+      withMatchedProviderRuns(servers.map(server), tasks).map((row) => row.providerTaskId);
+
+    expect(stops([5173], [task("a")])).toEqual(["task-a"]);
+    // One server, one row.
+    expect(
+      filterUnresolvedProviderBackgroundRuns({
+        providerBackgroundRuns: [task("a")],
+        detectedBackgroundRuns: [server(5173)],
+      }),
+    ).toEqual([]);
+    expect(stops([5173, 5174], [task("a"), task("b")])).toEqual([undefined, undefined]);
+    expect(stops([5174], [task("a"), task("b")])).toEqual([undefined]);
+    expect(stops([5173, 5174], [task("a"), { ...task("b"), pids: [5174] }])).toEqual([
+      undefined,
+      "task-b",
+    ]);
   });
 });
 

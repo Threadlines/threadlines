@@ -12,6 +12,8 @@ export interface ThreadBackgroundRunItem {
   providerKind?: "task" | "command" | undefined;
   label: string;
   command?: string | null;
+  /** The agent's commands that started a detected process, when it runs another one. */
+  startedByCommands?: ReadonlyArray<string> | undefined;
   detail: string | null;
   cwd: string | null;
   statusLabel: string;
