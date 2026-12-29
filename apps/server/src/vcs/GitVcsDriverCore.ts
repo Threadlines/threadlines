@@ -469,6 +469,7 @@ function decodeGitQuotedPath(value: string): string {
   }
 
   let decoded = "";
+  const octalBytes: number[] = [];
   for (let index = 1; index < value.length - 1; index += 1) {
     const char = value[index];
     if (char !== "\\") {
@@ -524,7 +525,12 @@ function decodeGitQuotedPath(value: string): string {
           octal += next;
           index += 1;
         }
-        decoded += String.fromCharCode(Number.parseInt(octal, 8));
+        // Git quotes each byte of a UTF-8 character separately.
+        octalBytes.push(Number.parseInt(octal, 8));
+        if (value[index + 1] !== "\\" || !/[0-7]/u.test(value[index + 2] ?? "")) {
+          decoded += Buffer.from(octalBytes).toString("utf8");
+          octalBytes.length = 0;
+        }
       }
     }
   }
