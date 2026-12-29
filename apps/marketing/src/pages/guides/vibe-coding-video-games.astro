@@ -1,13 +1,20 @@
 ---
+/**
+ * How to vibe code a game, for someone who has never coded: a game to play, then one real game
+ * growing prompt by prompt. Its words and prompts are in lib/vibeCodingGamesGuide.ts.
+ */
 import CopyPrompt from "../../components/CopyPrompt.astro";
 import Faq from "../../components/Faq.astro";
+import GameLoop from "../../components/GameLoop.astro";
 import Icon from "../../components/Icon.astro";
 import KitEnd from "../../components/kit/KitEnd.astro";
 import KitFrame from "../../components/kit/KitFrame.astro";
 import KitHeading from "../../components/kit/KitHeading.astro";
+import KitRules from "../../components/kit/KitRules.astro";
 import KitSteps from "../../components/kit/KitSteps.astro";
-import Skythread from "../../components/Skythread.astro";
+import RobotVsBugs from "../../components/RobotVsBugs.astro";
 import Layout from "../../layouts/Layout.astro";
+import { claudeCodexGuidePath } from "../../lib/claudeCodexGuide";
 import { GAMES_GUIDE_CARD, shareImage } from "../../lib/shareImages";
 import {
   absoluteSiteUrl,
@@ -15,8 +22,10 @@ import {
   ORGANIZATION_ID,
   SITE_GITHUB_URL,
 } from "../../lib/site";
-import { gamesGuide as guide, gamesGuidePath } from "../../lib/vibeCodingGamesGuide";
+import { gamesGuide as guide, gamesGuidePath, gameVersionPath } from "../../lib/vibeCodingGamesGuide";
 
+/** Every picture of the example game is one size, and all are below the first screen. */
+const PICTURE = { width: 1080, height: 720, loading: "lazy", decoding: "async" } as const;
 const image = shareImage(GAMES_GUIDE_CARD);
 const article = {
   "@context": "https://schema.org",
@@ -49,69 +58,162 @@ const article = {
         <a class="download" href="/download"><Icon name="download" /><span>{guide.download}</span><span>{guide.shortDownload}</span></a>
         <a
           class="k-link"
-          href={`${SITE_GITHUB_URL}/tree/main/apps/marketing/src/scripts/skythread`}
+          href={`${SITE_GITHUB_URL}/tree/main/apps/marketing/public/games/robot-vs-bugs`}
           target="_blank"
           rel="noopener noreferrer"
         >{guide.source} <span aria-hidden="true">↗</span></a>
       </div>
     </header>
-    <Skythread />
-    <section class="k-sec">
-      <KitHeading>{guide.setup.heading}</KitHeading>
-      <KitSteps steps={guide.setup.steps} />
-    </section>
+    <RobotVsBugs />
     <section class="k-sec">
       <KitHeading>{guide.loop.heading}</KitHeading>
       <p class="k-lede">{guide.loop.body}</p>
-      <CopyPrompt text={guide.loop.prompt} />
+      <div class="part"><GameLoop steps={guide.loop.steps} again={guide.loop.again} /></div>
     </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.setup.heading}</KitHeading>
+      <KitRules items={guide.setup.items} />
+      <div class="part"><KitSteps steps={guide.setup.steps} /></div>
+    </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.first.heading}</KitHeading>
+      <p class="k-lede">{guide.first.body}</p>
+      <div class="turn">
+        <div>
+          <CopyPrompt text={guide.first.prompt} filled />
+          <p class="k-small ready">{guide.first.ready} <a href="/download">{guide.first.get}</a>.</p>
+        </div>
+        <figure>
+          <img {...guide.first.picture} {...PICTURE} />
+          <figcaption class="k-cap">
+            {guide.first.caption} <a class="k-link" href={gameVersionPath(1)} target="_blank">{guide.playVersion}</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
     <section class="k-sec">
       <KitHeading>{guide.preview.heading}</KitHeading>
       <p class="k-lede">{guide.preview.body}</p>
-      <img
-        src="/Screenshots/app/browser.webp"
-        width="2400"
-        height="1401"
-        alt={guide.preview.alt}
-        loading="lazy"
-        decoding="async"
-      />
-    </section>
-    <section class="k-sec">
-      <KitHeading>{guide.room.heading}</KitHeading>
-      <p class="k-lede">{guide.room.body}</p>
-      <div class="fix">
-        <div><s><code>if (ring.x !== 0) return;</code></s><p class="k-small">{guide.room.bug}</p></div>
-        <div><code>if (ring.x &gt; 0) return;</code><p class="k-small">{guide.room.fix}</p></div>
+      <div class="k-still part">
+        <picture>
+          <source
+            media="(max-width: 640px)"
+            srcset="/Screenshots/games/chat-tall.webp"
+            width="1000"
+            height="1190"
+          />
+          <img
+            src="/Screenshots/games/chat.webp"
+            width="2400"
+            height="1401"
+            alt={guide.preview.alt}
+            loading="lazy"
+            decoding="async"
+          />
+        </picture>
       </div>
     </section>
+
     <section class="k-sec">
-      <KitHeading>{guide.recovery.heading}</KitHeading>
-      <p class="k-lede">{guide.recovery.body}</p>
+      <KitHeading>{guide.steps.heading}</KitHeading>
+      <p class="k-lede">{guide.steps.body}</p>
+      {
+        guide.steps.items.map(({ title, prompt, src, alt }, index) => (
+          <div class="turn">
+            <div>
+              <KitHeading level={3} node="small">{title}</KitHeading>
+              <CopyPrompt text={prompt} filled />
+            </div>
+            <figure>
+              <img src={src} alt={alt} {...PICTURE} />
+              <figcaption class="k-cap">
+                <a class="k-link" href={gameVersionPath(index + 2)} target="_blank">
+                  {guide.playVersion}
+                </a>
+              </figcaption>
+            </figure>
+          </div>
+        ))
+      }
+      <p class="note">{guide.steps.after}</p>
     </section>
+
     <section class="k-sec">
-      <KitHeading>{guide.stacks.heading}</KitHeading>
-      <div class="k-table-wrap">
-        <table class="k-table">
-          <thead>
-            <tr>{guide.stacks.columns.map((label) => <th scope="col">{label}</th>)}</tr>
-          </thead>
-          <tbody>
-            {guide.stacks.rows.map(([stack, fit, test]) => (
-              <tr>
-                <th scope="row">{stack}</th>
-                <td>{fit}</td>
-                <td>{test}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <KitHeading>{guide.save.heading}</KitHeading>
+      <p class="k-lede">{guide.save.body}</p>
+      <CopyPrompt text={guide.save.prompt} filled />
+      <p class="note">{guide.save.after}</p>
     </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.fix.heading}</KitHeading>
+      <p class="k-lede">{guide.fix.body}</p>
+      <ul class="say">
+        {
+          guide.fix.items.map(([vague, clear]) => (
+            <li>
+              <p class="vague"><span>{guide.fix.vague}</span> {vague}</p>
+              <p><span>{guide.fix.clear}</span> {clear}</p>
+            </li>
+          ))
+        }
+      </ul>
+    </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.second.heading}</KitHeading>
+      <p class="k-lede">{guide.second.body}</p>
+      <CopyPrompt text={guide.second.prompt} filled />
+      <p class="note">
+        {guide.second.after} <a class="k-link" href={claudeCodexGuidePath}>{guide.second.guide}</a>
+      </p>
+    </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.publish.heading}</KitHeading>
+      <p class="k-lede">{guide.publish.body}</p>
+      <CopyPrompt text={guide.publish.prompt} filled />
+      <div class="part"><KitSteps steps={guide.publish.steps} /></div>
+    </section>
+
+    <section class="k-sec">
+      <KitHeading>{guide.engines.heading}</KitHeading>
+      <p class="k-lede">{guide.engines.body}</p>
+      <ul class="engines">
+        {
+          guide.engines.items.map((engine) => (
+            <li>
+              <h3 class="k-h3">{engine.name}</h3>
+              <div>
+                <p>{engine.body}</p>
+                <CopyPrompt text={engine.prompt} filled />
+              </div>
+            </li>
+          ))
+        }
+      </ul>
+    </section>
+
     <section class="k-sec">
       <KitHeading>{guide.questions}</KitHeading>
       <Faq items={guide.faq} />
+      <p class="k-small sources">
+        Checked {guide.checkedOn}, against the pages for {
+          guide.sources.map(([label, href], index) => (
+            <>
+              {index > 0 && (index === guide.sources.length - 1 ? " and " : ", ")}
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                {label}
+              </a>
+            </>
+          ))
+        }.
+      </p>
     </section>
+
     <KitEnd slot="end" href="/download" label={guide.download}>
       {guide.links.map(([text, url], i) => <>{i > 0 && " · "}<a href={url}>{text}</a></>)}
     </KitEnd>
@@ -123,14 +225,6 @@ const article = {
   import { trackGuideDownloads } from "../../scripts/guideDownloads";
 
   trackGuideDownloads(gamesGuidePath);
-  document.querySelector('a[href="#demo"]')!.addEventListener("click", () => {
-    requestAnimationFrame(() => {
-      const target =
-        document.querySelector<HTMLElement>('#skythread[data-mode="playing"] canvas') ??
-        document.getElementById("launch");
-      target?.focus({ preventScroll: true });
-    });
-  });
 </script>
 <style>
   .k-h1 {
@@ -153,43 +247,134 @@ const article = {
     margin-top: 16px;
     max-width: 65ch;
   }
-  .fix {
-    margin-top: 24px;
-    max-width: 65ch;
-    border-block: 1px solid var(--border);
+
+  .part {
+    margin-top: clamp(28px, 4vw, 40px);
   }
+
   img {
+    display: block;
     width: 100%;
     height: auto;
-    max-width: 880px;
+  }
+
+  /* What you type beside what it made. */
+  .turn {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 20px clamp(24px, 3vw, 40px);
+    max-width: 980px;
     margin-top: 28px;
   }
-  .fix {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 32px;
-    padding-block: 20px;
+
+  .turn img {
+    border-radius: 12px;
   }
-  code {
-    font-family: var(--font-mono);
+
+  .turn + .turn {
+    margin-top: 44px;
+  }
+
+  .turn :global(.prompt) {
+    margin-top: 0;
+  }
+
+  .turn :global(h3 + .prompt) {
+    margin-top: 12px;
+  }
+
+  .ready {
+    margin-top: 14px;
+  }
+
+  .note {
+    max-width: 65ch;
+    margin-top: 20px;
+    color: var(--fg-muted);
+    text-wrap: pretty;
+  }
+
+  .turn + .note {
+    margin-top: 36px;
+  }
+
+  .say,
+  .engines {
+    max-width: 980px;
+    margin-top: 28px;
+    border-bottom: 1px solid var(--border);
+    list-style: none;
+  }
+
+  .say > li,
+  .engines > li {
+    display: grid;
+    gap: 14px clamp(24px, 3vw, 40px);
+    padding-block: 20px;
+    border-top: 1px solid var(--border);
+  }
+
+  .say > li {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  }
+
+  .say span {
+    display: block;
+    color: var(--fg-muted);
     font-size: var(--k-s);
   }
-  s {
+
+  .say p {
+    text-wrap: pretty;
+  }
+
+  .say .vague {
     color: var(--fg-muted);
   }
-  .fix p {
-    margin-top: 10px;
+
+  .engines > li {
+    grid-template-columns: 9rem minmax(0, 1fr);
+    padding-block: 24px;
   }
+
+  .engines p {
+    max-width: 65ch;
+    color: var(--fg-muted);
+    text-wrap: pretty;
+  }
+
+  .engines :global(.prompt) {
+    margin-top: 16px;
+  }
+
+  .engines :global(.prompt p) {
+    color: var(--fg);
+  }
+
+  .sources {
+    max-width: 72ch;
+    margin-top: 20px;
+  }
+
+  @media (width <= 760px) {
+    .turn,
+    .say > li,
+    .engines > li {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .engines > li {
+      gap: 6px;
+    }
+  }
+
   @media (width<=640px) {
     .download span:first-of-type {
       display: none;
     }
     .download span:last-child {
       display: inline;
-    }
-    .fix {
-      grid-template-columns: 1fr;
-      gap: 18px;
     }
     .k-actions {
       gap: 4px 12px;

@@ -9,7 +9,9 @@ export function trackGuideDownloads(guide: string): void {
         ? "header"
         : link.closest("footer")
           ? "footer"
-          : "nav";
+          : link.closest(".k-frame")
+            ? "body"
+            : "nav";
     link.addEventListener("click", () => trackGuideDownload(guide, placement));
   }
 }

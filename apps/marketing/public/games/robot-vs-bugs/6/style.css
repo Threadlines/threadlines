@@ -1,0 +1,338 @@
+* { box-sizing: border-box; margin: 0; }
+
+html, body {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: #0a1322;
+  color: #fff3d6;
+  font-family: ui-rounded, "SF Pro Rounded", "Nunito", system-ui, sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: none;
+}
+
+#game {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  animation: appear 0.5s 0.25s ease-out backwards;
+}
+
+#hud {
+  position: absolute;
+  top: calc(14px + env(safe-area-inset-top));
+  left: calc(16px + env(safe-area-inset-left));
+  right: calc(66px + env(safe-area-inset-right));
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  pointer-events: none;
+  transition: opacity 0.2s;
+}
+
+#hud.faded { opacity: 0.4; }
+
+#hearts { display: flex; gap: 5px; }
+
+#hearts svg {
+  width: 34px;
+  height: 32px;
+  overflow: visible;
+  fill: #ff4d74;
+  stroke: #0b1420;
+  stroke-width: 3;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 7px rgba(255, 77, 116, 0.75));
+  transition: fill 0.25s;
+}
+
+#hearts svg.lost { fill: #1a2740; filter: none; animation: lose 0.45s ease-out; }
+
+@keyframes lose {
+  0% { transform: scale(1); fill: #fff; }
+  30% { transform: scale(1.5); fill: #fff; }
+  100% { transform: scale(1); }
+}
+
+#gems {
+  flex: 1;
+  max-width: 340px;
+  margin: 0 20px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#gems i {
+  flex: none;
+  width: 15px;
+  height: 20px;
+  background: linear-gradient(120deg, #d6fff2 35%, #5effc8 36%, #1fc996);
+  clip-path: polygon(50% 0, 100% 38%, 50% 100%, 0 38%);
+}
+
+#gems div {
+  flex: 1;
+  height: 12px;
+  border: 2px solid #0b1420;
+  border-radius: 8px;
+  background: rgba(11, 20, 32, 0.75);
+  box-shadow: 0 0 12px rgba(94, 255, 200, 0.25);
+  overflow: hidden;
+}
+
+#gemfill {
+  display: block;
+  height: 100%;
+  background: #5effc8;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 0.18s ease-out;
+}
+
+#clock {
+  font-size: 30px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 2px 0 #0b1420, 0 0 14px rgba(255, 201, 92, 0.6);
+  transition: opacity 0.3s;
+}
+
+.over #clock { opacity: 0; }
+
+#hint {
+  position: absolute;
+  top: calc(50% + 76px);
+  left: 24px;
+  right: 24px;
+  text-align: center;
+  font-size: 20px;
+  font-weight: 700;
+  text-shadow: 0 2px 0 #0b1420, 0 0 12px #0b1420;
+  pointer-events: none;
+  transition: opacity 0.4s;
+}
+
+.playing #hint, .over #hint { opacity: 0; }
+#hint .touch { display: none; }
+
+@media (hover: none) and (pointer: coarse) {
+  #hint .touch { display: inline; }
+  #hint .keys { display: none; }
+}
+
+#pick {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+  padding: calc(56px + env(safe-area-inset-top)) 20px calc(20px + env(safe-area-inset-bottom));
+  background: rgba(6, 11, 24, 0.6);
+  animation: appear 0.18s ease-out;
+}
+
+#pick[hidden] { display: none; }
+
+#pick h2 {
+  font-size: 30px;
+  font-weight: 800;
+  text-shadow: 0 2px 0 #0b1420;
+}
+
+#cards {
+  display: flex;
+  gap: 18px;
+  width: 100%;
+  max-width: 760px;
+}
+
+.card {
+  --edge: color-mix(in srgb, var(--tint) 55%, #14213a);
+  flex: 1;
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: 6px;
+  padding: 20px 16px 18px;
+  border: 2px solid var(--edge);
+  border-radius: 20px;
+  background: #14213af2;
+  color: #fff3d6;
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  animation: deal 0.3s cubic-bezier(0.2, 1.3, 0.5, 1) backwards;
+  transition: transform 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+
+.card:nth-child(2) { animation-delay: 0.05s; }
+.card:nth-child(3) { animation-delay: 0.1s; }
+
+@keyframes deal { from { opacity: 0; transform: translateY(26px) scale(0.94); } }
+
+.card > * { pointer-events: none; }
+.card .icon { width: 92px; height: 92px; }
+.card .name { font-size: 21px; font-weight: 800; }
+.card .what { font-size: 16px; line-height: 1.3; color: #cdd6e8; }
+
+.card .rank {
+  margin-top: 6px;
+  padding: 3px 11px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--tint) 20%, #14213a);
+  color: var(--tint);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+@media (hover: hover) {
+  .card:hover { transform: translateY(-5px); border-color: var(--tint); }
+}
+
+.card:focus-visible {
+  outline: none;
+  transform: translateY(-5px);
+  border-color: var(--tint);
+  box-shadow: 0 0 0 3px var(--tint);
+}
+
+.card:active { transform: scale(0.97); }
+
+@media (max-width: 620px) {   /* phones held upright get a stack of rows */
+  #cards { flex-direction: column; gap: 12px; max-width: 420px; }
+  .card {
+    flex: none;
+    grid-template-columns: 76px 1fr auto;
+    align-items: center;
+    justify-items: start;
+    column-gap: 12px;
+    row-gap: 2px;
+    padding: 12px 14px 12px 10px;
+    text-align: left;
+  }
+  .card .icon { width: 76px; height: 76px; grid-row: 1 / 3; }
+  .card .name { grid-column: 2; align-self: end; font-size: 19px; }
+  .card .what { grid-column: 2; grid-row: 2; align-self: start; font-size: 15px; }
+  .card .rank { grid-column: 3; grid-row: 1 / 3; margin: 0; }
+  #gems { margin: 0 12px; }
+}
+
+@media (max-height: 480px) and (min-width: 621px) {   /* phones held sideways */
+  #pick { gap: 12px; }
+  #pick h2 { font-size: 22px; }
+  .card { padding: 10px 12px; gap: 3px; }
+  .card .icon { width: 68px; height: 68px; }
+  .card .what { font-size: 14px; }
+}
+
+#over, #paused {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: rgba(6, 11, 24, 0.64);
+  animation: appear 0.3s ease-out;
+}
+
+#over[hidden], #paused[hidden] { display: none; }
+
+@keyframes appear { from { opacity: 0; } }
+
+#over p { font-size: 22px; font-weight: 700; }
+
+#over strong {
+  font-size: clamp(84px, 24vmin, 150px);
+  font-weight: 800;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: #ffe9b8;
+  text-shadow: 0 0 40px rgba(255, 184, 74, 0.55);
+}
+
+#paused strong { font-size: clamp(48px, 13vmin, 84px); }
+
+#over #record {
+  margin-top: 2px;
+  font-size: 20px;
+  color: #cdd6e8;
+}
+
+#over #record.new {
+  color: #ffc95c;
+  font-size: 26px;
+  font-weight: 800;
+  animation: cheer 0.5s 0.25s cubic-bezier(0.2, 1.8, 0.4, 1) backwards;
+}
+
+@keyframes cheer { from { transform: scale(0.3); opacity: 0; } }
+
+#best {
+  display: block;
+  margin-top: 6px;
+  font-size: 17px;
+  color: #ffc95c;
+}
+
+#best[hidden] { display: none; }
+
+#mute {
+  position: absolute;
+  z-index: 2;
+  top: calc(8px + env(safe-area-inset-top));
+  right: calc(10px + env(safe-area-inset-right));
+  width: 44px;
+  height: 44px;
+  padding: 9px;
+  border: 0;
+  border-radius: 14px;
+  background: rgba(11, 20, 32, 0.6);
+  color: #fff3d6;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+@media (hover: hover) { #mute:hover { background: #1d2c4a; } }
+#mute:focus-visible { outline: 3px solid #fff3d6; }
+#mute svg { display: block; width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+#mute .body { fill: currentColor; }
+#mute .cross { display: none; }
+#mute.off { color: #8d9ab5; }
+#mute.off .waves { display: none; }
+#mute.off .cross { display: inline; }
+
+.big {
+  margin-top: 22px;
+  padding: 15px 34px;
+  border: 0;
+  border-radius: 16px;
+  background: #ffb347;
+  box-shadow: 0 5px 0 #b96a1c, 0 0 34px rgba(255, 179, 71, 0.4);
+  color: #2b1a08;
+  font: inherit;
+  font-size: 21px;
+  font-weight: 800;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.big:hover { background: #ffc063; }
+.big:active { transform: translateY(4px); box-shadow: 0 1px 0 #b96a1c; }
+.big:focus-visible { outline: 3px solid #fbf4e4; outline-offset: 4px; }
+
+@media (prefers-reduced-motion: reduce) {
+  #hearts svg.lost, #over, #pick, .card, #paused, #record.new { animation: none; }
+}

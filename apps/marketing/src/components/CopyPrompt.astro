@@ -1,13 +1,14 @@
 ---
-/** A prompt to paste into an agent, with a button that copies it. */
+/** A prompt to paste into an agent, with a button that copies it. `filled` sets it apart from the text around it. */
 interface Props {
   text: string;
+  filled?: boolean;
 }
 
-const { text } = Astro.props;
+const { text, filled = false } = Astro.props;
 ---
 
-<blockquote class="prompt" data-prompt>
+<blockquote class:list={["prompt", { filled }]} data-prompt>
   <p>{text}</p>
   <button
     type="button"
@@ -46,6 +47,17 @@ const { text } = Astro.props;
     max-width: 65ch;
     padding-top: 20px;
     border-block: 1px solid var(--border);
+  }
+
+  .filled {
+    padding: 14px 18px 4px;
+    border: none;
+    border-radius: 6px;
+    background: var(--surface-hover);
+  }
+
+  .filled button {
+    margin-bottom: 0;
   }
 
   button {

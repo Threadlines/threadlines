@@ -1,0 +1,144 @@
+---
+/**
+ * How vibe coding works, as a picture: four stops on one closed thread. In a row the thread runs
+ * along the top; stacked (860px and under), down the left side.
+ */
+import Icon from "./Icon.astro";
+import type { IconName } from "../lib/icons";
+
+interface Props {
+  steps: ReadonlyArray<{ icon: IconName; title: string; text: string }>;
+  again: string;
+}
+
+const { steps, again } = Astro.props;
+---
+
+<div class="loop">
+  <ol>
+    {
+      steps.map((step) => (
+        <li>
+          <Icon name={step.icon} size={22} />
+          <h3 class="k-h3">{step.title}</h3>
+          <p>{step.text}</p>
+        </li>
+      ))
+    }
+  </ol>
+  <p class="again"><Icon name="refresh" size={16} />{again}</p>
+</div>
+
+<style>
+  .loop {
+    --line: 2.4px;
+    --pad: clamp(20px, 3vw, 36px);
+    position: relative;
+    max-width: 980px;
+    padding-inline: var(--pad);
+    border: var(--line) solid var(--nt-ink);
+    border-radius: 32px;
+  }
+
+  ol {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0 clamp(20px, 3vw, 40px);
+    list-style: none;
+  }
+
+  li {
+    position: relative;
+    padding-block: 30px 40px;
+  }
+
+  /* The stop: the kit's ring, on the thread. */
+  li::before {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: calc((var(--k-node) + var(--line)) / -2);
+    width: var(--k-node);
+    height: var(--k-node);
+    border: var(--k-node-ring) solid var(--nt-ink);
+    border-radius: 50%;
+    background: var(--bg);
+  }
+
+  /* Which way it runs. */
+  li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    top: calc((8px + var(--line)) / -2);
+    width: 8px;
+    height: 8px;
+    border: solid var(--nt-ink);
+    border-width: var(--line) var(--line) 0 0;
+    transform: rotate(45deg);
+  }
+
+  h3 {
+    margin-top: 12px;
+  }
+
+  li p {
+    margin-top: 2px;
+    color: var(--fg-muted);
+    text-wrap: pretty;
+  }
+
+  /* Sits in a gap in the thread's bottom edge. */
+  .again {
+    position: absolute;
+    left: 50%;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-inline: 14px;
+    background: var(--bg);
+    font-size: var(--k-s);
+    font-weight: 500;
+    line-height: 20px;
+    white-space: nowrap;
+    transform: translate(-50%, calc(50% + var(--line) / 2));
+  }
+
+  @media (width <= 860px) {
+    ol {
+      grid-template-columns: minmax(0, 1fr);
+      padding-block: 26px 30px;
+      gap: 26px;
+    }
+
+    li {
+      display: grid;
+      grid-template-columns: 22px minmax(0, 1fr);
+      column-gap: 14px;
+      padding-block: 0;
+    }
+
+    li :global(svg) {
+      grid-row: 1 / span 2;
+      margin-top: 2px;
+    }
+
+    h3 {
+      margin-top: 0;
+    }
+
+    li::before {
+      left: calc(var(--pad) * -1 - (var(--k-node) + var(--line)) / 2);
+      top: calc(0.5lh - var(--k-node) / 2);
+    }
+
+    li:not(:last-child)::after {
+      right: auto;
+      left: calc(var(--pad) * -1 - (8px + var(--line)) / 2);
+      top: auto;
+      bottom: -10px;
+      transform: rotate(135deg);
+    }
+  }
+</style>

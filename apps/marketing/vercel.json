@@ -2,6 +2,12 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "buildCommand": "pnpm run build",
   "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/games/(.*)",
+      "headers": [{ "key": "X-Robots-Tag", "value": "noindex" }]
+    }
+  ],
   "redirects": [
     { "source": "/agents/cursor", "destination": "/agents/grok", "permanent": true },
     { "source": "/agents/grok-build", "destination": "/agents/grok", "permanent": true },
