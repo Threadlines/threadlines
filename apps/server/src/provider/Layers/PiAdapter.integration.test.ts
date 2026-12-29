@@ -434,7 +434,7 @@ describe.skipIf(!piCli)("PiAdapter with a real Pi", () => {
               threadId,
               messageId: MessageId.make("m-no-key"),
               input: "hello",
-              modelSelection: { instanceId: INSTANCE_ID, model: "zai/glm-4.7" },
+              modelSelection: { instanceId: INSTANCE_ID, model: "zai/glm-5.4" },
             })
             .pipe(Effect.flip);
           expect(refused).toMatchObject({
