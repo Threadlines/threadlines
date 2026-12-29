@@ -1428,6 +1428,37 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("opens a notice into its whole sentence, which a narrow window cuts short", async () => {
+    const notice = "This project's .cursor/permissions.json has 2 allow rules for Smart Auto.";
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-notice",
+            kind: "work",
+            createdAt: "2026-04-13T12:00:00.000Z",
+            entry: {
+              id: "work-notice",
+              createdAt: "2026-04-13T12:00:00.000Z",
+              label: notice,
+              tone: "info",
+            },
+          },
+        ]}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: notice }).click();
+      await vi.waitFor(() => {
+        const detail = document.querySelector<HTMLElement>('[data-activity-detail="true"]');
+        expect(detail?.textContent).toBe(notice);
+      });
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("shows a restart as one line that opens to what the agent was sent", async () => {
     const primary = {
       modelSelection: { instanceId: ProviderInstanceId.make("alternate"), model: "gpt-5" },
