@@ -1787,6 +1787,23 @@ export function lastSentModel(
   return null;
 }
 
+/** The model `messageId` last went to, when the chat's latest send was of that message.
+ *  A computer on an older version doesn't say which message a send was of. */
+export function lastSentModelOf(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+  messageId: MessageId,
+): ModelSelection | null {
+  const send = activities.findLast(
+    (activity) =>
+      activity.kind === "provider.turn.preparing" &&
+      activity.sideTurnId === undefined &&
+      sendStamp(activity) !== null,
+  );
+  return send && asRecord(send.payload)?.messageId === messageId
+    ? (sendStamp(send)?.modelSelection ?? null)
+    : null;
+}
+
 function subagentResultEventSequence(
   previous: InternalSubagentRecord | undefined,
   activity: OrchestrationThreadActivity,

@@ -3493,8 +3493,20 @@ function applyEnvironmentOrchestrationEvent(
           event.payload.modelSelection !== undefined
             ? normalizeModelSelection(event.payload.modelSelection)
             : undefined;
+        // Retry can send a message that switched accounts on yet another one, which the server
+        // doesn't save. The message box follows the sends that name the message. An older
+        // server names none, so there it still follows the change here.
+        const { messageId } = event.payload;
+        const resent =
+          thread.messages.findLast(({ id }) => id === messageId)?.agentModels?.primary
+            ?.automaticSwitchFrom !== undefined &&
+          thread.activities.some(
+            ({ kind, payload }) =>
+              kind === "provider.turn.preparing" &&
+              (payload as { readonly messageId?: unknown } | null)?.messageId === messageId,
+          );
         const modelSelection =
-          participantId === null && requestedModelSelection !== undefined
+          participantId === null && requestedModelSelection !== undefined && !resent
             ? requestedModelSelection
             : thread.modelSelection;
         const participants =
@@ -3506,11 +3518,9 @@ function applyEnvironmentOrchestrationEvent(
               )
             : thread.participants;
         const sessionModelSelection =
-          participantId === null
-            ? modelSelection
-            : (requestedModelSelection ??
-              participants?.find((entry) => entry.id === participantId)?.modelSelection ??
-              modelSelection);
+          requestedModelSelection ??
+          participants?.find((entry) => entry.id === participantId)?.modelSelection ??
+          modelSelection;
         const shouldPreserveRunningSession =
           thread.session?.orchestrationStatus === "running" || thread.session?.status === "running";
         const session = shouldPreserveRunningSession

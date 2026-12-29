@@ -25,6 +25,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { selectThreadByRef, useStore } from "../store";
 import { appendTerminalContextBlockToPrompt } from "../lib/terminalContext";
 import { useRoomRecipientStore } from "../rooms";
 
@@ -1678,6 +1679,17 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
 
   const gpt5On = (id: string) => ({ instanceId: ProviderInstanceId.make(id), model: "gpt-5" });
 
+  /** What the server records each time it sends a message, a Retry included. */
+  const preparing = (modelSelection: ModelSelection, messageId?: MessageId) => ({
+    id: EventId.make(`preparing-${modelSelection.instanceId}`),
+    tone: "info" as const,
+    kind: "provider.turn.preparing",
+    summary: "Preparing provider turn",
+    payload: { phase: "preparing", modelSelection, ...(messageId ? { messageId } : {}) },
+    turnId: null,
+    createdAt: isoAt(600),
+  });
+
   /** The message keeps what it was first sent with. A Retry only leaves its own activity. */
   const attempts = (sent: ModelSelection, retriedWith: ModelSelection | null) => ({
     modelSelection: retriedWith ?? sent,
@@ -1688,19 +1700,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       ...message,
       agentModels: { primary: { modelSelection: sent, nameIndex: 1 } },
     })),
-    activities: retriedWith
-      ? [
-          {
-            id: EventId.make("retry-preparing"),
-            tone: "info" as const,
-            kind: "provider.turn.preparing",
-            summary: "Preparing provider turn",
-            payload: { phase: "preparing", modelSelection: retriedWith },
-            turnId: null,
-            createdAt: isoAt(600),
-          },
-        ]
-      : [],
+    activities: retriedWith ? [preparing(retriedWith)] : [],
   });
 
   it("uses another account picked for the model the last Retry changed to", async () => {
@@ -2276,6 +2276,79 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await expect.element(page.getByText(/That account is off or missing/)).toBeVisible();
       expect(handoffStarts()).toHaveLength(0);
       expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  const switchedMessage = (id: MessageId, from: ModelSelection, to: ModelSelection) => ({
+    ...createUserMessage({ id, text: "Check", offsetSeconds: 0 }),
+    agentModels: {
+      primary: { modelSelection: to, nameIndex: 1, automaticSwitchFrom: from.instanceId },
+    },
+  });
+
+  it.each([
+    { name: "the first Retry", switchedTo: gpt5On("codex") },
+    { name: "a second Retry", switchedTo: alternate },
+  ])("keeps the account a Retry switches to, for $name", async ({ switchedTo }) => {
+    const threadId = ThreadId.make("retry-switches");
+    const messageId = MessageId.make("switched");
+    const ref = threadRefFor(threadId);
+    const lastSent = gpt5On("codex");
+    useComposerDraftStore.getState().setModelSelection(ref, lastSent);
+    const mounted = await mountFailedTurnWithTwoAccounts({
+      id: threadId,
+      modelSelection: switchedTo,
+      latestTurn: null,
+      messages: [
+        // An earlier switch left the account that Retry comes back to.
+        switchedMessage(MessageId.make("before"), alternate, gpt5On("third")),
+        switchedMessage(messageId, gpt5On("third"), switchedTo),
+      ],
+      activities: [preparing(lastSent, messageId)],
+    });
+    const chat = () => selectThreadByRef(useStore.getState(), ref);
+    const shown = () => useComposerDraftStore.getState().getComposerDraft(ref)?.activeProvider;
+    try {
+      await page.getByRole("button", { name: "Retry last message" }).click();
+      await vi.waitFor(() =>
+        expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(true),
+      );
+      expect(shown()).toBe(lastSent.instanceId);
+
+      emitThreadEvent(1, "thread.turn-start-requested", {
+        threadId,
+        messageId,
+        modelSelection: alternate,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: isoAt(601),
+      });
+      // The record of the send comes after the turn, once the box has had time to update.
+      await vi.waitFor(() =>
+        expect(chat()?.session?.providerInstanceId).toBe(alternate.instanceId),
+      );
+      await waitForLayout();
+      emitThreadEvent(2, "thread.activity-appended", {
+        threadId,
+        activity: { ...preparing(alternate, messageId), createdAt: isoAt(601) },
+      });
+      await vi.waitFor(() => expect(shown()).toBe(alternate.instanceId));
+
+      // The sidebar's copy of the chat still has the account saved before Retry.
+      fixture.snapshot = {
+        ...fixture.snapshot,
+        snapshotSequence: fixture.snapshot.snapshotSequence + 3,
+        threads: fixture.snapshot.threads.map((thread) =>
+          thread.id === threadId ? { ...thread, title: "From the sidebar" } : thread,
+        ),
+      };
+      sendShellThreadUpsert(threadId);
+      await vi.waitFor(() => expect(chat()?.title).toBe("From the sidebar"));
+      expect(chat()?.modelSelection.instanceId).toBe(switchedTo.instanceId);
+      await waitForLayout();
+      expect(shown()).toBe(alternate.instanceId);
     } finally {
       await mounted.cleanup();
     }
