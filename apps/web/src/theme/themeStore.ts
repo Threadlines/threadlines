@@ -435,6 +435,11 @@ export function useActiveTheme(): ActiveTheme {
   return useThemeSelector((state) => state.active);
 }
 
+/** Whether the committed theme's content is still loading, so `useActiveTheme` may be a stand-in. */
+export function useThemeLoading(): boolean {
+  return useThemeSelector((state) => state.committedState.status === "loading");
+}
+
 /** A recovery window deliberately ignores the device's saved choice. */
 export function useThemeBypass(): boolean {
   return useThemeSelector((state) => state.bypass);

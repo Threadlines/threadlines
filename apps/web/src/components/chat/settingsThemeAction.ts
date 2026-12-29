@@ -39,6 +39,42 @@ export const STALE_THEME = "The theme or your settings changed. Ask the agent fo
 export const THEME_TRIAL_RUNNING = "Finish trying the theme first.";
 export const THEME_BYPASSED =
   "Open Threadlines without ?theme=default to review your saved choices.";
+const WAITING_HERE = "Waiting for this computer’s theme library…";
+
+/** The saved themes an action names. */
+const savedThemes = (action: SettingsThemeAction): ReadonlyArray<SettingsThemeEntry> =>
+  (action.kind === "delete" ? [action.theme] : [action.light, action.dark]).filter(
+    (side) => side.kind === "library",
+  );
+
+/**
+ * What the card still waits for before it can be reviewed. Any connected
+ * computer can hold a newer copy of the theme, or the shared pick this device
+ * is about to follow. The hosted app follows no libraries, so only a request
+ * without saved themes can be approved there.
+ */
+export function themeLibraryWait(input: {
+  readonly action: SettingsThemeAction;
+  readonly environmentId: EnvironmentId;
+  /** The connected computers that keep a theme library. */
+  readonly followed: ReadonlyArray<EnvironmentId>;
+  readonly snapshots: Readonly<Record<string, ThemeLibrarySnapshot>>;
+  readonly hosted: boolean;
+}): string | null {
+  const { environmentId, followed, snapshots } = input;
+  const needsLibrary = savedThemes(input.action).length > 0;
+  if (input.hosted) {
+    return needsLibrary
+      ? "Saved themes aren't available here. Open this card in Threadlines on your computer."
+      : null;
+  }
+  if (!snapshots[environmentId] && (needsLibrary || followed.includes(environmentId))) {
+    return WAITING_HERE;
+  }
+  return followed.some((id) => !snapshots[id])
+    ? "Waiting for your other computers’ theme libraries…"
+    : null;
+}
 
 /** The thread's copy must still be current across the whole library. */
 export function reviewedEntry(
@@ -88,17 +124,12 @@ export function themeReviewProblem(
   ) {
     return STALE_THEME;
   }
-  const targets = action.kind === "delete" ? [action.theme] : [action.light, action.dark];
-  if (
-    action.kind === "pair" &&
-    targets.some((side) => side.kind === "library") &&
-    !globalThis.crypto?.subtle
-  ) {
+  const targets = savedThemes(action);
+  if (action.kind === "pair" && targets.length > 0 && !globalThis.crypto?.subtle) {
     return "Open this card over HTTPS or in the desktop app so Threadlines can verify the saved theme.";
   }
   for (const target of targets) {
-    if (target.kind !== "library") continue;
-    if (!snapshots[environmentId]) return "Waiting for this computer’s theme library…";
+    if (!snapshots[environmentId]) return WAITING_HERE;
     if (!reviewedEntry(target, environmentId, snapshots)) {
       return "This saved theme changed or isn't available here. Ask the agent for a new request.";
     }

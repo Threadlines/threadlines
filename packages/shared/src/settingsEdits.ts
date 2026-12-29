@@ -92,10 +92,13 @@ function sideName(side: SettingsThemeSide): string {
   return STARTER_SUMMARIES.find((starter) => starter.id === side.id)?.name ?? side.id;
 }
 
-/** The readable value on the request and in its result, never used to look up the target. */
+/**
+ * The readable value on the request and in its result, never used to look up the target.
+ * An app older than theme actions shows it as "Themes to …", so a deletion says it is one.
+ */
 export function themeActionValue(action: SettingsThemeAction): string {
   return action.kind === "delete"
-    ? action.theme.name
+    ? `delete “${action.theme.name}” from the library on every computer`
     : `${sideName(action.light)} (light) and ${sideName(action.dark)} (dark)`;
 }
 

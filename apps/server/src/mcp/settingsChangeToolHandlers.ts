@@ -237,14 +237,10 @@ export function makeSettingsChangeToolHandler(deps: SettingsChangeToolDeps) {
           path: placePathLabel(edit.place),
           link: placeMarkdownLink(edit.place),
           ...(from !== undefined ? { from: describeEditValue(edit.place, from) } : {}),
-          to:
-            edit.themeAction?.kind === "delete"
-              ? `Delete “${edit.themeAction.theme.name}” from the shared library on every computer`
-              : describeEditValue(
-                  edit.place,
-                  recorded?.changes.find((change) => change.place === edit.place)?.value ??
-                    edit.value,
-                ),
+          to: describeEditValue(
+            edit.place,
+            recorded?.changes.find((change) => change.place === edit.place)?.value ?? edit.value,
+          ),
           lands: edit.themeAction?.kind === "delete" ? ("library" as const) : edit.edit.lands,
         })),
       };
