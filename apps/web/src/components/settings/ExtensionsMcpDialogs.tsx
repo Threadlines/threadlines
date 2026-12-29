@@ -143,6 +143,7 @@ export function McpServerDialog({
   providersApi,
   onClose,
   onSaved,
+  onFailure,
 }: {
   open: boolean;
   editing: {
@@ -153,6 +154,7 @@ export function McpServerDialog({
   cwd: string;
   providersApi: () => ExtensionProvidersApi;
   onClose: () => void;
+  onFailure: (error: unknown) => void;
   onSaved: (saved: {
     readonly providerInstanceId: string;
     readonly serverName: string;
@@ -360,6 +362,7 @@ export function McpServerDialog({
       });
       onClose();
     } catch (saveError) {
+      onFailure(saveError);
       setError(saveError instanceof Error ? saveError.message : "Could not save the connection.");
     } finally {
       setIsSaving(false);
@@ -376,6 +379,7 @@ export function McpServerDialog({
     isEditing,
     mode,
     onClose,
+    onFailure,
     onSaved,
     providerInstanceId,
     providersApi,
@@ -595,6 +599,7 @@ export function InstallPluginSourceDialog({
   providersApi,
   onClose,
   onInstalled,
+  onFailure,
 }: {
   open: boolean;
   providers: ReadonlyArray<ProviderExtensionProviderInventory>;
@@ -602,6 +607,7 @@ export function InstallPluginSourceDialog({
   providersApi: () => ExtensionProvidersApi;
   onClose: () => void;
   onInstalled: (providerInstanceId: string) => Promise<void>;
+  onFailure: (error: unknown) => void;
 }) {
   const [providerInstanceId, setProviderInstanceId] = useState("");
   const [source, setSource] = useState("");
@@ -650,13 +656,23 @@ export function InstallPluginSourceDialog({
       await onInstalled(providerInstanceId);
       onClose();
     } catch (installError) {
+      onFailure(installError);
       setError(
         installError instanceof Error ? installError.message : "Could not install the plugin.",
       );
     } finally {
       setIsInstalling(false);
     }
-  }, [canInstall, cwd, onClose, onInstalled, providerInstanceId, providersApi, trimmedSource]);
+  }, [
+    canInstall,
+    cwd,
+    onClose,
+    onFailure,
+    onInstalled,
+    providerInstanceId,
+    providersApi,
+    trimmedSource,
+  ]);
 
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : onClose())}>

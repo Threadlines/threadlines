@@ -13,7 +13,14 @@ const PLACE_SCOPE_WAIT_MS = 5_000;
 /** The overlay's fade (`place-arrival-fade` in index.css), and a little to spare. */
 const PLACE_ARRIVAL_HIGHLIGHT_MS = 1_600;
 /** What can draw a place that is already in the page: a tab or section opening. */
-const REVEAL_ATTRIBUTES = ["data-place", "hidden", "class", "style", "inert"];
+const REVEAL_ATTRIBUTES = [
+  "data-place",
+  "data-place-scope-click",
+  "hidden",
+  "class",
+  "style",
+  "inert",
+];
 
 /**
  * Marks a list of copies of places (the settings search results): an arrival
@@ -25,11 +32,17 @@ export const PLACE_COPIES_ATTRIBUTE = "data-place-copies";
  * The place's element that is drawn now (a page may keep a hidden copy, e.g. a
  * phone layout, or sit inert under the settings search), and not a copy.
  */
-function findDrawnPlace(placeId: PlaceId): HTMLElement | null {
+function findDrawnPlace(placeId: PlaceId, scopeClick: string | null): HTMLElement | null {
   for (const element of document.querySelectorAll<HTMLElement>(
     `[data-place="${CSS.escape(placeId)}"]`,
   )) {
     if (element.closest(`[${PLACE_COPIES_ATTRIBUTE}], [inert]`) !== null) continue;
+    // A link can arrive while the page still shows the previous computer.
+    // Only scroll once the page has applied this click's scope.
+    if (scopeClick !== null) {
+      const page = element.closest("[data-place-scope-click]");
+      if (page && page.getAttribute("data-place-scope-click") !== scopeClick) continue;
+    }
     if (element.getClientRects().length > 0) return element;
   }
   return null;
@@ -67,7 +80,7 @@ export function playArrivalHighlight(element: HTMLElement): () => void {
  * provider card) reveal it from the search params the link opened them with;
  * this only waits. Returns the cleanup.
  */
-export function arriveAtPlace(placeId: PlaceId): () => void {
+export function arriveAtPlace(placeId: PlaceId, scopeClick: string | null = null): () => void {
   let observer: MutationObserver | null = null;
   let waitTimer: ReturnType<typeof setTimeout> | null = null;
   let stopHighlight: (() => void) | null = null;
@@ -91,12 +104,12 @@ export function arriveAtPlace(placeId: PlaceId): () => void {
     if (!reducedMotion) stopHighlight = playArrivalHighlight(element);
   };
 
-  const drawn = findDrawnPlace(placeId);
+  const drawn = findDrawnPlace(placeId, scopeClick);
   if (drawn !== null) {
     arrive(drawn);
   } else {
     observer = new MutationObserver(() => {
-      const element = findDrawnPlace(placeId);
+      const element = findDrawnPlace(placeId, scopeClick);
       if (element !== null) arrive(element);
     });
     observer.observe(document.body, {
@@ -105,13 +118,24 @@ export function arriveAtPlace(placeId: PlaceId): () => void {
       attributes: true,
       attributeFilter: REVEAL_ATTRIBUTES,
     });
-    waitTimer = setTimeout(stopWaiting, PLACE_ARRIVAL_WAIT_MS);
+    // A scoped link may first have to wait for the computer or project to be listed.
+    waitTimer = setTimeout(
+      stopWaiting,
+      PLACE_ARRIVAL_WAIT_MS + (scopeClick ? PLACE_SCOPE_WAIT_MS : 0),
+    );
   }
 
   return () => {
     stopWaiting();
     stopHighlight?.();
   };
+}
+
+// The click counter starts over on reload. The same number can name another
+// computer or project, so the page must acknowledge the whole destination.
+function scopeArrivalKey(hash: string, scope: ReturnType<typeof placeScopeFromSearch>) {
+  if (!scope || !new URLSearchParams(hash).has("n")) return null;
+  return JSON.stringify([hash, scope.environmentId, scope.project]);
 }
 
 /**
@@ -154,7 +178,9 @@ export function usePlaceArrival(): void {
       });
       return undefined;
     }
-    return arriveAtPlace(placeId);
+    if (placePage(placeId).id !== "settings.plugins") return arriveAtPlace(placeId);
+    const scope = placeScopeFromSearch(JSON.parse(scopeSearch) as Record<string, unknown>);
+    return arriveAtPlace(placeId, scopeArrivalKey(hash, scope));
   }, [hash, navigate, pathname, scopeSearch]);
 }
 
@@ -166,48 +192,43 @@ export function usePlaceArrival(): void {
  * the page in between stands. `apply` returns false when the page can't take
  * it yet (its projects still loading) and is asked again on later renders, for
  * at most PLACE_SCOPE_WAIT_MS: data that arrives later never overrides what
- * the user has done since.
+ * the user has done since. Call the returned function on a manual pick to
+ * stop waiting immediately.
  */
 export function usePlaceScopeArrival(
   apply: (scope: {
     readonly environmentId: EnvironmentId;
     readonly project: string | null;
+    readonly click: string;
   }) => boolean,
-): void {
-  const scopeKey = useSearch({
-    strict: false,
-    select: (search) => {
-      const scope = placeScopeFromSearch(search as Record<string, unknown>);
-      return scope === null ? null : `${scope.environmentId}\n${scope.project ?? ""}`;
-    },
-  });
-  // Only a link's own arrival counts (its click number in `#place=…&n=`): a
-  // tab switch that drops the hash is not one.
-  const click = useLocation({
-    select: (location) =>
-      placeIdFromArrivalHash(location.hash) === null
-        ? null
-        : new URLSearchParams(location.hash).get("n"),
-  });
+  page?: PlaceId,
+): () => void {
+  const search = placeScopeFromSearch(useSearch({ strict: false }) as Record<string, unknown>);
+  const hash = useLocation({ select: (location) => location.hash });
+  const place = placeIdFromArrivalHash(hash);
+  // While the next page loads, this one can still be mounted.
+  const arrival =
+    place && (!page || placePage(place).id === page) ? scopeArrivalKey(hash, search) : null;
   const applied = useRef<string | null>(null);
   const waiting = useRef<{ readonly arrival: string; readonly since: number } | null>(null);
   useEffect(() => {
-    if (scopeKey === null || click === null) return;
-    const arrival = `${scopeKey}\n${click}`;
-    if (applied.current === arrival) return;
+    if (!search || !arrival || applied.current === arrival) return;
     if (waiting.current?.arrival !== arrival) waiting.current = { arrival, since: Date.now() };
     if (Date.now() - waiting.current.since > PLACE_SCOPE_WAIT_MS) {
       applied.current = arrival;
       return;
     }
-    const [environmentId = "", project = ""] = scopeKey.split("\n");
     if (
       apply({
-        environmentId: EnvironmentId.make(environmentId),
-        project: project.length > 0 ? project : null,
+        environmentId: EnvironmentId.make(search.environmentId),
+        project: search.project,
+        click: arrival,
       })
     ) {
       applied.current = arrival;
     }
   });
+  return () => {
+    if (arrival) applied.current = arrival;
+  };
 }
