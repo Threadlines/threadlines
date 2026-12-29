@@ -7,6 +7,7 @@ import {
   type ThemeEntrySummary,
   type ThemeManifest,
 } from "@threadlines/contracts";
+import { themeActionValue } from "@threadlines/shared/settingsEdits";
 import { themeContentHash } from "@threadlines/shared/themeManifestHash";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -19,6 +20,7 @@ import {
   applyReviewedTheme,
   deletionFallback,
   type ThemeReview,
+  themeLibraryWait,
   themeReviewProblem,
 } from "./settingsThemeAction";
 
@@ -101,8 +103,9 @@ describe("a theme approval", () => {
   });
 
   it("rejects deletion alongside a computer setting before filtering device edits", () => {
+    const deletion = { kind: "delete", theme: saved } as const;
     const changes = [
-      { place: "appearance.themes", value: "Dusk", themeAction: { kind: "delete", theme: saved } },
+      { place: "appearance.themes", value: themeActionValue(deletion), themeAction: deletion },
       { place: "general.streamReplies", value: true, from: false },
     ] as const;
 
@@ -121,6 +124,27 @@ describe("a theme approval", () => {
     const problem = themeReviewProblem(card, card, snapshots);
 
     expect(problem).toContain("new request");
+  });
+
+  it("waits until every connected computer has sent its library", () => {
+    const other = EnvironmentId.make("other-computer");
+    const deletion = { kind: "delete", theme: saved } as const;
+    const pair = { kind: "pair", light, dark } as const;
+    const wait = (action: SettingsThemeAction, reported: EnvironmentId[], hosted = false) =>
+      themeLibraryWait({
+        action,
+        environmentId,
+        followed: [environmentId, other],
+        snapshots: Object.fromEntries(reported.map((id) => [id, { entries: [entry] }])),
+        hosted,
+      });
+
+    expect(wait(pair, [])).toContain("this computer");
+    expect(wait(deletion, [environmentId])).toContain("other computers");
+    expect(wait(deletion, [environmentId, other])).toBeNull();
+    // The hosted app never receives a library, so waiting for one would never end.
+    expect(wait(pair, [], true)).toBeNull();
+    expect(wait(deletion, [], true)).toContain("on your computer");
   });
 
   it("requires a fresh approval when the scope switches from local to synced", () => {

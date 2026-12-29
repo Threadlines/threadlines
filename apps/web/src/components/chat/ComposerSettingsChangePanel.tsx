@@ -5,9 +5,10 @@ import type {
 } from "@threadlines/contracts";
 import { type PlaceId, placeById, placeHref } from "@threadlines/shared/appPlaces";
 import { canonicalJson } from "@threadlines/shared/themeManifestHash";
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 
 import { isElectron } from "~/env";
+import { isHostedStaticApp } from "~/hostedPairing";
 
 import {
   isPrimaryEnvironmentOnThisComputer,
@@ -24,12 +25,13 @@ import {
   useSystemPair,
   useThemeBypass,
   useThemeChoice,
+  useThemeLoading,
   useThemeTrial,
 } from "~/theme/themeStore";
 import { sameThemeChoice } from "~/theme/themeChoice";
 import { choiceName } from "~/theme/themeStoreCore";
 import { pairSideName, themeChoiceName, useThemeTiles } from "~/themeLibrary/themeCatalog";
-import { useThemeLibraryStore } from "~/themeLibrary/themeLibraryState";
+import { useThemeEnvironments, useThemeLibraryStore } from "~/themeLibrary/themeLibraryState";
 import { describeThisBrowser } from "~/relayDevice";
 import { pushAlertsSupport, usePushAlertsStore } from "~/pushAlerts/pushAlerts";
 import { useComputerLabel } from "../sidebar/linkedComputers";
@@ -49,6 +51,7 @@ import {
   STALE_THEME,
   THEME_BYPASSED,
   THEME_TRIAL_RUNNING,
+  themeLibraryWait,
   themeReviewProblem,
   type ThemeReview,
 } from "./settingsThemeAction";
@@ -63,9 +66,11 @@ function ThemeActionPreview({
 }) {
   const { committed, systemPair, action, environmentId } = review;
   const { library } = useThemeTiles();
-  const sync = review.sync ? (
-    <p>This also changes the theme on devices with “Same theme on all my devices” turned on.</p>
-  ) : null;
+  // The hosted app keeps its pick to itself.
+  const sync =
+    review.sync && !isHostedStaticApp() ? (
+      <p>This also changes the theme on devices with “Same theme on all my devices” turned on.</p>
+    ) : null;
   if (action.kind === "pair") {
     // A synced System pick can differ from the pair this device would restore.
     const onSystem =
@@ -105,7 +110,7 @@ function ThemeActionPreview({
           <p>
             {onSystem
               ? "System will keep following your computer’s light and dark modes."
-              : `This device will switch from ${choiceName(committed)} to System.`}
+              : `This device will switch from ${committed.kind === "library" ? pairSideName(committed, library) : choiceName(committed)} to System.`}
           </p>
           {onSystem && systemPair && !sameThemeChoice(systemPair, committed) ? (
             <p>
@@ -224,24 +229,64 @@ export const ComposerSettingsChangePanel = memo(function ComposerSettingsChangeP
   const snapshots = useThemeLibraryStore((state) => (action ? state.byEnvironment : null));
   const hydrated = useClientSettingsHydrated();
   const sync = settings.themeSameEverywhere;
-  // ChatComposer keys this card by request id. Keep the first reviewable
+  // ChatComposer keys this card by request id. Keep the first settled
   // choices so subsequent changes invalidate the card instead of silently retargeting it.
   const [review, setReview] = useState<ThemeReview | null>(() =>
     pendingThemeReview(threadRef, request.requestId),
   );
-  if (action && !review && !trial && !bypass && hydrated && isClientSettingsHydrationSucceeded()) {
-    setReview({
-      action,
-      environmentId: threadRef.environmentId,
-      committed,
-      activeBase,
-      systemPair,
-      sync,
-    });
-  }
+  const themeEnvironments = useThemeEnvironments();
+  const waiting = action
+    ? themeLibraryWait({
+        action,
+        environmentId: threadRef.environmentId,
+        followed: themeEnvironments.map(({ environmentId }) => environmentId),
+        snapshots: snapshots ?? {},
+        hosted: isHostedStaticApp(),
+      })
+    : null;
+  // The theme being deleted may still show a stand-in, whose base isn't the one to fall back to.
+  const themeLoading = useThemeLoading();
+  const loading =
+    themeLoading &&
+    action?.kind === "delete" &&
+    committed.kind === "library" &&
+    committed.entryId === action.theme.entryId;
+  const reviewable =
+    hydrated &&
+    isClientSettingsHydrationSucceeded() &&
+    !review &&
+    !trial &&
+    !bypass &&
+    !loading &&
+    waiting === null;
+  const candidate = useMemo<ThemeReview | null>(
+    () =>
+      action && reviewable
+        ? {
+            action,
+            environmentId: threadRef.environmentId,
+            committed,
+            activeBase,
+            systemPair,
+            sync,
+          }
+        : null,
+    [action, activeBase, committed, reviewable, sync, systemPair, threadRef.environmentId],
+  );
+  useEffect(() => {
+    if (!candidate) return;
+    // Settings or a library that just arrived can bring a newer shared theme. The pick
+    // sync applies it in this same round of effects, so hold the choices after that.
+    const timer = setTimeout(() => setReview(candidate), 0);
+    return () => clearTimeout(timer);
+  }, [candidate]);
+  const shownReview = review ?? candidate;
+  const settled = action === undefined || review !== null;
   let problem: string | null = null;
   if (action && (bypass || trial)) {
     problem = bypass ? THEME_BYPASSED : THEME_TRIAL_RUNNING;
+  } else if (waiting) {
+    problem = waiting;
   } else if (review) {
     // Reconnecting can deliver a fresh object for the same request.
     if (
@@ -254,7 +299,7 @@ export const ComposerSettingsChangePanel = memo(function ComposerSettingsChangeP
     } else {
       problem = themeReviewProblem(review, { committed, activeBase, systemPair, sync }, snapshots);
     }
-  } else if (action) {
+  } else if (action && !candidate) {
     problem =
       hydrated && !isClientSettingsHydrationSucceeded()
         ? "Couldn't read your theme settings."
@@ -262,7 +307,7 @@ export const ComposerSettingsChangePanel = memo(function ComposerSettingsChangeP
   }
 
   const respond = async (allow: boolean) => {
-    if (allow && (problem || deviceCheck.kind !== "ready")) return;
+    if (allow && (problem || !settled || deviceCheck.kind !== "ready")) return;
     setResponding(true);
     try {
       await answerSettingsChange({
@@ -320,10 +365,12 @@ export const ComposerSettingsChangePanel = memo(function ComposerSettingsChangeP
               ) : (
                 <span className="shrink-0 text-foreground">{line.name}</span>
               )}
-              {action && review ? null : (
+              {shownReview ? null : (
                 <span className="min-w-0 text-muted-foreground" data-settings-change-value>
                   {action
-                    ? line.to
+                    ? action.kind === "delete"
+                      ? action.theme.name
+                      : line.to
                     : line.from === null
                       ? `to ${line.to}`
                       : line.from === line.to
@@ -344,7 +391,9 @@ export const ComposerSettingsChangePanel = memo(function ComposerSettingsChangeP
             </li>
           ))}
         </ul>
-        {review && snapshots ? <ThemeActionPreview review={review} snapshots={snapshots} /> : null}
+        {shownReview && snapshots ? (
+          <ThemeActionPreview review={shownReview} snapshots={snapshots} />
+        ) : null}
         {problem && !claimed && !responding ? (
           <p role="status" className="text-xs text-warning-foreground">
             {problem}
@@ -376,7 +425,9 @@ export const ComposerSettingsChangePanel = memo(function ComposerSettingsChangeP
         <Button
           size="sm"
           variant={deleting ? "destructive-outline" : "default"}
-          disabled={responding || claimed || deviceCheck.kind !== "ready" || problem !== null}
+          disabled={
+            responding || claimed || !settled || deviceCheck.kind !== "ready" || problem !== null
+          }
           onClick={() => void respond(true)}
         >
           {deleting ? (claimed ? "Deleting…" : "Delete") : claimed ? "Changing…" : "Change"}

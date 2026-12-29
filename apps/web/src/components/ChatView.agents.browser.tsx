@@ -2432,6 +2432,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         expect(card.textContent).toContain("Same theme on all my devices");
         expect(button(card, "Delete")).toBeUndefined();
 
+        await vi.waitFor(() => expect(button(card, "Change").disabled).toBe(false));
         button(card, "Change").click();
         await vi.waitFor(() => expect(respondRequests()).toHaveLength(1));
         expect(readThemeState().committed).toEqual({ kind: "builtin", id: "dark" });
@@ -2465,7 +2466,9 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
             body._tag === WS_METHODS.settingsChangeRespond ? answer.promise : undefined,
         });
         try {
-          button(await panel(), "Change").click();
+          const card = await panel();
+          await vi.waitFor(() => expect(button(card, "Change").disabled).toBe(false));
+          button(card, "Change").click();
           await vi.waitFor(() => expect(respondRequests()).toHaveLength(1));
           const claim = respondRequests()[0]!["claim"] as { claimId: string; deviceLabel: string };
           sendLive("thread.settings-change-claimed", {
@@ -2571,7 +2574,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     };
     const deleteDusk = {
       place: "appearance.themes",
-      value: dusk.name,
+      value: themeActionValue({ kind: "delete", theme: dusk }),
       themeAction: { kind: "delete", theme: dusk },
     } as const;
 
@@ -2603,6 +2606,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           expect(card.textContent).toContain("every computer");
           expect(button(card, "Change")).toBeUndefined();
 
+          await vi.waitFor(() => expect(button(card, choice).disabled).toBe(false));
           button(card, choice).click();
           await vi.waitFor(() => expect(respondRequests()).toHaveLength(1));
           const sent = respondRequests()[0]!;
@@ -2692,6 +2696,34 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
 
         await vi.waitFor(() => expect(button(card, "Delete").disabled).toBe(false));
         expect(card.textContent).not.toContain("Waiting for this computer");
+        expect(respondRequests()).toHaveLength(0);
+      } finally {
+        library.keepOnly(new Set());
+        await mounted.cleanup();
+      }
+    });
+
+    it("keeps Delete available when the shared theme catches up as the card opens", async () => {
+      const request = settingsRequest("settings-delete-catching-up", [deleteDusk]);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: snapshotWith([request]),
+      });
+      const library = useThemeLibraryStore.getState();
+      try {
+        library.keepOnly(new Set());
+        const card = await panel();
+        await vi.waitFor(() => expect(card.textContent).toContain("Waiting for this computer"));
+
+        // This device was closed when the theme changed elsewhere, so the pick sync applies it now.
+        library.put(LOCAL_ENVIRONMENT_ID, { entries: [duskEntry] });
+        applyThemePick({ kind: "starter", id: "meadow" }, "light");
+        await vi.waitFor(() => expect(button(card, "Delete").disabled).toBe(false));
+
+        // A change after the card can be approved still calls for a new request.
+        applyThemePick({ kind: "starter", id: "aurora" }, "dark");
+        await vi.waitFor(() => expect(button(card, "Delete").disabled).toBe(true));
+        expect(card.textContent).toContain("Ask the agent for a new request");
         expect(respondRequests()).toHaveLength(0);
       } finally {
         library.keepOnly(new Set());

@@ -238,16 +238,13 @@ describe("settings_change", () => {
 
     const result = await Effect.runPromise(handler(mainCaller(), input));
 
-    expect(result.changes).toMatchObject([
-      {
-        to: "Delete “Night Sky” from the shared library on every computer",
-        lands: "library",
-      },
-    ]);
+    // An app older than theme actions shows only this value, after "Themes to".
+    const value = "delete “Night Sky” from the library on every computer";
+    expect(result.changes).toMatchObject([{ to: value, lands: "library" }]);
     expect(thread().settingsRequests?.[0]?.changes).toEqual([
       {
         place: "appearance.themes",
-        value: "Night Sky",
+        value,
         themeAction: { kind: "delete", theme: { kind: "library", ...nightSky } },
       },
     ]);

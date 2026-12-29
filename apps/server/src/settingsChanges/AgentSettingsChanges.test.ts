@@ -156,7 +156,7 @@ const saved: ThemeEntrySummary = {
 const deletion = waiting([
   {
     place: "appearance.themes",
-    value: dusk.name,
+    value: themeActionValue({ kind: "delete", theme: dusk }),
     themeAction: { kind: "delete", theme: dusk },
   },
 ]);
