@@ -19,7 +19,7 @@ import { createModelCapabilities, createModelSelection } from "@threadlines/shar
 import { formatUserInputReply, unansweredQuestionText } from "@threadlines/shared/questionAnswers";
 import { questionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
 import * as Effect from "effect/Effect";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { getPrimaryEnvironmentConnection } from "../environments/runtime";
@@ -3888,6 +3888,55 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     } finally {
       await mounted.cleanup();
     }
+  });
+
+  // A programmatic click misses the pointerdown that can suppress mousedown on touch.
+  async function tap(element: Element) {
+    const { x, y, width, height } = element.getBoundingClientRect();
+    const session = cdp();
+    await session.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: x + width / 2, y: y + height / 2 }],
+    });
+    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+
+  it("chooses Send when done with a tap on a phone and keeps the cursor in the draft", async () => {
+    await using _mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-phone-send" as MessageId,
+        targetText: "Keep working",
+        sessionStatus: "running",
+        sessionActiveTurnId: "turn-phone-send" as TurnId,
+      }),
+    });
+    const editor = page.getByTestId("composer-editor");
+    await editor.fill("Check the report.");
+    await waitForComposerText("Check the report.");
+    await userEvent.keyboard("{End}{ArrowLeft}");
+
+    await tap(await waitForButtonByAriaLabel("Choose how this message is sent"));
+    const queue = page.getByRole("menuitemradio", { name: "Send when done" });
+    await expect.element(queue, { timeout: 5_000 }).toBeVisible();
+    await tap(queue.element());
+    await expect.element(page.getByLabelText("Send when this reply finishes")).toBeVisible();
+    await expect.element(editor).toHaveFocus();
+    await userEvent.keyboard("s");
+    await waitForComposerText("Check the reports.");
+  });
+
+  it("opens implementation actions with a tap on a phone", async () => {
+    await using _mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotWithPlanFollowUpPrompt(),
+    });
+    await tap(await waitForButtonByAriaLabel("Implementation actions"));
+    await expect
+      .element(page.getByRole("menuitem", { name: "Implement in a new thread" }), {
+        timeout: 5_000,
+      })
+      .toBeVisible();
   });
 
   it("sends one message the other way on Ctrl+Enter, and leaves the menu's choice alone", async () => {

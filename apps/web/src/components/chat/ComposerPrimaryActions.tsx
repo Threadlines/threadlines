@@ -1,4 +1,4 @@
-import { Fragment, memo, useState, type PointerEventHandler, type ReactNode } from "react";
+import { Fragment, memo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import type { FollowUpDelivery, RuntimeMode } from "@threadlines/contracts";
 import {
   ChevronDownIcon,
@@ -39,7 +39,7 @@ interface ComposerPrimaryActionsProps {
   sendBlockedReason?: string | null;
   isPreparingWorktree: boolean;
   hasSendableContent: boolean;
-  preserveComposerFocusOnPointerDown?: boolean;
+  preserveComposerFocus?: boolean;
   runtimeMode: RuntimeMode;
   runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
   onRuntimeModeChange: (mode: RuntimeMode) => void;
@@ -129,18 +129,20 @@ export const formatPendingPrimaryActionLabel = (input: {
   return input.questionIndex > 0 ? "Submit answers" : "Submit answer";
 };
 
-const preventPointerFocus: PointerEventHandler<HTMLElement> = (event) => {
-  event.preventDefault();
+// Prevent a press from taking focus on mousedown. Cancelling pointerdown
+// suppresses the mousedown that opens a menu, and in WebKit even the click.
+export const keepComposerFocus = {
+  onMouseDown: (event: MouseEvent<HTMLElement>) => event.preventDefault(),
 };
 
 /** Shared by the normal toolbar and the approval toolbar. */
 export const ComposerStopButton = memo(function ComposerStopButton({
   onInterrupt,
-  preserveComposerFocusOnPointerDown = false,
+  preserveComposerFocus = false,
   stops = "turn",
 }: {
   onInterrupt: () => void;
-  preserveComposerFocusOnPointerDown?: boolean;
+  preserveComposerFocus?: boolean;
   /** What pressing it ends: the turn, or the background work a settled turn left. */
   stops?: "turn" | "background-work";
 }) {
@@ -150,7 +152,7 @@ export const ComposerStopButton = memo(function ComposerStopButton({
       size="icon"
       variant="destructive"
       className="rounded-full before:hidden"
-      onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
+      {...(preserveComposerFocus ? keepComposerFocus : undefined)}
       onClick={onInterrupt}
       aria-label={stops === "turn" ? "Stop generation" : "Stop background work"}
       tooltip={stops === "turn" ? "Stop" : "Stop background work"}
@@ -178,9 +180,11 @@ function FollowUpSplitButton(props: {
   }>;
   onChange: (delivery: FollowUpDelivery) => void;
   disabled: boolean;
-  pointerFocusProps: { onPointerDown: PointerEventHandler<HTMLElement> } | undefined;
+  pointerFocusProps: typeof keepComposerFocus | undefined;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  // Return to the draft after a tap, but never bring up a keyboard that was down.
+  const focusedEditor = useRef<HTMLElement | null>(null);
   return (
     // One hover for the send button and its arrow, so it doesn't flicker or
     // move between them. Instant: it's what tells you which key does what.
@@ -205,7 +209,17 @@ function FollowUpSplitButton(props: {
         >
           {props.icon}
         </Button>
-        <Menu onOpenChange={setMenuOpen}>
+        <Menu
+          onOpenChange={(open, { trigger }) => {
+            if (open && props.pointerFocusProps) {
+              focusedEditor.current =
+                trigger
+                  ?.closest("form")
+                  ?.querySelector<HTMLElement>('[contenteditable="true"]:focus') ?? null;
+            }
+            setMenuOpen(open);
+          }}
+        >
           <MenuTrigger
             render={
               // Not size="icon": its desktop size outranks a width set here.
@@ -222,7 +236,13 @@ function FollowUpSplitButton(props: {
           >
             <ChevronDownIcon className="size-3" />
           </MenuTrigger>
-          <MenuPopup align="end" side="top" className="max-w-72">
+          <MenuPopup
+            align="end"
+            side="top"
+            className="max-w-72"
+            {...props.pointerFocusProps}
+            finalFocus={props.pointerFocusProps && focusedEditor}
+          >
             <MenuRadioGroup
               value={props.value}
               onValueChange={(value) => {
@@ -294,12 +314,12 @@ export const ComposerRoomSendButton = memo(function ComposerRoomSendButton({
   roomDelivery,
   onRoomDeliveryChange,
   disabled,
-  preserveComposerFocusOnPointerDown = false,
+  preserveComposerFocus = false,
 }: {
   roomDelivery: ComposerRoomDelivery;
   onRoomDeliveryChange?: ((delivery: FollowUpDelivery) => void) | undefined;
   disabled: boolean;
-  preserveComposerFocusOnPointerDown?: boolean;
+  preserveComposerFocus?: boolean;
 }) {
   const labels = roomDeliveryLabels(roomDelivery);
   return (
@@ -341,9 +361,7 @@ export const ComposerRoomSendButton = memo(function ComposerRoomSendButton({
       ]}
       onChange={(delivery) => onRoomDeliveryChange?.(delivery)}
       disabled={disabled}
-      pointerFocusProps={
-        preserveComposerFocusOnPointerDown ? { onPointerDown: preventPointerFocus } : undefined
-      }
+      pointerFocusProps={preserveComposerFocus ? keepComposerFocus : undefined}
     />
   );
 });
@@ -354,17 +372,17 @@ export const ComposerRoomSendButton = memo(function ComposerRoomSendButton({
  */
 export const ComposerDeclineAndSendButton = memo(function ComposerDeclineAndSendButton({
   disabled,
-  preserveComposerFocusOnPointerDown = false,
+  preserveComposerFocus = false,
 }: {
   disabled: boolean;
-  preserveComposerFocusOnPointerDown?: boolean;
+  preserveComposerFocus?: boolean;
 }) {
   return (
     <Button
       type="submit"
       size="icon"
       className="rounded-full"
-      onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
+      {...(preserveComposerFocus ? keepComposerFocus : undefined)}
       disabled={disabled}
       aria-label="Decline and send"
       tooltip="Decline and send"
@@ -385,7 +403,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   sendBlockedReason = null,
   isPreparingWorktree,
   hasSendableContent,
-  preserveComposerFocusOnPointerDown = false,
+  preserveComposerFocus = false,
   runtimeMode,
   runtimeModeOptions,
   onRuntimeModeChange,
@@ -397,9 +415,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   onInterrupt,
   onImplementPlanInNewThread,
 }: ComposerPrimaryActionsProps) {
-  const pointerFocusProps = preserveComposerFocusOnPointerDown
-    ? { onPointerDown: preventPointerFocus }
-    : undefined;
+  const pointerFocusProps = preserveComposerFocus ? keepComposerFocus : undefined;
   const sendUnavailable =
     isSendBusy || isConnecting || isEnvironmentUnavailable || sendBlockedReason !== null;
 
@@ -417,7 +433,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           roomDelivery={roomDelivery}
           onRoomDeliveryChange={onRoomDeliveryChange}
           disabled={sendUnavailable}
-          preserveComposerFocusOnPointerDown={preserveComposerFocusOnPointerDown}
+          preserveComposerFocus={preserveComposerFocus}
         />
       </div>
     );
@@ -461,7 +477,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         ) : (
           <ComposerStopButton
             onInterrupt={onInterrupt}
-            preserveComposerFocusOnPointerDown={preserveComposerFocusOnPointerDown}
+            preserveComposerFocus={preserveComposerFocus}
           />
         )}
       </div>
@@ -472,7 +488,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     onStopBackgroundWork && !isSendBusy && !isConnecting ? (
       <ComposerStopButton
         onInterrupt={onStopBackgroundWork}
-        preserveComposerFocusOnPointerDown={preserveComposerFocusOnPointerDown}
+        preserveComposerFocus={preserveComposerFocus}
         stops="background-work"
       />
     ) : null;

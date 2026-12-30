@@ -33,6 +33,7 @@ import {
   type ComposerStashProps,
 } from "./ComposerStashControl";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
+import { keepComposerFocus } from "./ComposerPrimaryActions";
 
 export interface ComposerAddMenuProps {
   /** Phones get a sheet with the camera and photo library as their own rows. */
@@ -133,7 +134,7 @@ export const ComposerAddMenu = memo(function ComposerAddMenu(props: ComposerAddM
           aria-haspopup="dialog"
           aria-expanded={open}
           // Keeps the keyboard up: the sheet opens over it.
-          onPointerDown={(event) => event.preventDefault()}
+          {...keepComposerFocus}
           onClick={() => setOpen(true)}
         >
           <CirclePlusIcon className="size-5" aria-hidden="true" />
