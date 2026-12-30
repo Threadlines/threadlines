@@ -64,7 +64,11 @@ import {
   sharesUsageHistory,
   wasOutWhenLastRead,
 } from "@threadlines/shared/usageAccountSelection";
-import { needsDirectHandoff, turnSinceSwitch } from "@threadlines/shared/usageBackupSelection";
+import {
+  needsDirectHandoff,
+  turnSinceSwitch,
+  usagePool,
+} from "@threadlines/shared/usageBackupSelection";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
@@ -9220,6 +9224,27 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeSessionLastErrorAt, activeThreadIdForError, cancelsSwitch, environmentId],
   );
+  // Installing, signing in and choosing automatic accounts act on this computer only.
+  const canContinueOnAnotherAgent =
+    isServerThread && canPickRetryAccount && environmentId === primaryEnvironmentId;
+  // An unsent switch can leave the reset on the previous account.
+  const limitedAccount = activeSessionUsageLimit?.retryInstanceId ?? activeProviderInstanceId;
+  let switchSetup: UsageLimitNoticeState["switchSetup"] = null;
+  if (
+    activeSessionUsageLimit?.resetsAt &&
+    !activeSessionUsageLimit.free &&
+    canContinueOnAnotherAgent &&
+    !activeThread.scheduledRun &&
+    limitedAccount &&
+    serverConfig
+  ) {
+    // A backup-only account can switch too. Describe the lists as they are now.
+    const { usageSwitchAccounts: accounts, usageSwitchBackups: backups } = serverConfig.settings;
+    const pool = usagePool({ accounts, backups }, limitedAccount);
+    if (accounts.length === 0 && backups.length === 0) switchSetup = "off";
+    else if (!pool.some(({ instanceId }) => instanceId === limitedAccount))
+      switchSetup = "unlisted";
+  }
   const threadUsageLimitNotice = useMemo<UsageLimitNoticeState | null>(
     () =>
       activeSessionUsageLimit === null || activeSessionLastErrorAt === null
@@ -9231,6 +9256,7 @@ export default function ChatView(props: ChatViewProps) {
             continueAt: activeSessionContinueAt,
             switchingOnLimit,
             switchAfterWork,
+            switchSetup,
             canContinue: activeSessionUsageLimit.resetsAt !== null,
             isSaving:
               continueAtResetSavingThreadId !== null &&
@@ -9241,6 +9267,7 @@ export default function ChatView(props: ChatViewProps) {
       activeSessionContinueAt,
       switchingOnLimit,
       switchAfterWork,
+      switchSetup,
       activeSessionLastErrorAt,
       activeSessionUsageLimit,
       activeThreadIdForError,
@@ -9399,9 +9426,6 @@ export default function ChatView(props: ChatViewProps) {
       usageLimitSwitchingThreadId,
     ],
   );
-  // Installing and signing in act on this computer only.
-  const canContinueOnAnotherAgent =
-    isServerThread && canPickRetryAccount && environmentId === primaryEnvironmentId;
   const threadErrorNotice = useMemo(
     () =>
       buildThreadErrorNotice({
