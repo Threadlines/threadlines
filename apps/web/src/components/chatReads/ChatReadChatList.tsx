@@ -5,9 +5,16 @@ import { useMemo, useState } from "react";
 import { useIsPhoneViewport } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
+import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
-import { type ChatTicks, GENERAL_CHATS, groupByProject, isTicked } from "./chatReadCard.logic";
+import {
+  type ChatTicks,
+  GENERAL_CHATS,
+  groupByProject,
+  isTicked,
+  tickedButHidden,
+} from "./chatReadCard.logic";
 
 /** The filter box shows when there are more chats than this. */
 const FILTER_FROM = 12;
@@ -110,6 +117,13 @@ export function ChatReadChatList({
     return result;
   }, [byProject, filtering, startsOpen, toggled]);
   const ticksByList = new Map(groups.map((group) => [group.key, group.ticks]));
+  const hidden = filtering
+    ? groups.map(({ key, chats, ticks }, index) => ({
+        key,
+        chats: tickedButHidden(chats, ticks, byProject[index]!.projects),
+      }))
+    : [];
+  const hiddenCount = hidden.reduce((sum, { chats }) => sum + chats.length, 0);
 
   const first = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN);
   const shown = rows.slice(first, first + Math.ceil(MAX_HEIGHT / rowHeight) + 2 * OVERSCAN);
@@ -194,6 +208,26 @@ export function ChatReadChatList({
           </div>
         </div>
       )}
+      {hiddenCount > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+          <p className="text-xs" role="status">
+            {hiddenCount === 1
+              ? "1 selected chat is hidden by this filter."
+              : `${hiddenCount} selected chats are hidden by this filter.`}
+          </p>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={disabled}
+            aria-label="Unselect hidden chats"
+            onClick={() => {
+              for (const { key, chats } of hidden) if (chats.length > 0) onTick(key, chats, false);
+            }}
+          >
+            Unselect
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

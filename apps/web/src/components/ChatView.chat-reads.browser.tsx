@@ -197,6 +197,51 @@ describe("agents reading the user's other chats", () => {
     }
   });
 
+  it("says how many ticked chats the filter hides, and unticks only those", async () => {
+    const here = fakeChatReads(
+      Array.from({ length: 13 }, (_, index) =>
+        chat(`app-${index}`, `Release step ${index}`, "app"),
+      ),
+    );
+    const windows = fakeChatReads([chat("win-1", "Windows signing", "app")]);
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: snapshotOf("chat reads hidden by the filter"),
+    });
+    try {
+      await waitForServerConfigToApply();
+      __setChatReadsClientForTests(LOCAL_ENVIRONMENT_ID, here);
+      __setChatReadsClientForTests(FLEET_REMOTE_ENVIRONMENT_ID, windows);
+      receiveChatReads(LOCAL_ENVIRONMENT_ID, requestsOnly([readRequest("hidden-here")]));
+      receiveChatReads(
+        FLEET_REMOTE_ENVIRONMENT_ID,
+        requestsOnly([
+          readRequest("hidden-on-windows", {
+            from: { deviceId: "device-here", environmentId: LOCAL_ENVIRONMENT_ID, label: "Mac" },
+          }),
+        ]),
+      );
+      const card = page.getByTestId("chat-read-card");
+      const allow = page.getByTestId("chat-read-allow");
+      await expect.element(allow).toMatchTextContent("Allow 14 chats");
+      await expect.element(card).not.toMatchTextContent("hidden by this filter");
+
+      await card.getByRole("searchbox", { name: "Filter chats" }).fill("step 7");
+      await expect.element(card).toMatchTextContent("13 selected chats are hidden by this filter.");
+      await card.getByRole("button", { name: "Unselect hidden chats" }).click();
+      await expect.element(card).not.toMatchTextContent("hidden by this filter");
+      await expect.element(allow).toMatchTextContent("Allow 1 chat");
+
+      await allow.click();
+      await vi.waitFor(() => {
+        expect(here.respond.mock.calls[0]?.[0].allowedIds).toEqual(["app-7"]);
+        expect(windows.respond.mock.calls[0]?.[0].allowedIds).toEqual([]);
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("shows chats that join while the list is filtered, before they can be allowed", async () => {
     const many = Array.from({ length: 13 }, (_, index) =>
       chat(`app-${index}`, `Release step ${index}`, "app"),

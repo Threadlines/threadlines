@@ -185,6 +185,8 @@ The app checks its own `chatReads` capability before it subscribes.
 - **Card in the asking chat.** Joins the open requests of every computer the app is
   connected to. "Claude wants to read your other chats", what for, the AI provider the text
   goes to, then each computer with its projects and chats to tick. Allow, Don't allow.
+  Allow covers every ticked chat, so when the filter hides some the card says how many and
+  can untick them.
   A computer the app can't reach is listed as "Open Threadlines on Build PC to allow chats there."
 - **Sidebar.** The asking chat shows as needing you, also when only another computer can take the
   answer. A request whose chat this app doesn't list gets a row of its own in the inbox.

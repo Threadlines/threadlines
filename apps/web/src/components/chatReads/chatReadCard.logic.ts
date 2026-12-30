@@ -93,6 +93,16 @@ export function groupByProject(
     .toSorted((left, right) => newestFirst(left.chats[0]!, right.chats[0]!));
 }
 
+/** The ticked chats a filter leaves out. Allow shares them like the ones that show. */
+export function tickedButHidden(
+  chats: readonly ChatReadRequestChat[],
+  ticks: ChatTicks | undefined,
+  shown: readonly ChatReadProject[],
+): ChatReadRequestChat[] {
+  const inView = new Set(shown.flatMap((project) => project.chats));
+  return chats.filter((chat) => isTicked(ticks, chat) && !inView.has(chat));
+}
+
 export const GENERAL_CHATS = "General Chats";
 
 /** What the agent wants the chats for, one line each. `quote` is the agent's or a chat's own words. */
