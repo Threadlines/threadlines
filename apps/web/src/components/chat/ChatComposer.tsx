@@ -164,6 +164,7 @@ import {
 } from "./ComposerPrimaryActions";
 import { useConnectedComputerCapability } from "../../environments/computerCapabilities";
 import { useEnvironmentServerSetting } from "../../hooks/useEnvironmentServerSetting";
+import { useMayAllowRequests } from "../../hooks/useMayAllowRequests";
 import { useSettings } from "../../hooks/useSettings";
 import { useStableHandlers } from "../../hooks/useStableIdentity";
 import { useAgentWarmUp } from "../../hooks/useAgentWarmUp";
@@ -1998,6 +1999,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const accessAgentInstanceId =
     addressedRoomAgent && addressedRoomAgentEntry ? addressedRoomAgentEntry.instanceId : null;
   const accessAgentModel = addressedRoomAgent?.modelSelection.model ?? null;
+  const mayAllowRequests = useMayAllowRequests(environmentId);
+  // A chat that hasn't started has no access to raise.
+  const accessCeiling =
+    mayAllowRequests || routeKind !== "server" ? null : (activeThread?.runtimeMode ?? null);
   const accessLevel = useMemo(() => {
     const entry =
       accessAgentInstanceId === null
@@ -2012,10 +2017,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       models: entry?.models ?? selectedProviderModels,
       model: entry ? accessAgentModel : selectedModel,
       mode: runtimeMode,
+      ceiling: accessCeiling,
     });
   }, [
     accessAgentInstanceId,
     accessAgentModel,
+    accessCeiling,
     providerInstanceEntries,
     providerStatuses,
     runtimeMode,
@@ -4318,6 +4325,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 <ComposerPendingApprovalPanel
                   approval={activePendingApproval}
                   pendingCount={pendingApprovals.length}
+                  mayAllow={mayAllowRequests}
                 />
               </div>
             ) : computerApprovalCard !== null ? (
@@ -4441,6 +4449,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               <ComposerPendingApprovalPanel
                 approval={activePendingApproval}
                 pendingCount={pendingApprovals.length}
+                mayAllow={mayAllowRequests}
               />
               <div
                 data-slot="approval-actions"
@@ -4454,6 +4463,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   availableDecisions={activePendingApproval.availableDecisions}
                   decisionWarnings={activePendingApproval.decisionWarnings}
                   defaultToNo={activePendingApproval.defaultToNo}
+                  mayAllow={mayAllowRequests}
                   isResponding={respondingRequestIds.includes(activePendingApproval.requestId)}
                   onRespondToApproval={onRespondToApproval}
                 />
@@ -4898,6 +4908,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     availableDecisions={activePendingApproval.availableDecisions}
                     decisionWarnings={activePendingApproval.decisionWarnings}
                     defaultToNo={activePendingApproval.defaultToNo}
+                    mayAllow={mayAllowRequests}
                     isResponding={respondingRequestIds.includes(activePendingApproval.requestId)}
                     onRespondToApproval={onRespondToApproval}
                   />

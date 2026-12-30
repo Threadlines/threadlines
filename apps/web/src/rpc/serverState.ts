@@ -60,6 +60,7 @@ const selectKeybindingsConfigPath = (config: ServerConfig | null) =>
 const selectObservability = (config: ServerConfig | null) => config?.observability ?? null;
 const selectProviders = (config: ServerConfig | null) =>
   config?.providers ?? EMPTY_SERVER_PROVIDERS;
+const selectMayAllowRequests = (config: ServerConfig | null) => config?.mayAllowRequests !== false;
 const selectSettings = (config: ServerConfig | null): ServerSettings =>
   config?.settings ?? DEFAULT_SERVER_SETTINGS;
 
@@ -279,6 +280,10 @@ export function useServerConfig(): ServerConfig | null {
 
 export function useServerSettings(): ServerSettings {
   return useAtomValue(serverConfigAtom, selectSettings);
+}
+
+export function useServerMayAllowRequests(): boolean {
+  return useAtomValue(serverConfigAtom, selectMayAllowRequests);
 }
 
 export function useServerProviders(): ReadonlyArray<ServerProvider> {

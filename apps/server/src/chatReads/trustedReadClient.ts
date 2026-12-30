@@ -37,12 +37,12 @@ export function mayAllowChatReads(
   ownAddresses: () => ReadonlySet<string> = thisComputerAddresses,
 ): boolean {
   if (session.role === "peer") return false;
-  if (session.subject === DESKTOP_BOOTSTRAP_SUBJECT) return true;
   const { deviceType, browser } = session.client;
+  if (deviceType === "bot") return false;
+  if (session.subject === DESKTOP_BOOTSTRAP_SUBJECT) return true;
   const handheld = deviceType === "mobile" || deviceType === "tablet";
   // A relay pairing's kind is "desktop" for the app; a browser's is "unknown".
   if (session.subject === RELAY_DEVICE_SESSION_SUBJECT) return handheld || deviceType === "desktop";
-  if (deviceType === "bot") return false;
   const elsewhere = sessionDevicePlace(session, ownAddresses) === "elsewhere";
   if (browser === "Electron") {
     return session.method === "bearer-session-token" && (elsewhere || serverMode === "web");

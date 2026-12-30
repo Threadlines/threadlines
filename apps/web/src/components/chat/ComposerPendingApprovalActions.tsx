@@ -11,6 +11,8 @@ interface ComposerPendingApprovalActionsProps {
   /** A risk the provider attached to an answer, shown on its button. */
   decisionWarnings?: Partial<Record<ProviderApprovalDecision, string>> | undefined;
   isResponding: boolean;
+  /** Whether this app may approve (useMayAllowRequests); it can always decline. */
+  mayAllow: boolean;
   /** The agent asks that this one not be approved by habit: Approve is not highlighted. */
   defaultToNo?: boolean | undefined;
   onRespondToApproval: (
@@ -35,6 +37,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
   availableDecisions,
   decisionWarnings,
   isResponding,
+  mayAllow,
   defaultToNo = false,
   onRespondToApproval,
 }: ComposerPendingApprovalActionsProps) {
@@ -44,12 +47,13 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
         (action) => !availableDecisions || availableDecisions.includes(action.decision),
       ).map((action) => {
         const warning = decisionWarnings?.[action.decision];
+        const approves = action.decision === "accept" || action.decision === "acceptForSession";
         const button = (
           <Button
             key={action.decision}
             size="sm"
             variant={action.decision === "accept" && defaultToNo ? "outline" : action.variant}
-            disabled={isResponding}
+            disabled={isResponding || (approves && !mayAllow)}
             onClick={() => void onRespondToApproval(requestId, action.decision)}
           >
             {warning ? <TriangleAlertIcon className="text-warning" aria-hidden /> : null}

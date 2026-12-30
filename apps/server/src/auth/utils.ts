@@ -1,10 +1,12 @@
-import type {
-  AuthClientMetadata,
-  AuthClientMetadataDeviceType,
-  ServerAuthSessionMethod,
+import {
+  type AuthClientMetadata,
+  type AuthClientMetadataDeviceType,
+  RELAY_DEVICE_SESSION_SUBJECT,
+  type ServerAuthSessionMethod,
 } from "@threadlines/contracts";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Crypto from "node:crypto";
+import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 
 const SESSION_COOKIE_NAME = "threadlines_session";
@@ -22,14 +24,31 @@ export const DESKTOP_BOOTSTRAP_SUBJECT = "desktop-bootstrap";
 export function isInternalClientSession(session: {
   readonly subject: string;
   readonly method: ServerAuthSessionMethod;
+  readonly client: Pick<AuthClientMetadata, "deviceType">;
 }): boolean {
-  return session.subject === DESKTOP_BOOTSTRAP_SUBJECT && session.method === "bearer-session-token";
+  return (
+    session.subject === DESKTOP_BOOTSTRAP_SUBJECT &&
+    session.method === "bearer-session-token" &&
+    // Issued on the command line before that refused this subject.
+    session.client.deviceType !== "bot"
+  );
 }
 
-/** The subjects of sessions made from a pairing code, and only those: `issueSession` refuses them. */
+/** The subjects of sessions made from a pairing code, and only those. */
 export const PAIRING_SESSION_SUBJECTS: ReadonlySet<string> = new Set([
   "one-time-token",
   "owner-bootstrap",
+]);
+
+/**
+ * Subjects that say how a session signed in, and so what it is trusted with.
+ * `issueSession` refuses them: a token made on the command line would pass as
+ * the app's own window or a paired device.
+ */
+export const RESERVED_SESSION_SUBJECTS: ReadonlySet<string> = new Set([
+  ...PAIRING_SESSION_SUBJECTS,
+  DESKTOP_BOOTSTRAP_SUBJECT,
+  RELAY_DEVICE_SESSION_SUBJECT,
 ]);
 
 /**
@@ -160,6 +179,25 @@ export function requestRemoteAddress(
   request: Pick<HttpServerRequest.HttpServerRequest, "source">,
 ): string | undefined {
   return readRemoteAddressFromSource(request.source);
+}
+
+/**
+ * The address of the device a WebSocket is from. Tailscale Serve connects from
+ * this computer for another device, which it names in a header. Only while
+ * Serve is on, since browser automation can send the header too, and only for
+ * WebSockets: a page's own scripts can set it on any other request.
+ */
+export function webSocketRemoteAddress(
+  request: Pick<HttpServerRequest.HttpServerRequest, "source" | "headers">,
+  config: { readonly tailscaleServeEnabled: boolean },
+): string | undefined {
+  const address = requestRemoteAddress(request);
+  if (!config.tailscaleServeEnabled || address === undefined || !isLoopbackAddress(address)) {
+    return address;
+  }
+  // The proxy that reached this server wrote the last one.
+  const named = normalizeIpAddress(request.headers["x-forwarded-for"]?.split(",").at(-1));
+  return named !== undefined && isIP(named) !== 0 ? named : address;
 }
 
 function readRemoteAddressFromSource(source: unknown): string | undefined {

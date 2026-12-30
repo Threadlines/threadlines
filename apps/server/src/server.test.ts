@@ -29,6 +29,7 @@ import {
   type OrchestrationThreadShell,
   TerminalNotRunningError,
   type ClientOrchestrationCommand,
+  type MessageSentFrom,
   type OrchestrationCommand,
   type OrchestrationEvent,
   ORCHESTRATION_WS_METHODS,
@@ -243,6 +244,7 @@ import * as SourceControlRepositoryService from "./sourceControl/SourceControlRe
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
 import { ServerAuthLive } from "./auth/Layers/ServerAuth.ts";
 import { SessionCredentialService } from "./auth/Services/SessionCredentialService.ts";
+import { writesUserMessage } from "./orchestration/messageSentFrom.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ThreadCpuUsage from "./diagnostics/ThreadCpuUsage.ts";
@@ -4820,6 +4822,188 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
   );
 
+  it.effect(
+    "lets a browser on the desktop app's computer decline and lower access, not approve or raise it",
+    () =>
+      Effect.gen(function* () {
+        const accepted: Array<OrchestrationCommand> = [];
+        // Queued while the chat still had full access.
+        const waiting = (id: string, sentFrom: MessageSentFrom) => ({
+          messageId: MessageId.make(`waiting-${id}`),
+          text: "carry on",
+          attachments: [],
+          sentFrom,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        const { sessions } = yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  accepted.push(command);
+                  return { sequence: accepted.length };
+                }),
+            },
+            projectionSnapshotQuery: {
+              // An archived chat: skipping those would let one be raised and brought back.
+              getThreadStateById: (id, options) =>
+                Effect.succeed(
+                  options?.includeArchived === true
+                    ? Option.some({
+                        ...makeDefaultOrchestrationReadModel().threads[0]!,
+                        id,
+                        runtimeMode: "auto-accept-edits" as const,
+                        archivedAt: "2026-01-01T00:00:00.000Z",
+                        queuedFollowUps: [
+                          waiting("app", { kind: "computer", place: "here" }),
+                          waiting("browser", { kind: "computer", mayRaiseAccess: false }),
+                        ],
+                      })
+                    : Option.none(),
+                ),
+            },
+          },
+        });
+        const base = {
+          threadId: defaultThreadId,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        };
+        const message = {
+          messageId: MessageId.make("message-access"),
+          role: "user" as const,
+          text: "hi",
+          attachments: [],
+        };
+        const approve = (decision: "accept" | "acceptForSession" | "decline" | "cancel") => ({
+          ...base,
+          type: "thread.approval.respond" as const,
+          commandId: CommandId.make(`approve-${decision}`),
+          requestId: ApprovalRequestId.make("request"),
+          decision,
+        });
+        const access = (runtimeMode: "approval-required" | "auto-accept-edits" | "full-access") => [
+          {
+            ...base,
+            type: "thread.runtime-mode.set" as const,
+            commandId: CommandId.make(`set-${runtimeMode}`),
+            runtimeMode,
+          },
+          {
+            ...base,
+            type: "thread.turn.start" as const,
+            commandId: CommandId.make(`start-${runtimeMode}`),
+            message,
+            runtimeMode,
+            interactionMode: "default" as const,
+          },
+          {
+            ...base,
+            type: "thread.follow-up.submit" as const,
+            commandId: CommandId.make(`follow-${runtimeMode}`),
+            turnId: TurnId.make("turn"),
+            message,
+            delivery: "queue" as const,
+            runtimeMode,
+          },
+        ];
+        const sendNow = (id: string) => ({
+          ...base,
+          type: "thread.follow-up.send-now" as const,
+          commandId: CommandId.make(`send-now-${id}`),
+          messageId: MessageId.make(`waiting-${id}`),
+        });
+        const refused = [
+          approve("accept"),
+          approve("acceptForSession"),
+          ...access("full-access"),
+          sendNow("app"),
+        ];
+        const allowed = [
+          // It can't raise the chat when it goes.
+          sendNow("browser"),
+          approve("decline"),
+          approve("cancel"),
+          ...access("auto-accept-edits"),
+          ...access("approval-required"),
+        ];
+
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+        });
+        const { credential } = (yield* pairing.json) as { credential: string };
+        const browserCookie = yield* getAuthenticatedSessionCookieHeader(credential);
+        const browser = appendSessionCookieToWsUrl(
+          (yield* getHttpServerUrl("/ws")).replace("http", "ws"),
+          browserCookie,
+        );
+
+        yield* Effect.scoped(
+          withWsRpcClient(browser, (client) =>
+            Effect.gen(function* () {
+              const config = yield* client[WS_METHODS.serverGetConfig]({});
+              assert.equal(config.mayAllowRequests, false);
+              for (const command of refused) {
+                const result = yield* Effect.result(
+                  client[ORCHESTRATION_WS_METHODS.dispatchCommand](command),
+                );
+                assertTrue(result._tag === "Failure");
+                assert.include(result.failure.message, "a browser on the same computer");
+              }
+              assert.deepEqual(accepted, []);
+              for (const command of allowed) {
+                yield* client[ORCHESTRATION_WS_METHODS.dispatchCommand](command);
+              }
+              assert.lengthOf(accepted, allowed.length);
+              for (const command of accepted) {
+                if (!writesUserMessage(command)) continue;
+                assert.isFalse(command.sentFrom?.mayRaiseAccess);
+              }
+            }),
+          ),
+        );
+
+        // A page's scripts can name any address here, so a proxy's word doesn't count.
+        const ownerBrowser = yield* sessions.issue({
+          subject: "one-time-token",
+          method: "bearer-session-token",
+          role: "owner",
+          client: {
+            deviceType: "desktop",
+            ipAddress: "127.0.0.1",
+            userAgent: "Mozilla/5.0 (Macintosh) Chrome/142.0.0.0",
+          },
+        });
+        for (const command of refused) {
+          const raw = yield* HttpClient.post("/api/orchestration/dispatch", {
+            headers: {
+              authorization: `Bearer ${ownerBrowser.token}`,
+              "content-type": "application/json",
+              "x-forwarded-for": "100.64.0.7",
+            },
+            body: HttpBody.text(JSON.stringify(command), "application/json"),
+          });
+          assert.equal(raw.status, 403);
+        }
+        assert.lengthOf(accepted, allowed.length);
+
+        yield* Effect.scoped(
+          withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
+            Effect.gen(function* () {
+              const config = yield* client[WS_METHODS.serverGetConfig]({});
+              assert.isUndefined(config.mayAllowRequests);
+              for (const command of refused) {
+                yield* client[ORCHESTRATION_WS_METHODS.dispatchCommand](command);
+              }
+            }),
+          ),
+        );
+        assert.lengthOf(accepted, allowed.length + refused.length);
+      }).pipe(Effect.provide(loopbackHttpServerLayerTest)),
+  );
+
   it.effect("routes websocket rpc projects.writeFile errors", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -7699,7 +7883,13 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           },
         ]);
 
-        const phone = { kind: "phone", name: "Julius iPhone", os: "iOS" };
+        // It connects from this computer, so it may not raise a chat's access.
+        const phone = {
+          kind: "phone",
+          name: "Julius iPhone",
+          os: "iOS",
+          mayRaiseAccess: false,
+        };
         assert.deepEqual(
           dispatchedCommands.map((command): [string, unknown] => [
             command.type,

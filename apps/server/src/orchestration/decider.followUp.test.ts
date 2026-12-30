@@ -10,6 +10,7 @@ import {
   ThreadId,
   ThreadParticipantId,
   TurnId,
+  type MessageSentFrom,
   type ModelSelection,
   type OrchestrationCommand,
   type OrchestrationQueuedFollowUp,
@@ -227,6 +228,59 @@ describe("decider follow-up flows", () => {
         }),
       ),
     ).rejects.toThrow(/not queued/);
+  });
+
+  it("keeps a lowered chat lowered when the waiting message's app couldn't raise it", async () => {
+    const [base] = readModelAfterProviderDelivery.threads;
+    const messageId = MessageId.make("message-queued-at-full");
+    const accessAfter = async (sentFrom: MessageSentFrom) => {
+      const decided = await Effect.runPromise(
+        decideOrchestrationCommand({
+          command: {
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("cmd-send-queued-at-full"),
+            threadId: ThreadId.make("thread-follow-up"),
+            messageId,
+            createdAt: "2026-01-01T00:00:05.000Z",
+          },
+          readModel: {
+            ...readModelAfterProviderDelivery,
+            threads: [
+              {
+                ...base!,
+                runtimeMode: "approval-required",
+                session: { ...base!.session!, status: "ready", activeTurnId: null },
+                queuedFollowUps: [
+                  {
+                    messageId,
+                    text: "carry on",
+                    attachments: [],
+                    sentFrom,
+                    runtimeMode: "full-access",
+                    interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                    createdAt: "2026-01-01T00:00:02.500Z",
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      return (Array.isArray(decided) ? decided : [decided]).flatMap((event) =>
+        event.type === "thread.turn-start-requested" || event.type === "thread.runtime-mode-set"
+          ? [(event.payload as { runtimeMode?: unknown }).runtimeMode]
+          : [],
+      );
+    };
+
+    expect(await accessAfter({ kind: "computer", mayRaiseAccess: false })).toEqual([
+      "approval-required",
+    ]);
+    // The desktop app's own keeps the access it was queued with.
+    expect(await accessAfter({ kind: "computer", place: "here" })).toEqual([
+      "full-access",
+      "full-access",
+    ]);
   });
 
   describe("a message sent with Fast Mode off in a chat that has it on", () => {

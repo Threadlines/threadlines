@@ -227,6 +227,7 @@ const makeAuthSessionRepository = Effect.gen(function* () {
         SET client_user_agent = ${userAgent}, client_device_type = ${deviceType},
           client_os = ${os}, client_browser = ${browser}
         WHERE session_id = ${sessionId} AND client_user_agent IS NULL
+          AND client_device_type != 'bot'
       `,
   });
 

@@ -1,3 +1,4 @@
+import { APPROVE_FROM_SAME_COMPUTER_DETAIL } from "@threadlines/contracts";
 import { humanizeWorkflowName } from "@threadlines/shared/workflowScript";
 import { memo, useState } from "react";
 import { type PendingApproval, type PendingWorkflowApproval } from "../../session-logic";
@@ -6,6 +7,8 @@ import { mcpCallLiveLabel } from "./activitySteps";
 interface ComposerPendingApprovalPanelProps {
   approval: PendingApproval;
   pendingCount: number;
+  /** Whether this app may approve (useMayAllowRequests). */
+  mayAllow: boolean;
 }
 
 // Tools whose detail is a shell command: render it as code.
@@ -144,7 +147,13 @@ function WorkflowApprovalBody({ workflow }: { workflow: PendingWorkflowApproval 
 export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprovalPanel({
   approval,
   pendingCount,
+  mayAllow,
 }: ComposerPendingApprovalPanelProps) {
+  const refusal = mayAllow ? null : (
+    <p role="status" className="mt-2 text-xs text-muted-foreground">
+      {APPROVE_FROM_SAME_COMPUTER_DETAIL}
+    </p>
+  );
   if (approval.workflow) {
     return (
       <div className="px-4 py-3.5 sm:px-5 sm:py-4">
@@ -163,6 +172,7 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
         <div className="mt-1.5">
           <ApprovalNotes approval={approval} />
         </div>
+        {refusal}
       </div>
     );
   }
@@ -213,6 +223,7 @@ export const ComposerPendingApprovalPanel = memo(function ComposerPendingApprova
           </p>
         ) : null}
       </div>
+      {refusal}
     </div>
   );
 });

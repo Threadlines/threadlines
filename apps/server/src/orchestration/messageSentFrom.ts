@@ -117,8 +117,14 @@ export function sessionIsComputer(session: DeviceSession): boolean {
 export function withMessageSentFrom(
   command: OrchestrationCommand,
   sentFrom: MessageSentFrom | undefined,
+  /** Whether that app may raise a chat's access (mayAllowRequests). */
+  mayRaiseAccess: boolean,
 ): OrchestrationCommand {
-  return sentFrom !== undefined && writesUserMessage(command) ? { ...command, sentFrom } : command;
+  if (sentFrom === undefined || !writesUserMessage(command)) return command;
+  return {
+    ...command,
+    sentFrom: mayRaiseAccess ? sentFrom : { ...sentFrom, mayRaiseAccess: false },
+  };
 }
 
 const USER_MESSAGE_COMMANDS = [

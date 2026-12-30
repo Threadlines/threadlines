@@ -1554,6 +1554,12 @@ export const MessageSentFrom = Schema.Struct({
    * address may be a proxy's), on phones and tablets, and on older messages.
    */
   place: Schema.optional(Schema.Literals(["here", "elsewhere"])),
+  /**
+   * False when the app it was sent from may not raise a chat's access
+   * (ServerConfig.mayAllowRequests). If the chat was lowered while the message
+   * waited in the queue, it runs with the lower access. Absent when it may.
+   */
+  mayRaiseAccess: Schema.optional(Schema.Literal(false)),
 });
 export type MessageSentFrom = typeof MessageSentFrom.Type;
 
@@ -6055,6 +6061,9 @@ export const PEER_MESSAGE_ALREADY_DECIDED = "This request was already decided.";
 /** Why a connected client cannot approve peer messages. */
 export const PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL =
   "Approve on the host computer’s desktop app or a directly paired phone or tablet in mobile view.";
+/** Why a browser on the agent's own computer can't approve what the agent asks to do. */
+export const APPROVE_FROM_SAME_COMPUTER_DETAIL =
+  "You can't approve this from a browser on the same computer, since an agent could be using it. Use the Threadlines desktop app or a paired phone.";
 const ThreadPeerMessageRequestCommand = Schema.Struct({
   type: Schema.Literal("thread.peer-message.request"),
   targetProjectId: Schema.optional(ProjectId),

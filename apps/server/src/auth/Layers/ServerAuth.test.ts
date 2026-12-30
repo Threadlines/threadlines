@@ -214,6 +214,8 @@ it.layer(NodeServices.layer)("ServerAuthLive", (it) => {
         ipAddress: "127.0.0.1",
       });
       expect(yield* pair(app("Chrome"))).toMatchObject(app("Chrome"));
+      // A token made on the command line can't pass itself off as the app.
+      expect(yield* pair({ deviceType: "bot" })).toEqual({ deviceType: "bot" });
     }).pipe(Effect.provide(makeServerAuthLayer())),
   );
 
@@ -474,6 +476,19 @@ it.layer(NodeServices.layer)("ServerAuthLive", (it) => {
         true,
       );
 
+      // Made on the command line before it refused this subject: no part of the app.
+      const forged = yield* (yield* SessionCredentialService).issue({
+        subject: "desktop-bootstrap",
+        method: "bearer-session-token",
+        role: "owner",
+        client: { deviceType: "bot" },
+      });
+      expect(
+        (yield* serverAuth.listClientSessions(rendererSession.sessionId)).map(
+          (entry) => entry.sessionId,
+        ),
+      ).toContain(forged.sessionId);
+
       const pairedDevice = yield* serverAuth.issuePairingCredential({ label: "Julius iPhone" });
       yield* serverAuth.exchangeBootstrapCredential(pairedDevice.credential, requestMetadata);
       const revokedCount = yield* serverAuth.revokeOtherClientSessions(rendererSession.sessionId);
@@ -483,7 +498,7 @@ it.layer(NodeServices.layer)("ServerAuthLive", (it) => {
         }),
       );
 
-      expect(revokedCount).toBe(1);
+      expect(revokedCount).toBe(2);
       expect(bridgeAfterRevoke.sessionId).toBe(bridgeSession.sessionId);
     }).pipe(
       Effect.provide(
