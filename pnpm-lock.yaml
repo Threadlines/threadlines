@@ -56,7 +56,7 @@ overrides:
   '@emnapi/runtime': ^1.11.1
   '@hono/node-server': 2.1.6
   '@types/node': ^24.19.5
-  brace-expansion: 5.0.12
+  brace-expansion: 5.1.6
   cross-spawn@7: 7.1.2
   css-select@6: ^7.0.0
   css-what@7: ^8.1.0
@@ -65,7 +65,7 @@ overrides:
   glob@14: ^14.0.8
   js-yaml@4: 4.3.2
   micromark-extension-math>katex: 0.19.1
-  minimatch@11: 11.0.10
+  minimatch@11: 11.0.25
   nanoid@3: 3.3.18
   node-gyp@12: 12.4.0
   plist@3: ^5.2.2
@@ -97,9 +97,9 @@ patchedDependencies:
   '@xterm/addon-webgl@0.19.0':
     hash: b53ad286bcf02c2778bce5d8e4d7077319bee8d47a1d876b4e61f89e2cf37183
     path: patches/@xterm__addon-webgl@0.19.0.patch
-  brace-expansion@5.0.12:
-    hash: 0e03496f6903d2d5279ca778c42ee3a5195a2d1f8f522bb39e87db16857f3674
-    path: patches/brace-expansion@5.0.12.patch
+  brace-expansion@5.1.6:
+    hash: 8fa65b45e5cff9d99f9774f02e21f844563a84527a9244921796c2e4b3aa8fd5
+    path: patches/brace-expansion@5.1.6.patch
   node-gyp@12.4.0:
     hash: 27c5602e69d79c0bdfe26e1aeac5c3a4605cbccc65c4c7309bc6507642124be5
     path: patches/node-gyp@12.4.0.patch
@@ -4023,8 +4023,8 @@ packages:
   bowser@2.15.1:
     resolution: {integrity: sha512-ma47ABeUiTsmG4McKDtGCgQSiTCatM97Mlbn13K42N1kPSFE14oN3WFMjtyL4KubhGvQTqYheKl4Qx2bJtMXLQ==}
 
-  brace-expansion@5.0.12:
-    resolution: {integrity: sha512-YovQ3rzhaLMIrDjNDMkNS01tea93qhEhG5xy8f6+R0l+dw3Ki+5sCoIoI942iuLZTHWogWktgwVDhU09iNEimQ==}
+  brace-expansion@5.1.6:
+    resolution: {integrity: sha512-5lEFQ+l0ycwynRkc7f9Cny32Pe2tmBvE2G7qtlXR+bFo270j9N0v5pUDuJQDzbzFPwVjEEijs70FMeAnv4bsSw==}
     engines: {node: 20 || >=22}
 
   browserslist@4.30.0:
@@ -5400,8 +5400,8 @@ packages:
     resolution: {integrity: sha512-vpLQEs+VLCr1nU0BXS07maYoFwlDAH0gngQuuttxIwutDFEMHq2blX+8vpgxDdK3J1PwjCJiep77OitTZ4Ll1A==}
     engines: {node: 18 || 20 || >=22}
 
-  minimatch@11.0.10:
-    resolution: {integrity: sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==}
+  minimatch@11.0.25:
+    resolution: {integrity: sha512-Oru0C4Ixg+f5WOkcNlaA3a3ZSsLFuCcAlQ0WLA38XtPK55REJF5HwH2nU/c2uCwdDf4vpzrXsYQ/Bx4oigVlVA==}
     engines: {node: 20 || >=22}
 
   minimatch@5.1.9:
@@ -7634,7 +7634,7 @@ snapshots:
       '@earendil-works/pi-schema': 1.12.0
       '@earendil-works/pi-tui': 1.12.0
       '@silvia-odwyer/photon-node': 0.3.4
-      brace-expansion: 5.0.12(patch_hash=0e03496f6903d2d5279ca778c42ee3a5195a2d1f8f522bb39e87db16857f3674)
+      brace-expansion: 5.1.6(patch_hash=8fa65b45e5cff9d99f9774f02e21f844563a84527a9244921796c2e4b3aa8fd5)
       chalk: 6.0.0
       cross-spawn: 7.1.2
       diff: 8.0.4
@@ -7643,7 +7643,7 @@ snapshots:
       ignore: 7.0.8
       jiti: 2.7.0
       lovely-mermaid: 0.3.3
-      minimatch: 11.0.10
+      minimatch: 11.0.25
       proper-lockfile: 4.1.2
       quickjs-wasi: 3.6.2
       semver: 7.8.6
@@ -7763,7 +7763,7 @@ snapshots:
   '@electron/asar@4.3.4':
     dependencies:
       glob: 14.0.8
-      minimatch: 11.0.10
+      minimatch: 11.0.25
 
   '@electron/fuses@1.8.0':
     dependencies:
@@ -10078,7 +10078,7 @@ snapshots:
 
   bowser@2.15.1: {}
 
-  brace-expansion@5.0.12(patch_hash=0e03496f6903d2d5279ca778c42ee3a5195a2d1f8f522bb39e87db16857f3674):
+  brace-expansion@5.1.6(patch_hash=8fa65b45e5cff9d99f9774f02e21f844563a84527a9244921796c2e4b3aa8fd5):
     dependencies:
       balanced-match: 4.0.4
 
@@ -10822,13 +10822,13 @@ snapshots:
 
   glob@14.0.8:
     dependencies:
-      minimatch: 11.0.10
+      minimatch: 11.0.25
       minipass: 7.1.3
       path-scurry: 3.0.3
 
   glob@15.0.20:
     dependencies:
-      minimatch: 11.0.10
+      minimatch: 11.0.25
       path-scurry: 4.1.8
 
   google-auth-library@10.9.1:
@@ -11792,16 +11792,16 @@ snapshots:
 
   minimatch@10.2.6:
     dependencies:
-      brace-expansion: 5.0.12(patch_hash=0e03496f6903d2d5279ca778c42ee3a5195a2d1f8f522bb39e87db16857f3674)
+      brace-expansion: 5.1.6(patch_hash=8fa65b45e5cff9d99f9774f02e21f844563a84527a9244921796c2e4b3aa8fd5)
 
-  minimatch@11.0.10:
+  minimatch@11.0.25:
     dependencies:
       '@isaacs/nonrecursive-glob-match': 1.1.13
-      brace-expansion: 5.0.12(patch_hash=0e03496f6903d2d5279ca778c42ee3a5195a2d1f8f522bb39e87db16857f3674)
+      brace-expansion: 5.1.6(patch_hash=8fa65b45e5cff9d99f9774f02e21f844563a84527a9244921796c2e4b3aa8fd5)
 
   minimatch@5.1.9:
     dependencies:
-      brace-expansion: 5.0.12(patch_hash=0e03496f6903d2d5279ca778c42ee3a5195a2d1f8f522bb39e87db16857f3674)
+      brace-expansion: 5.1.6(patch_hash=8fa65b45e5cff9d99f9774f02e21f844563a84527a9244921796c2e4b3aa8fd5)
 
   minimist@1.2.8: {}
 
