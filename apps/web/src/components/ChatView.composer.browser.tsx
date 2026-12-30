@@ -1699,6 +1699,72 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("saves a queued attachment when the user leaves before it reaches the draft", async () => {
+    const otherId = "other-chat" as ThreadId;
+    useComposerDraftStore.getState().setPrompt({ ...THREAD_REF, threadId: otherId }, "Other draft");
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "user-in-progress" as MessageId,
+      targetText: "Keep working",
+      sessionStatus: "running",
+      sessionActiveTurnId: "turn-in-progress" as TurnId,
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: addThreadToSnapshot(
+        {
+          ...snapshot,
+          threads: snapshot.threads.map((thread) => ({
+            ...thread,
+            queuedFollowUps: [
+              {
+                messageId: "queued-report" as MessageId,
+                text: "Check the report",
+                attachments: [
+                  {
+                    type: "file",
+                    kind: "text",
+                    id: "queued-file",
+                    name: "report.txt",
+                    mimeType: "text/plain",
+                    sizeBytes: 5,
+                  },
+                ],
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                createdAt: NOW_ISO,
+              },
+            ],
+          })),
+        },
+        otherId,
+      ),
+    });
+    let arrive = () => {};
+    const file = new Promise<Response>((resolve) => {
+      arrive = () => resolve(new Response("March"));
+    });
+    const realFetch = window.fetch;
+    const fetchSpy = vi
+      .spyOn(window, "fetch")
+      .mockImplementation((input, init) =>
+        String(input).endsWith("/attachments/queued-file") ? file : realFetch(input, init),
+      );
+    const draft = () => useComposerDraftStore.getState().getComposerDraft(THREAD_REF);
+    try {
+      await page.getByLabelText("Edit queued message").click();
+      await expect.poll(() => draft()?.prompt).toBe("Check the report");
+      await mounted.router.navigate({ to: serverThreadPath(otherId) });
+      await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("Other draft");
+      arrive();
+      await expect.poll(() => draft()?.attachments[0]?.name).toBe("report.txt");
+      await expect.poll(() => draft()?.persistedAttachments[0]?.name).toBe("report.txt");
+    } finally {
+      fetchSpy.mockRestore();
+      await clearAttachmentBlobsForTest();
+      await mounted.cleanup();
+    }
+  });
+
   it("keeps a picture dropped in the message box when the user leaves before it loads", async () => {
     const otherId = "thread-left-for" as ThreadId;
     const mounted = await mountChatView({
