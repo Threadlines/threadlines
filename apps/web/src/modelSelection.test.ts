@@ -10,6 +10,7 @@ import { getDefaultServerModel } from "./providerModels";
 import {
   getAppModelOptionsForInstance,
   getKeptModelOptionForPick,
+  resolveListedModelForInstance,
   resolveDefaultTextGenerationBackupModelSelectionState,
   resolveAppModelSelectionForInstance,
   resolveAppModelSelectionState,
@@ -81,6 +82,20 @@ function settingsWithProviderInstances(): UnifiedSettings {
 }
 
 describe("instance-scoped model selection", () => {
+  it.each([
+    { pick: "gpt-5.3", expected: "gpt-5.3-codex" },
+    { pick: "gpt-5-codex", expected: "gpt-5-codex" },
+    { pick: "missing", expected: null },
+  ])("matches a thread's $pick without picking an unrelated default", ({ pick, expected }) => {
+    const [entry] = deriveProviderInstanceEntries([
+      provider({
+        instanceId: "codex",
+        models: ["gpt-5.5", "gpt-5.3-codex", "gpt-5-codex"],
+      }),
+    ]);
+    expect(resolveListedModelForInstance(DEFAULT_UNIFIED_SETTINGS, entry!, pick)).toBe(expected);
+  });
+
   it("keeps custom models on the provider instance that declared them", () => {
     const providers = [
       provider({

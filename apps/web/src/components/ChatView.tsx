@@ -334,6 +334,7 @@ import {
   type AppModelOption,
   getAppModelOptionsForInstance,
   resolveAppModelSelectionForInstance,
+  resolveListedModelForInstance,
 } from "../modelSelection";
 import { useScheduledRunLabel } from "../lib/scheduledTasksState";
 import { isTerminalFocused } from "../lib/terminalFocus";
@@ -8799,7 +8800,25 @@ export default function ChatView(props: ChatViewProps) {
 
     const threadId = activeThread.id;
     const pick = activeThreadKey && retryPicks.get(activeThreadKey);
-    const retryAccount =
+    // Retry follows the message box, as a send does. Undefined until it is up.
+    const shown = composerRef.current?.getSendContext().selectedModelSelection;
+    // A catalog refresh can leave only the replacement for an alias. An unrelated
+    // fallback must not turn a picked Retry into a new message on another model.
+    const replacedAlias =
+      shown &&
+      shown.instanceId === composerActiveModelSelection?.instanceId &&
+      shown.instanceId === selectedProviderEntry?.instanceId &&
+      shown.model !== composerActiveModelSelection.model &&
+      shown.model ===
+        resolveListedModelForInstance(
+          settings,
+          selectedProviderEntry,
+          composerActiveModelSelection.model,
+        );
+    // Check the model here, since a replacement can also bring a pick back
+    // to the same model as the failed attempt.
+    const sent = lastAttemptModel(activeThread, failedTurnMessageId);
+    const currentPick =
       pick &&
       canPickRetryAccount &&
       isRetryPickCurrent(pick, activeThread.session, failedTurnMessageId) &&
@@ -8807,9 +8826,10 @@ export default function ChatView(props: ChatViewProps) {
       pick.model === composerActiveModelSelection.model
         ? pick
         : null;
-    // Retry follows the message box, as a send does. Undefined until it is up.
-    const shown = composerRef.current?.getSendContext().selectedModelSelection;
-    const sent = lastAttemptModel(activeThread, failedTurnMessageId);
+    const retryAccount =
+      currentPick && (replacedAlias ? shown.model : currentPick.model) === sent.model
+        ? { ...currentPick, model: sent.model }
+        : null;
     const handoff = pickedHandoff.current;
     const retryingReport = activeThread.queuedFollowUps?.some((queued) => queued.putBack);
     setTurnRetryDispatchingThreadId(threadId);
@@ -8817,7 +8837,7 @@ export default function ChatView(props: ChatViewProps) {
       // The composer can show a fallback if the user disabled the pick in Settings.
       // Retry must not go to the account the message was sent to instead.
       const pickedAccount =
-        retryAccount ??
+        currentPick ??
         (canPickRetryAccount && !retryingReport && shown && shown.instanceId !== sent.instanceId
           ? composerActiveModelSelection
           : null);
@@ -8889,7 +8909,8 @@ export default function ChatView(props: ChatViewProps) {
         activeSessionParticipantId === null &&
         shown?.instanceId === sent.instanceId &&
         shown.model !== sent.model &&
-        shown.model === composerActiveModelSelection?.model &&
+        (shown.model === composerActiveModelSelection?.model ||
+          (replacedAlias && composerActiveModelSelection?.model !== sent.model)) &&
         !readConnectedComputerCapability(environmentId, "retryModel")
       ) {
         throw new Error(
@@ -8913,7 +8934,7 @@ export default function ChatView(props: ChatViewProps) {
       ) {
         pickedHandoff.current = null;
       }
-      if (activeThreadKey && retryPicks.get(activeThreadKey) === retryAccount) {
+      if (activeThreadKey && retryPicks.get(activeThreadKey) === pick) {
         retryPicks.delete(activeThreadKey);
       }
     } catch (error) {
@@ -8939,6 +8960,7 @@ export default function ChatView(props: ChatViewProps) {
     ownSessionInstanceId,
     providerStatuses,
     selectedProviderEntry,
+    settings,
   ]);
 
   const failedTurnRetryAction = useMemo(
@@ -10747,8 +10769,7 @@ export default function ChatView(props: ChatViewProps) {
           (!sent?.automaticSwitchFromModel ||
             (turnSinceSwitch(sent, activeThread.latestTurn) &&
               activeThread.session?.providerInstanceId !==
-                sent.automaticSwitchFromModel.instanceId)) &&
-          resolvedModel === lastAttemptModel(activeThread, retryMessageId).model
+                sent.automaticSwitchFromModel.instanceId))
         ) {
           if (retryPicks.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
             const oldestKey = retryPicks.keys().next().value;

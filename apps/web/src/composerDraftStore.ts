@@ -1582,13 +1582,15 @@ function normalizeModelSelection(
   if (typeof rawModel !== "string") {
     return null;
   }
-  // Slug normalization can use provider-kind-specific rules when a legacy
-  // driver key is present. Instance-only selections are not reverse-inferred
-  // into a driver kind here; they get generic default normalization.
-  const driverKindHint =
-    normalizeProviderDriverKind(candidate?.provider ?? legacy?.provider) ??
-    ProviderDriverKind.make("codex");
-  const model = normalizeModelSlug(rawModel, driverKindHint);
+  // Keep the exact ID the user picked. A catalog can list both an alias and its
+  // replacement, and Retry checks the pick against the model on the failed turn.
+  const model =
+    candidate?.instanceId != null && !legacy
+      ? rawModel.trim()
+      : normalizeModelSlug(
+          rawModel,
+          normalizeProviderDriverKind(candidate?.provider ?? legacy?.provider) ?? undefined,
+        );
   if (!model) {
     return null;
   }
@@ -4323,7 +4325,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           }
           const instanceKey = options?.instanceId ?? defaultInstanceIdForDriver(normalizedProvider);
           const fallbackModel =
-            normalizeModelSlug(options?.model, normalizedProvider) ??
+            (options?.instanceId
+              ? options.model?.trim() || null
+              : normalizeModelSlug(options?.model, normalizedProvider)) ??
             DEFAULT_MODEL_BY_PROVIDER[normalizedProvider] ??
             DEFAULT_MODEL;
           const providerOpts =

@@ -1623,6 +1623,7 @@ describe("composerDraftStore modelSelection", () => {
     ).toEqual(
       expect.objectContaining({
         instanceId: CODEX_SECONDARY_INSTANCE,
+        model: "gpt-5-codex",
         options: [{ id: "reasoningEffort", value: "low" }],
       }),
     );
@@ -1636,6 +1637,7 @@ describe("composerDraftStore modelSelection", () => {
     ).toEqual(
       expect.objectContaining({
         instanceId: CODEX_SECONDARY_INSTANCE,
+        model: "gpt-5-codex",
         options: [{ id: "reasoningEffort", value: "low" }],
       }),
     );
@@ -1753,7 +1755,8 @@ describe("composerDraftStore new thread defaults", () => {
     store.applyNewThreadDefaults(draftId, { modelSelection: opus, room: null });
     expect(composerDraft()?.modelPicked).toBeUndefined();
 
-    store.setModelSelection(draftId, modelSelection(CODEX_DRIVER, "gpt-6-astra"));
+    const picked = modelSelection(CODEX_DRIVER, "gpt-5-codex");
+    store.setModelSelection(draftId, picked);
     expect(composerDraft()?.modelPicked).toBe(true);
 
     const persistApi = useComposerDraftStore.persist as unknown as {
@@ -1773,6 +1776,7 @@ describe("composerDraftStore new thread defaults", () => {
       persistApi.getOptions().merge(persisted, useComposerDraftStore.getState()),
     );
     expect(composerDraft()?.modelPicked).toBe(true);
+    expect(composerDraft()?.modelSelectionByProvider[CODEX_INSTANCE]).toEqual(picked);
 
     useComposerDraftStore
       .getState()

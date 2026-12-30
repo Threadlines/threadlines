@@ -291,6 +291,17 @@ export function getAppModelOptionsForInstance(
   );
 }
 
+// An existing pick can still name a listed model through an alias. Don't
+// replace an unknown pick with a default just because it is first in the list.
+export function resolveListedModelForInstance(
+  settings: UnifiedSettings,
+  entry: ProviderInstanceEntry,
+  model: string,
+): string | null {
+  const options = getAppModelOptionsForInstance(settings, entry, model);
+  return resolveSelectableModel(entry.driverKind, model, options);
+}
+
 export function resolveAppModelSelection(
   provider: ProviderDriverKind,
   settings: UnifiedSettings,

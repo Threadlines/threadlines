@@ -1472,6 +1472,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       retryAccount: true,
       retryModel: true,
     },
+    catalog?: readonly { slug: string; name: string; aliases?: readonly string[] }[],
   ) {
     const base = createSnapshotForTargetUser({
       targetMessageId: MessageId.make("msg-user-retry"),
@@ -1487,7 +1488,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         const provider = next.serverConfig.providers[0]!;
         const account = {
           ...provider,
-          models: [
+          models: catalog?.map((model) => ({ ...provider.models[0]!, ...model })) ?? [
             ...provider.models,
             { ...provider.models[0]!, slug: "gpt-5.5", name: "GPT-5.5", capabilities: null },
           ],
@@ -1778,6 +1779,179 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       }
     },
   );
+
+  const codexCatalogModel = { slug: "gpt-5-codex", name: "GPT-5 Codex" };
+  const replacementModel = { slug: "gpt-5.5", name: "GPT-5.5" };
+
+  it.each([
+    { button: "Retry this message", catalog: [codexCatalogModel] },
+    { button: "Retry last message", catalog: [codexCatalogModel, replacementModel] },
+  ])(
+    "$button keeps the picked account when the catalog ID is also an alias",
+    async ({ button, catalog }) => {
+      const sent = { ...gpt5On("codex"), model: codexCatalogModel.slug };
+      const mounted = await mountFailedTurnWithTwoAccounts(
+        attempts(sent, null),
+        undefined,
+        catalog,
+      );
+      try {
+        await pickModel(codexCatalogModel.name, /Team/);
+        await page.getByRole("button", { name: button }).click();
+
+        await vi.waitFor(() => {
+          expect(
+            wsRequests.filter((request) => request.type === "thread.turn.retry"),
+          ).toMatchObject([
+            { retryAccount: { ...alternate, model: sent.model, lastErrorAt: NOW_ISO } },
+          ]);
+        });
+        expect(wsRequests.some((request) => request.type === "thread.turn.start")).toBe(false);
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  const advertisedModel = {
+    slug: "team-codex",
+    name: "Team Codex",
+    aliases: [codexCatalogModel.slug],
+  };
+
+  const replacements = [
+    { expected: replacementModel, models: [codexCatalogModel, replacementModel] },
+    { expected: advertisedModel, models: [codexCatalogModel, replacementModel, advertisedModel] },
+  ];
+
+  async function removePickedCatalogModel(picked = codexCatalogModel, expected = replacementModel) {
+    await vi.waitFor(() =>
+      expect(findComposerProviderModelPicker()?.textContent).toContain(picked.name),
+    );
+    rpcHarness.emitStreamValue(WS_METHODS.subscribeServerConfig, {
+      version: 1,
+      type: "snapshot",
+      config: encodeServerConfig({
+        ...fixture.serverConfig,
+        providers: fixture.serverConfig.providers.map((entry) => ({
+          ...entry,
+          models: entry.models.filter((model) => model.slug !== picked.slug),
+        })),
+      }),
+    });
+    await vi.waitFor(() =>
+      expect(findComposerProviderModelPicker()?.textContent).toContain(expected.name),
+    );
+  }
+
+  it.each(replacements)(
+    "warns on an old server when the picked catalog ID resolves to $expected.name on the same account",
+    async ({ expected, models }) => {
+      const mounted = await mountFailedTurnWithTwoAccounts(
+        attempts(gpt5On("codex"), null),
+        { retryAccount: true },
+        [{ slug: "gpt-5", name: "GPT-5" }, ...models],
+      );
+      try {
+        await pickModel(codexCatalogModel.name);
+        await removePickedCatalogModel(codexCatalogModel, expected);
+        await page.getByRole("button", { name: "Retry last message" }).click();
+
+        await expect.element(page.getByText(/Update Threadlines .* another model/)).toBeVisible();
+        expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("keeps the original Retry for server validation when an unrelated model replaces the pick", async () => {
+    const original = { slug: "gpt-5", name: "GPT-5" };
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      attempts(gpt5On("codex"), null),
+      undefined,
+      [original, replacementModel],
+    );
+    try {
+      await pickModel(original.name, /Team/);
+      await removePickedCatalogModel(original);
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await vi.waitFor(() => {
+        expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+          retryAccount: { ...alternate, model: original.slug, lastErrorAt: NOW_ISO },
+        });
+      });
+      expect(wsRequests.some((request) => request.type === "thread.turn.start")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each(replacements)(
+    "uses $expected.name when the picked catalog ID disappears before Retry",
+    async ({ expected, models }) => {
+      const sent = { ...gpt5On("codex"), model: codexCatalogModel.slug };
+      const mounted = await mountFailedTurnWithTwoAccounts(attempts(sent, null), undefined, models);
+      try {
+        await pickModel(codexCatalogModel.name, /Team/);
+        await removePickedCatalogModel(codexCatalogModel, expected);
+        await page.getByRole("button", { name: "Retry last message" }).click();
+        await vi.waitFor(() => {
+          expect(wsRequests.find((request) => request.type === "thread.turn.start")).toMatchObject({
+            modelSelection: { ...alternate, model: expected.slug },
+            trigger: "accountSwitch",
+          });
+        });
+        expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("keeps the picked account when the catalog ID resolves back to the failed model", async () => {
+    const sent = { ...gpt5On("codex"), model: replacementModel.slug };
+    const mounted = await mountFailedTurnWithTwoAccounts(attempts(sent, null), undefined, [
+      codexCatalogModel,
+      replacementModel,
+    ]);
+    try {
+      await pickModel(codexCatalogModel.name, /Team/);
+      await removePickedCatalogModel();
+      await page.getByRole("button", { name: "Retry last message" }).click();
+      await vi.waitFor(() => {
+        expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+          retryAccount: { ...alternate, model: sent.model, lastErrorAt: NOW_ISO },
+        });
+      });
+      expect(wsRequests.some((request) => request.type === "thread.turn.start")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("retries an unchanged picked model on an old server when its catalog ID disappears", async () => {
+    const sent = { ...gpt5On("codex"), model: codexCatalogModel.slug };
+    const threadId = ThreadId.make("retry-unchanged-alias");
+    useComposerDraftStore.getState().setModelSelection(threadRefFor(threadId), sent);
+    const mounted = await mountFailedTurnWithTwoAccounts(
+      { id: threadId, ...attempts(sent, null) },
+      { retryAccount: true },
+      [codexCatalogModel, replacementModel],
+    );
+    try {
+      await waitForServerConfigToApply();
+      await removePickedCatalogModel();
+      await page.getByRole("button", { name: "Retry last message" }).click();
+      await vi.waitFor(() => {
+        expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(true);
+      });
+      expect(wsRequests.some((request) => request.type === "thread.turn.start")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   const takesStoppedPick = { retryAccount: true, retryAccountAfterStop: true };
 
@@ -2490,19 +2664,30 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
-  it("asks for a new pick if the chosen account is turned off before Retry", async () => {
-    const mounted = await mountFailedTurnWithTwoAccounts({ id: ThreadId.make("retry-disabled") });
-    try {
-      await pickTeamAccount();
-      await disableAccount(alternate.instanceId);
-      await page.getByRole("button", { name: "Retry last message" }).click();
+  it.each([
+    { model: "gpt-5", pick: "GPT-5" },
+    // No activity or message stamp. The thread still names the original model.
+    { model: "gpt-5-codex", pick: "GPT-5.5" },
+  ])(
+    "asks for a new pick if the chosen account is turned off before Retry ($model)",
+    async ({ model, pick }) => {
+      const mounted = await mountFailedTurnWithTwoAccounts({
+        id: ThreadId.make("retry-disabled"),
+        modelSelection: { ...gpt5On("codex"), model },
+      });
+      try {
+        await pickModel(pick, /Team/);
+        await disableAccount(alternate.instanceId);
+        await page.getByRole("button", { name: "Retry last message" }).click();
 
-      await expect.element(page.getByText(/Pick an available account/)).toBeVisible();
-      expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
-    } finally {
-      await mounted.cleanup();
-    }
-  });
+        await expect.element(page.getByText(/Pick an available account/)).toBeVisible();
+        expect(wsRequests.some((request) => request.type === "thread.turn.retry")).toBe(false);
+        expect(wsRequests.some((request) => request.type === "thread.turn.start")).toBe(false);
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
 
   it("does not send a picked retry to an older server that could ignore the account", async () => {
     const mounted = await mountFailedTurnWithTwoAccounts(
