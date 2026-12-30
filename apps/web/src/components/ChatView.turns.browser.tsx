@@ -2936,6 +2936,13 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     });
     const mounted = await mountChatView({
       viewport: PHONE_VIEWPORT,
+      resolveRpc(body) {
+        if (body.type === "thread.turn.start" && body.trigger === "accountSwitch") {
+          // The next draft was edited while the switch was still in flight.
+          useComposerDraftStore.getState().setModelSelection(THREAD_REF, pickedClaude);
+        }
+        return undefined;
+      },
       configureFixture(next) {
         const account = {
           ...next.serverConfig.providers[0]!,
@@ -2991,6 +2998,22 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await expect.element(cancel).not.toBeInTheDocument();
       await expect.element(wait).not.toBeChecked();
       await expect.element(manual).toBeVisible();
+      await manual.click();
+      await vi.waitFor(() => {
+        const send = wsRequests.find((request) => request.type === "thread.turn.start");
+        expect(send).toMatchObject({
+          trigger: "accountSwitch",
+          modelSelection: alternate,
+          limitSwitchFrom: "codex",
+        });
+        expect(wsRequests.find((request) => request.type === "thread.meta.update")).toMatchObject({
+          sentWith: expect.any(String),
+          modelSelection: alternate,
+        });
+      });
+      expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.activeProvider).toBe(
+        pickedClaude.instanceId,
+      );
     } finally {
       await mounted.cleanup();
     }
@@ -3110,6 +3133,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await expect
         .element(page.getByRole("button", { name: "Cancel automatic switch" }))
         .not.toBeInTheDocument();
+      await page.getByRole("button", { name: /Use .*Team/ }).click();
+      await vi.waitFor(() => {
+        expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.activeProvider).toBe(
+          alternate.instanceId,
+        );
+      });
     } finally {
       await mounted.cleanup();
     }

@@ -381,6 +381,54 @@ describe("OrchestrationEngine", () => {
     expect(result.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
   });
 
+  it("remembers a manual limit switch after restart with automatic switching off", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "threadlines-manual-switch-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, "state.sqlite");
+    const { system, createdAt, providers, threadId, model, later, waiting } = await hitUsageLimit(
+      false,
+      dbPath,
+    );
+    await system.dispatchClient({
+      type: "thread.continue-at-reset.set",
+      commandId: CommandId.make("cancel-automatic-switch"),
+      threadId,
+      lastErrorAt: waiting.session!.lastErrorAt!,
+      enabled: false,
+      createdAt,
+    });
+    await system.dispose();
+    const manual = await createOrchestrationSystem(providers, { dbPath, accounts: [] });
+    onTestFinished(() => manual.dispose());
+    const chosen = { instanceId: later, model };
+
+    await manual.dispatchClient({
+      type: "thread.turn.start",
+      commandId: CommandId.make("manual-switch"),
+      threadId,
+      modelSelection: chosen,
+      runtimeMode: waiting.runtimeMode,
+      interactionMode: waiting.interactionMode,
+      trigger: "accountSwitch",
+      message: {
+        messageId: asMessageId("continue"),
+        role: "user",
+        text: "Continue where you left off.",
+        attachments: [],
+      },
+      createdAt,
+    });
+
+    // No settings command reaches the server before the process exits.
+    await manual.dispose();
+    const restarted = await createOrchestrationSystem(providers, { dbPath, accounts: [] });
+    onTestFinished(() => restarted.dispose());
+    expect((await restarted.readCommandModel()).threads[0]).toMatchObject({
+      modelSelection: chosen,
+      sentModels: { primary: chosen },
+    });
+  });
+
   it("switches when the background work that held it back ends with a restart", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "threadlines-engine-held-switch-"));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
