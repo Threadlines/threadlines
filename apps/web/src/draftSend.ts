@@ -38,6 +38,12 @@ export function holdDraftSend({ commandId }: DraftSend) {
   };
 }
 
+// A send that may have arrived stays in the chat until its text goes back in the box.
+const shown = new Map<string, () => void>();
+export function keepDraftSendShown({ commandId }: DraftSend, hide: () => void) {
+  shown.set(commandId, hide);
+}
+
 type RefreshThread = (environmentId: EnvironmentId, threadId: ThreadId) => void;
 
 // The snapshot taken while another tab was sending can be stale when its lock is released.
@@ -130,6 +136,9 @@ export function finishDraftSend(
   outcome: "accepted" | "missing" | "refused",
   restored = false,
 ) {
+  const hide = shown.get(send.commandId);
+  shown.delete(send.commandId);
+  if (outcome === "missing") hide?.();
   const state = useComposerDraftStore.getState();
   const ref = parseScopedThreadKey(send.threadKey);
   const key = ref && resolveComposerDraftKey(state, ref);

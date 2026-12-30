@@ -2768,7 +2768,8 @@ function partializeComposerDraftStoreState(
   state: ComposerDraftStoreState,
 ): PersistedComposerDraftStoreState {
   // Draft sessions worth persisting: mapped (a new-thread flow targets them),
-  // promoting (mid-send), or holding real user content (they back a sidebar
+  // promoting (mid-send), waiting for a message on its way (it comes back here
+  // if it never arrives), or holding real user content (they back a sidebar
   // draft row). Everything else is a zombie — and its composer blob must be
   // dropped WITH it, or model/mode-only entries would persist forever keyed to
   // a session that no longer exists.
@@ -2781,7 +2782,12 @@ function partializeComposerDraftStoreState(
         ([threadKey, draftThread]) =>
           mappedDraftKeys.has(threadKey) ||
           isDraftThreadPromoting(draftThread) ||
-          composerDraftHasUserContent(state.draftsByThreadKey[threadKey]),
+          composerDraftHasUserContent(state.draftsByThreadKey[threadKey]) ||
+          Object.values(state.draftsByThreadKey).some(
+            ({ send }) =>
+              send?.threadKey ===
+              scopedThreadKey(scopeThreadRef(draftThread.environmentId, draftThread.threadId)),
+          ),
       )
       .map(([threadKey]) => threadKey),
   );

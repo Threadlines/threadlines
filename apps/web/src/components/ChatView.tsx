@@ -362,7 +362,7 @@ import {
   useComposerDraftStore,
   type DraftId,
 } from "../composerDraftStore";
-import { finishDraftSend, holdDraftSend } from "../draftSend";
+import { finishDraftSend, holdDraftSend, keepDraftSendShown } from "../draftSend";
 import {
   saveComposerDraftAttachments,
   saveComposerDraftDrawings,
@@ -7299,7 +7299,7 @@ export default function ChatView(props: ChatViewProps) {
         addOptimisticThreadMessage(threadRefForSend, message);
       }
     };
-    const takeBackOutgoingMessage = (message: ChatMessage) => {
+    const hideOutgoingMessage = (message: ChatMessage) => {
       if (isSteeringFollowUp) {
         setSteeringMessagesById((existing) => {
           if (!(message.id in existing)) {
@@ -7312,6 +7312,9 @@ export default function ChatView(props: ChatViewProps) {
       } else {
         removeOptimisticThreadMessages(threadRefForSend, new Set([message.id]));
       }
+    };
+    const takeBackOutgoingMessage = (message: ChatMessage) => {
+      hideOutgoingMessage(message);
       // A message the server got after all hands its previews on to the
       // server's copy (in whichever view shows the thread now).
       const delivered = selectThreadByRef(useStore.getState(), threadRefForSend)?.messages.some(
@@ -7656,7 +7659,10 @@ export default function ChatView(props: ChatViewProps) {
       if (!dispatchSucceeded) {
         if (dispatchedSend && isUncertainDispatchFailure(err)) {
           if (composerEmpty) finishDraftSend(send, "missing", true);
-          else refreshThreadDetailSubscription(environmentId, threadIdForSend);
+          else {
+            keepDraftSendShown(send, () => hideOutgoingMessage(optimisticMessage));
+            refreshThreadDetailSubscription(environmentId, threadIdForSend);
+          }
         } else finishDraftSend(send, "refused", composerEmpty || dispatchedSend === null);
       }
       // Resolved on click: a draft that has since become a real thread opens

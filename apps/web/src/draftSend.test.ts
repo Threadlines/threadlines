@@ -9,7 +9,12 @@ import {
   useComposerDraftStore,
   type DraftSend,
 } from "./composerDraftStore";
-import { checkDraftSendThreads, finishDraftSend, reconcileDraftSends } from "./draftSend";
+import {
+  checkDraftSendThreads,
+  finishDraftSend,
+  keepDraftSendShown,
+  reconcileDraftSends,
+} from "./draftSend";
 
 describe("interrupted sends", () => {
   const ref = scopeThreadRef(EnvironmentId.make("local"), ThreadId.make("thread"));
@@ -54,6 +59,43 @@ describe("interrupted sends", () => {
     await vi.waitFor(() => expect(getDraft()?.prompt).toBe(text + "\n\nNext idea"));
     expect(unchangedDraftSend(getDraft())).toBeUndefined();
   });
+
+  it("still saves an older draft whose message is on its way", () => {
+    const store = useComposerDraftStore.getState();
+    const project = scopeProjectRef(ref.environmentId, ProjectId.make("project"));
+    const draftId = DraftId.make("older");
+    store.setProjectDraftThreadId(project, draftId, { threadId: ref.threadId });
+    store.setPrompt(draftId, text);
+    store.setProjectDraftThreadId(project, DraftId.make("newer"), {
+      threadId: ThreadId.make("newer"),
+    });
+    const send = interrupt();
+    const { partialize } = useComposerDraftStore.persist.getOptions();
+    const savedSessions = () =>
+      Object.keys(
+        (
+          partialize!(useComposerDraftStore.getState()) as {
+            draftThreadsByThreadKey: Record<string, unknown>;
+          }
+        ).draftThreadsByThreadKey,
+      );
+    expect(savedSessions()).toContain(draftId);
+    finishDraftSend(send, "accepted");
+    expect(savedSessions()).not.toContain(draftId);
+  });
+
+  it.each(["accepted", "missing"] as const)(
+    "takes an uncertain message out of the chat only if it goes back in the box (%s)",
+    (outcome) => {
+      const hide = vi.fn();
+      const send = interrupt();
+      useComposerDraftStore.getState().setPrompt(ref, "Next idea");
+      keepDraftSendShown(send, hide);
+      expect(hide).not.toHaveBeenCalled();
+      finishDraftSend(send, outcome);
+      expect(hide).toHaveBeenCalledTimes(outcome === "missing" ? 1 : 0);
+    },
+  );
 
   it("keeps an edited drawing note when the original message arrives late", () => {
     const store = useComposerDraftStore.getState();

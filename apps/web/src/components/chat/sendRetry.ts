@@ -176,7 +176,10 @@ export async function retryFailedSend(
   const send = unchangedDraftSend(draft);
   const release = send && holdDraftSend(send);
   clearComposerContent(failed.draftTarget, send);
-  const takeBackSending = await failed.showSending(draft.attachments);
+  // The chat drops its previews when it takes the message back; the saved draft still needs its own.
+  const takeBackSending = await failed.showSending(
+    send ? draft.attachments.map(cloneComposerAttachmentForRetry) : draft.attachments,
+  );
   try {
     const api = readEnvironmentApi(failed.environmentId);
     if (!api) throw new Error("That computer isn't connected.");
