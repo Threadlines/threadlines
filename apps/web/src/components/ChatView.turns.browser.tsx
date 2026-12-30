@@ -2959,29 +2959,36 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  /** The only account there is, so nothing in Settings could switch it. */
+  function withOneAccount(next: TestFixture) {
+    withoutSwitching(next);
+    next.serverConfig = {
+      ...next.serverConfig,
+      providers: next.serverConfig.providers.slice(0, 1),
+    };
+  }
+
   // Either list can allow a switch, even when the other list is empty.
   it.each([
-    { list: "accounts", configure: withHandoffAccounts },
+    { when: "no other account is signed in", configure: withOneAccount },
+    { when: "this account is on the accounts list", configure: withHandoffAccounts },
     {
-      list: "backups only",
+      when: "this account is only a backup",
       configure: withBackupsOnly(
         createModelSelection(ProviderInstanceId.make("codex"), "gpt-5"),
         pickedClaude,
       ),
     },
-  ])(
-    "omits setup from the usage limit notice for a listed account ($list)",
-    async ({ configure }) => {
-      const mounted = await mountSwitchingNotice(configure);
-      try {
-        await waitForServerConfigToApply();
-        await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
-        await expect.element(switchingSettingsLink()).not.toBeInTheDocument();
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
+  ])("omits setup from the usage limit notice when $when", async ({ configure }) => {
+    const mounted = await mountSwitchingNotice(configure);
+    try {
+      await waitForServerConfigToApply();
+      await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+      await expect.element(switchingSettingsLink()).not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   function emitContinueAtReset(continueAtReset: { resetsAt: string; at: string } | null) {
     rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {

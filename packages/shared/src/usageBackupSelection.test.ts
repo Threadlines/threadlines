@@ -7,7 +7,11 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { selectUsageBackup, usageBackupReady } from "./usageBackupSelection.ts";
+import {
+  hasOtherSwitchLogin,
+  selectUsageBackup,
+  usageBackupReady,
+} from "./usageBackupSelection.ts";
 
 const NOW = "2026-07-09T00:00:00.000Z";
 const NOW_MS = Date.parse(NOW);
@@ -527,5 +531,42 @@ describe("usageBackupReady", () => {
   ];
   it.each(cases)("$name", ({ change, target, expected }) => {
     expect(usageBackupReady({ ...base, ...change }, target)).toBe(expected);
+  });
+});
+
+describe("hasOtherSwitchLogin", () => {
+  it.each([
+    {
+      other: "another provider's login",
+      provider: login("claude", "claudeAgent", null),
+      expected: true,
+    },
+    {
+      other: "a second login on this provider",
+      provider: login("codex-work", "codex", null),
+      expected: true,
+    },
+    { other: "a second entry for this login", provider: codexCopy(), expected: false },
+    {
+      other: "a signed-out login",
+      provider: login("claude", "claudeAgent", null, { auth: { status: "unauthenticated" } }),
+      expected: false,
+    },
+    {
+      other: "a login that is turned off",
+      provider: login("claude", "claudeAgent", null, { enabled: false }),
+      expected: false,
+    },
+    {
+      other: "a login billed per use",
+      provider: login("claude", "claudeAgent", null, {
+        auth: { status: "authenticated", type: "apiKey" },
+      }),
+      expected: false,
+    },
+  ])("is $expected with $other", ({ provider, expected }) => {
+    const providers = [login("codex", "codex", 100), provider];
+
+    expect(hasOtherSwitchLogin(providers, id("codex"))).toBe(expected);
   });
 });

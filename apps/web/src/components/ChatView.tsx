@@ -65,6 +65,7 @@ import {
   wasOutWhenLastRead,
 } from "@threadlines/shared/usageAccountSelection";
 import {
+  hasOtherSwitchLogin,
   needsDirectHandoff,
   turnSinceSwitch,
   usagePool,
@@ -9236,7 +9237,9 @@ export default function ChatView(props: ChatViewProps) {
     canContinueOnAnotherAgent &&
     !activeThread.scheduledRun &&
     limitedAccount &&
-    serverConfig
+    serverConfig &&
+    // With no other account, the settings have nothing to switch to.
+    hasOtherSwitchLogin(providerStatuses, limitedAccount)
   ) {
     // A backup-only account can switch too. Describe the lists as they are now.
     const { usageSwitchAccounts: accounts, usageSwitchBackups: backups } = serverConfig.settings;
