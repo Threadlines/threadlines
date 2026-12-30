@@ -4009,6 +4009,29 @@ describe("ProviderCommandReactor", () => {
       expect((await agent())?.modelSelection).toEqual(source);
     });
 
+    it("rechecks a room switch when startup identifies a duplicate of a capped login", async () => {
+      const { harness, providers, choose, agent, source } = await limitedRoom(
+        alternate.instanceId,
+        accounts.slice(0, 1),
+      );
+      providers[1] = { ...providers[1]!, auth: { status: "unknown" } };
+      providers[0] = reading(primary, 90);
+      const release = holdNextStart(harness);
+      const switching = choose();
+      try {
+        await waitFor(() => harness.startSession.mock.calls.length === 2);
+        providers[1] = { ...providers[1]!, auth: providers[0]!.auth };
+      } finally {
+        release();
+      }
+      await switching;
+      await harness.drain();
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect((await agent())?.modelSelection).toEqual(source);
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+    });
+
     it("keeps the original account when a room limit switch loses shared history at startup", async () => {
       const { harness, choose, agent, source } = await limitedRoom(
         ProviderInstanceId.make("claudeAgent_work"),
@@ -5504,6 +5527,115 @@ describe("ProviderCommandReactor", () => {
         release();
       }
       await sending;
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+    });
+
+    it("refuses a typed send on an unlisted entry for a capped login before startup", async () => {
+      const listed = reading(primary, 90);
+      const pick = { ...reading(alternate.instanceId), auth: listed.auth };
+      const harness = await enrolled([listed, pick], undefined, [], accounts.slice(0, 1));
+
+      const sending = startTurn(harness, "duplicate", {
+        composer: "typed",
+        modelSelection: alternate,
+      });
+
+      await expect(sending).rejects.toThrow("same login");
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { route: "a gateway", auth: { modelProvider: { id: "test", name: "Test" } } },
+      { route: "an API key", auth: { type: "apiKey" } },
+    ])("allows a manual send billed through $route despite a matching email", async ({ auth }) => {
+      const listed = reading(primary, 90);
+      const pick = { ...reading(alternate.instanceId), auth: { ...listed.auth, ...auth } };
+      const harness = await enrolled([listed, pick], undefined, [], accounts.slice(0, 1));
+
+      await startTurn(harness, "separate", { composer: "typed", modelSelection: alternate });
+      await harness.drain();
+
+      expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ input: "separate", modelSelection: alternate }),
+      );
+    });
+
+    it("checks an implicit send against the saved account after the last session stops", async () => {
+      const listed = reading(ProviderInstanceId.make("codex-capped"), 90);
+      const providers = [reading(primary), reading(alternate.instanceId), listed];
+      const harness = await enrolled(
+        providers,
+        undefined,
+        [],
+        [{ instanceId: listed.instanceId, capPercent: 90 }],
+      );
+      await startTurn(harness, "first", { composer: "typed" });
+      await harness.drain();
+      const threadId = ThreadId.make("thread-1");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make("save-new-account"),
+          threadId,
+          modelSelection: alternate,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("stop-before-send"),
+          threadId,
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+      providers[0] = { ...reading(primary), auth: listed.auth };
+
+      await startTurn(harness, "implicit", { composer: "typed" });
+      await harness.drain();
+
+      expect(harness.sendTurn.mock.calls.at(-1)?.[0]).toMatchObject({
+        input: "implicit",
+        modelSelection: alternate,
+      });
+    });
+
+    /** The listed login hit its cap while the user's pick still has no confirmed identity. */
+    const unconfirmedPick = async () => {
+      const listed = reading(primary, 90);
+      const pick = reading(alternate.instanceId);
+      const providers = [listed, { ...pick, auth: { status: "unknown" as const } }];
+      const harness = await enrolled(providers, undefined, [], accounts.slice(0, 1));
+      return { harness, providers, listed, pick };
+    };
+
+    it("sends on an unlisted entry when its login stays unconfirmed", async () => {
+      const { harness } = await unconfirmedPick();
+
+      await startTurn(harness, "ordinary", { composer: "typed", modelSelection: alternate });
+      await harness.drain();
+
+      expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ input: "ordinary", modelSelection: alternate }),
+      );
+    });
+
+    it("withholds a typed send when startup identifies an unlisted entry as a capped login", async () => {
+      const { harness, providers, listed, pick } = await unconfirmedPick();
+      const release = holdNextStart(harness);
+
+      try {
+        await startTurn(harness, "duplicate", { composer: "typed", modelSelection: alternate });
+        await waitFor(() => harness.startSession.mock.calls.length === 1);
+        providers[1] = { ...pick, auth: listed.auth };
+      } finally {
+        release();
+      }
+      await harness.drain();
+
       expect(harness.startSession).toHaveBeenCalledTimes(1);
       expect(harness.sendTurn).not.toHaveBeenCalled();
       expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
@@ -7290,11 +7422,11 @@ describe("ProviderCommandReactor", () => {
       expect(ordinary.sendTurn).toHaveBeenCalledTimes(1);
     });
 
-    it("retries a queued follow-up automatically when fresh usage clears a cap refusal", async () => {
+    it.each(["cap", "duplicate"])("retries a queued send after a %s clears", async (block) => {
       const providers = [reading(primary, 25), reading(alternate.instanceId, 95)];
       const changesQueue = await Effect.runPromise(Queue.unbounded<readonly ServerProvider[]>());
       const harness = await createHarness({
-        serverSettings: { usageSwitchAccounts: accounts },
+        serverSettings: { usageSwitchAccounts: block === "cap" ? accounts : accounts.slice(1) },
         getProviders: () => providers,
         providerChanges: Stream.fromQueue(changesQueue),
       });
@@ -7303,7 +7435,7 @@ describe("ProviderCommandReactor", () => {
       await waitFor(() => harness.sendTurn.mock.calls.length === 1);
       await harness.drain();
 
-      // Queue a follow-up while the active turn is running, then raise usage to cap before it ends.
+      // The queued message becomes ineligible while the first turn is running.
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.session.set",
@@ -7336,8 +7468,8 @@ describe("ProviderCommandReactor", () => {
           createdAt: new Date().toISOString(),
         }),
       );
-      providers[0] = reading(primary, 95);
-      // Session finishes while both accounts are capped: drain fails with usage_routing.
+      providers[0] =
+        block === "cap" ? reading(primary, 95) : { ...providers[0]!, auth: providers[1]!.auth };
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.session.set",
@@ -7357,7 +7489,7 @@ describe("ProviderCommandReactor", () => {
         (await harness.readModel()).threads.find((t) => t.id === threadId)?.queuedFollowUps,
       ).toHaveLength(1);
 
-      // Fresh usage arrives below cap -> streamChanges retries the blocked queue automatically.
+      // A provider update clears the cap or identifies a distinct login.
       providers[0] = reading(primary, 20);
       await Effect.runPromise(Queue.offer(changesQueue, providers));
       await waitFor(() => harness.sendTurn.mock.calls.length === 2, 3_000);
@@ -7366,6 +7498,10 @@ describe("ProviderCommandReactor", () => {
         threadId,
         input: "Run after cap clears",
       });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect(
+        (await harness.readModel()).threads.find((t) => t.id === threadId)?.queuedFollowUps ?? [],
+      ).toHaveLength(0);
     });
 
     it("retries a child's report for the backup while a move to another computer waits", async () => {

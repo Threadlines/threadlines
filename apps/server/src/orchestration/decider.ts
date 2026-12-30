@@ -6099,7 +6099,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   command.type,
                   undefined,
                   retrySourceProposedPlan,
-                  lastAttempt,
+                  { message: lastUserMessage, lastAttempt, pickedModel },
                 )
               : undefined;
       // A picked account the message still has to reach stays saved.

@@ -100,6 +100,8 @@ import { secretRequestNote } from "@threadlines/shared/secretRequests";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import {
+  blockedBySharedCap,
+  hasConfiguredUsageCaps,
   selectUsageAccount,
   usageExhausted,
   usesPaidFastMode,
@@ -5360,6 +5362,21 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /** An unlisted pick has no binding, but startup may have identified it as a capped login. */
+  const canSendOnManualAccount = Effect.fnUntraced(function* (
+    selection: ModelSelection | undefined,
+  ) {
+    if (!selection || Option.isNone(providerRegistry)) return true;
+    const config = yield* readUsageSwitchConfiguration(serverSettingsService);
+    if ("blocked" in config || !config.accounts.some(hasConfiguredUsageCaps)) return true;
+    const providers = yield* providerRegistry.value.getProviders;
+    return !blockedBySharedCap(selection, {
+      accounts: config.accounts,
+      providers,
+      nowMs: yield* Clock.currentTimeMillis,
+    });
+  });
+
   /** Recheck the prepared account after startup and checkpointing, without rerouting. */
   const canSendOnPreparedAccount = Effect.fnUntraced(function* (
     binding: UsageRoute["binding"],
@@ -6708,19 +6725,22 @@ const make = Effect.gen(function* () {
         // A first message can switch accounts too. Its usage check does not
         // depend on having an earlier conversation for the provider to resume.
         const hasUsageSource = event.payload.usageBinding !== undefined;
-        if (
-          (event.payload.requireSharedHistory || hasUsageSource) &&
-          !(yield* canSendOnPreparedAccount(
-            event.payload.usageBinding,
-            turnRequest.modelSelection,
-            preparedTurn.sendTurnRequest.runtimeMode,
-            movesPicture(
-              thread,
-              { trigger: message.trigger, message },
-              returnWaiting(thread, turnRequest.modelSelection?.instanceId),
-            ),
-          ))
-        ) {
+        const manualPick =
+          roomBackup !== undefined || (origin === "person" && !isRoomThread(thread));
+        const eligible =
+          event.payload.requireSharedHistory || hasUsageSource
+            ? yield* canSendOnPreparedAccount(
+                event.payload.usageBinding,
+                turnRequest.modelSelection,
+                preparedTurn.sendTurnRequest.runtimeMode,
+                movesPicture(
+                  thread,
+                  { trigger: message.trigger, message },
+                  returnWaiting(thread, turnRequest.modelSelection?.instanceId),
+                ),
+              )
+            : !manualPick || (yield* canSendOnManualAccount(turnRequest.modelSelection));
+        if (!eligible) {
           yield* checkpointHandover.dropPreTurn(event.payload.threadId);
           return yield* recoverTurnStartFailure(
             Cause.fail(
