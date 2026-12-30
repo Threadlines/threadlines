@@ -179,13 +179,10 @@ function LimitsPanelAccount({
 }) {
   const { headline, resets } = account;
   const heldResets = resets?.kind === "credits" && resets.heldCount > 0 ? resets : null;
-  // The one thing worth saying about the limit: that it is about to run out,
-  // or when it starts over.
-  const outlook = headline?.warning && headline.forecast ? headline.forecast : null;
   const status = headline
     ? headline.reachedLimit
       ? ["limit reached", headline.resetDetail].filter(Boolean).join(", ")
-      : (outlook ?? headline.resetDetail)
+      : headline.resetDetail
     : null;
   return (
     <div className="flex min-w-0 flex-col gap-1.5" data-testid="usage-plan-limit-row">
@@ -221,9 +218,7 @@ function LimitsPanelAccount({
           <p
             className={cn(
               "text-xs",
-              headline.reachedLimit || outlook
-                ? "text-warning-foreground"
-                : "text-muted-foreground",
+              headline.reachedLimit ? "text-warning-foreground" : "text-muted-foreground",
             )}
           >
             {[headline.label, status].filter(Boolean).join(", ")}
