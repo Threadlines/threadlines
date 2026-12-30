@@ -42,8 +42,8 @@ account reaches its cap or the chat can't switch safely, the retry stops. A Clau
 sent with Fast Mode can't change accounts this way, because Fast Mode spends usage credits.
 
 Retrying the same message again stays on that account and repeats the checks, until you pick
-another one. If you reload before pressing **Retry**, pick the account again. Ordinary sends
-still use the weekly reset order.
+another one. If you reload before pressing **Retry**, it still uses the account you picked.
+Ordinary sends still use the weekly reset order.
 
 ## Reserve part of an allowance
 

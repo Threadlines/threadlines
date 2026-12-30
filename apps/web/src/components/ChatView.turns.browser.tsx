@@ -9,12 +9,14 @@ import {
   OutsideAgentConnectionId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type RetryAccountPick,
   type ServerProviderAccountUsage,
   ThreadId,
   ThreadParticipantId,
   TurnId,
   WS_METHODS,
 } from "@threadlines/contracts";
+import { scopedThreadKey } from "@threadlines/client-runtime";
 import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
 import { formatUserInputReply, unansweredQuestionText } from "@threadlines/shared/questionAnswers";
 import { questionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
@@ -28,6 +30,7 @@ import { useComposerDraftStore } from "../composerDraftStore";
 import { selectThreadByRef, useStore } from "../store";
 import { appendTerminalContextBlockToPrompt } from "../lib/terminalContext";
 import { useRoomRecipientStore } from "../rooms";
+import { RETRY_PICKS_STORAGE_KEY } from "./chat/retryPicks";
 
 import {
   THREAD_ID,
@@ -2628,6 +2631,72 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
           retryAccount: { ...alternate, lastErrorAt: NOW_ISO },
         });
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  /** Opens a chat as a reload does: the box and the pick come back from what was saved. */
+  const mountWithSavedPick = (
+    threadId: ThreadId,
+    pick: RetryAccountPick,
+    ...[overrides, capabilities]: Parameters<typeof mountFailedTurnWithTwoAccounts>
+  ) => {
+    const { instanceId, model } = pick;
+    useComposerDraftStore.getState().setModelSelection(threadRefFor(threadId), {
+      instanceId,
+      model,
+    });
+    localStorage.setItem(
+      RETRY_PICKS_STORAGE_KEY,
+      JSON.stringify({ [scopedThreadKey(threadRefFor(threadId))]: pick }),
+    );
+    return mountFailedTurnWithTwoAccounts({ ...overrides, id: threadId }, capabilities);
+  };
+
+  it("uses the account picked before a reload", async () => {
+    const threadId = ThreadId.make("retry-after-reload");
+    const pick = { ...alternate, lastErrorAt: NOW_ISO };
+    const mounted = await mountWithSavedPick(threadId, pick);
+    try {
+      await page.getByRole("button", { name: "Retry last message" }).click();
+
+      await vi.waitFor(() =>
+        expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+          threadId,
+          retryAccount: pick,
+        }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("goes back to the account an automatic switch left when it was picked before a reload", async () => {
+    const threadId = ThreadId.make("retry-back-after-reload");
+    const message = switchedMessage(MessageId.make("switched"), gpt5On("codex"), alternate);
+    const stopped = turnOf(threadId, "interrupted");
+    const pick = { ...gpt5On("codex"), stoppedMessageId: message.id };
+    const mounted = await mountWithSavedPick(
+      threadId,
+      pick,
+      {
+        ...stopped,
+        modelSelection: alternate,
+        session: { ...stopped.session, providerInstanceId: alternate.instanceId },
+        messages: [message],
+      },
+      takesStoppedPick,
+    );
+    try {
+      await page.getByRole("button", { name: "Retry this message" }).click();
+
+      await vi.waitFor(() =>
+        expect(wsRequests.find((request) => request.type === "thread.turn.retry")).toMatchObject({
+          threadId,
+          retryAccount: pick,
+        }),
+      );
     } finally {
       await mounted.cleanup();
     }
