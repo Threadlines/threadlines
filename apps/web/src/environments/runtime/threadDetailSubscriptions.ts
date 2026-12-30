@@ -47,6 +47,7 @@ import {
   selectThreadExistsByRef,
   useStore,
 } from "~/store";
+import { withDraftSends } from "~/draftSendRecovery";
 import type { SidebarThreadSummary } from "~/types";
 import type { EnvironmentConnection } from "./connection";
 import { restoreSharedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
@@ -357,10 +358,30 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
               activities === thread.activities ? thread : { ...thread, activities },
               entry.environmentId,
             );
+          // This snapshot has the whole transcript. Later events cap the store's window.
+          withDraftSends((m) =>
+            m.reconcileDraftSends(
+              scopeThreadRef(entry.environmentId, entry.threadId),
+              thread,
+              refresh,
+            ),
+          );
           entry.resumeInput.fromSequenceExclusive = item.snapshot.snapshotSequence;
           entry.hydrated = true;
         } else {
-          host.applyThreadDetailEvent(item.event, entry.environmentId);
+          const event = item.event;
+          host.applyThreadDetailEvent(event, entry.environmentId);
+          const sent =
+            event.type === "thread.follow-up-queued"
+              ? event.payload.followUp.messageId
+              : event.type === "thread.follow-up-accepted" ||
+                  (event.type === "thread.message-sent" && event.payload.role === "user")
+                ? event.payload.messageId
+                : null;
+          if (sent)
+            withDraftSends((m) =>
+              m.reconcileDraftSends(scopeThreadRef(entry.environmentId, entry.threadId), sent),
+            );
           entry.resumeInput.fromSequenceExclusive = Math.max(
             entry.resumeInput.fromSequenceExclusive ?? 0,
             item.event.sequence,

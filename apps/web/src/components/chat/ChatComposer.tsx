@@ -2707,8 +2707,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Sync refs back to parent
   // ------------------------------------------------------------------
   useEffect(() => {
+    const typed = promptRef.current;
     promptRef.current = prompt;
-    setComposerCursor((existing) => clampCollapsedComposerCursor(prompt, existing));
+    // An interrupted message goes back in ahead of what is being typed.
+    const added =
+      typed && prompt.endsWith(`\n\n${typed}`)
+        ? collapseExpandedComposerCursor(prompt, prompt.length - typed.length)
+        : 0;
+    setComposerCursor((existing) => clampCollapsedComposerCursor(prompt, existing + added));
   }, [prompt, promptRef]);
 
   useEffect(() => {

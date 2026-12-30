@@ -5,8 +5,10 @@
  * user left its thread).
  */
 import {
+  DraftId,
   type ComposerAttachment,
   type ComposerThreadTarget,
+  collectDraftAttachmentBlobKeys,
   ensureDraftAttachmentsHydrated,
   type PersistedComposerAttachment,
   type PersistedDrawingContextDraft,
@@ -191,8 +193,13 @@ export async function saveComposerDraftAttachments(
       }
     }
 
-    if (inFlightByTarget.get(key) !== entry) {
-      cleanupUnreferencedWrittenBlobs(target, newlyWrittenBlobIds);
+    // Send can move this exact list into a pending draft while the write runs.
+    const moved = Object.entries(useComposerDraftStore.getState().draftsByThreadKey).find(
+      ([, item]) => item.send && item.attachments === attachments,
+    );
+    if (moved) target = DraftId.make(moved[0]);
+    else if (inFlightByTarget.get(key) !== entry) {
+      deleteUnusedBlobs(newlyWrittenBlobIds.map(draftAttachmentBlobKey));
       return "stale";
     }
     const now = useComposerDraftStore.getState().getComposerDraft(target);
@@ -204,7 +211,7 @@ export async function saveComposerDraftAttachments(
       attachmentIdListKey(now.persistedAttachments) !==
         attachmentIdListKey(draft.persistedAttachments)
     ) {
-      cleanupUnreferencedWrittenBlobs(target, newlyWrittenBlobIds);
+      deleteUnusedBlobs(newlyWrittenBlobIds.map(draftAttachmentBlobKey));
       return "stale";
     }
 
@@ -249,22 +256,12 @@ export async function saveComposerDraftAttachments(
   return entry.promise;
 }
 
-function cleanupUnreferencedWrittenBlobs(
-  target: ComposerThreadTarget,
-  newlyWrittenBlobIds: ReadonlyArray<string>,
-): void {
-  if (newlyWrittenBlobIds.length === 0) return;
-  const now = useComposerDraftStore.getState().getComposerDraft(target);
-  const liveIds = new Set<string>([
-    ...(now?.attachments.map((attachment) => attachment.id) ?? []),
-    ...(now?.persistedAttachments.map((attachment) => attachment.id) ?? []),
-  ]);
-  const droppedKeys = newlyWrittenBlobIds
-    .filter((id) => !liveIds.has(id))
-    .map(draftAttachmentBlobKey);
-  if (droppedKeys.length > 0) {
-    void deleteAttachmentBlobs(droppedKeys);
-  }
+/** An older save can finish after Send moved some of its files to a pending draft. */
+function deleteUnusedBlobs(keys: ReadonlyArray<string>): void {
+  const drafts = Object.values(useComposerDraftStore.getState().draftsByThreadKey);
+  const used = new Set(drafts.flatMap(collectDraftAttachmentBlobKeys));
+  const unused = keys.filter((key) => !used.has(key));
+  if (unused.length > 0) void deleteAttachmentBlobs(unused);
 }
 
 const inFlightDrawingsByTarget = new Map<
@@ -337,24 +334,6 @@ function persistedDrawingsEqual(
     }
   }
   return true;
-}
-
-function cleanupUnreferencedWrittenDrawingBlobs(
-  target: ComposerThreadTarget,
-  newlyWrittenBlobIds: ReadonlyArray<string>,
-): void {
-  if (newlyWrittenBlobIds.length === 0) return;
-  const now = useComposerDraftStore.getState().getComposerDraft(target);
-  const liveIds = new Set<string>([
-    ...(now?.drawingContexts.map((drawing) => drawing.id) ?? []),
-    ...(now?.persistedDrawingContexts.map((drawing) => drawing.id) ?? []),
-  ]);
-  const droppedKeys = newlyWrittenBlobIds
-    .filter((id) => !liveIds.has(id))
-    .map(drawingAttachmentBlobKey);
-  if (droppedKeys.length > 0) {
-    void deleteAttachmentBlobs(droppedKeys);
-  }
 }
 
 /**
@@ -432,8 +411,13 @@ export async function saveComposerDraftDrawings(
       }
     }
 
-    if (inFlightDrawingsByTarget.get(key) !== entry) {
-      cleanupUnreferencedWrittenDrawingBlobs(target, newlyWrittenBlobIds);
+    // Send can move this exact list into a pending draft while the write runs.
+    const moved = Object.entries(useComposerDraftStore.getState().draftsByThreadKey).find(
+      ([, item]) => item.send && item.drawingContexts === currentDrawings,
+    );
+    if (moved) target = DraftId.make(moved[0]);
+    else if (inFlightDrawingsByTarget.get(key) !== entry) {
+      deleteUnusedBlobs(newlyWrittenBlobIds.map(drawingAttachmentBlobKey));
       return "stale";
     }
     const now = useComposerDraftStore.getState().getComposerDraft(target);
@@ -443,7 +427,7 @@ export async function saveComposerDraftDrawings(
       attachmentIdListKey(now.persistedDrawingContexts) !==
         attachmentIdListKey(draft.persistedDrawingContexts)
     ) {
-      cleanupUnreferencedWrittenDrawingBlobs(target, newlyWrittenBlobIds);
+      deleteUnusedBlobs(newlyWrittenBlobIds.map(drawingAttachmentBlobKey));
       return "stale";
     }
 

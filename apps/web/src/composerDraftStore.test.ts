@@ -72,9 +72,9 @@ vi.mock("./lib/gitStatusState", () => ({
   }),
 }));
 
+import { clearComposerContent, finalizePromotedDraftThreadByRef } from "./composerDraftContent";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
-  finalizePromotedDraftThreadByRef,
   markPromotedDraftThread,
   markPromotedDraftThreadByRef,
   useComposerDraftStore,
@@ -335,7 +335,7 @@ describe("composerDraftStore clearComposerContent", () => {
     });
     useComposerDraftStore.getState().addAttachment(threadRef, first);
 
-    useComposerDraftStore.getState().clearComposerContent(threadRef);
+    clearComposerContent(threadRef);
 
     const draft = draftFor(threadId, TEST_ENVIRONMENT_ID);
     expect(draft).toBeUndefined();
@@ -357,7 +357,7 @@ describe("composerDraftStore clearComposerContent", () => {
       },
     ]);
 
-    useComposerDraftStore.getState().clearComposerContent(threadRef);
+    clearComposerContent(threadRef);
 
     expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toBeUndefined();
   });
@@ -504,7 +504,7 @@ describe("composerDraftStore pasted text", () => {
     expect(pastedTexts()).toEqual([comment]);
 
     // The next message starts with nothing of anybody else's in it.
-    store.clearComposerContent(threadRef);
+    clearComposerContent(threadRef);
     store.setPrompt(threadRef, "Thanks");
     expect(pastedTexts()).toBeUndefined();
   });
@@ -1297,6 +1297,9 @@ describe("composerDraftStore project draft thread mapping", () => {
     expect(useComposerDraftStore.getState().getDraftThreadByProjectRef(projectRef)).toBeNull();
     expect(useComposerDraftStore.getState().getDraftThread(draftId)).toBeNull();
     expect(draftByKey(draftId)).toBeUndefined();
+    expect(store.getComposerDraft(scopeThreadRef(TEST_ENVIRONMENT_ID, threadId))?.prompt).toBe(
+      "promote me",
+    );
   });
 
   it("resets envMode to local when clearing a concrete worktree path back to local", () => {

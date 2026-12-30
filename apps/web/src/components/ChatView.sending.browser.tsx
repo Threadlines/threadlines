@@ -21,8 +21,11 @@ import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { clearComposerContent } from "../composerDraftContent";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { applySettingsUpdated } from "../rpc/serverState";
+import { TransportRequestLostError } from "../rpc/transportError";
 import { useRoomRecipientStore } from "../rooms";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { nextFrames } from "../lib/frameProbe.browser-harness";
@@ -3043,6 +3046,237 @@ describe("ChatView (full app): first sends and worktree setup", () => {
         pastedRanges: [{ start: 0, end: command.length }],
       });
     } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each(["type", "change chats"])(
+    "sends while a file is saving even if I immediately %s",
+    async (action) => {
+      const other = "another-chat" as ThreadId;
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: addThreadToSnapshot(
+          createSnapshotForTargetUser({
+            targetMessageId: "msg-saving" as MessageId,
+            targetText: "initial",
+          }),
+          other,
+        ),
+      });
+      const file = new File(["png"], "policy.png", { type: "image/png" });
+      let completeSave!: (buffer: ArrayBuffer) => void;
+      const saving = new Promise<ArrayBuffer>((resolve) => {
+        completeSave = resolve;
+      });
+      vi.spyOn(file, "arrayBuffer").mockReturnValue(saving);
+      try {
+        const store = useComposerDraftStore.getState();
+        store.setPrompt(THREAD_REF, "Ship it");
+        store.addAttachments(THREAD_REF, [
+          {
+            type: "image",
+            id: "saving",
+            file,
+            name: file.name,
+            mimeType: file.type,
+            sizeBytes: file.size,
+            previewUrl: "data:image/png;base64,iVBORw0KGgo=",
+          },
+        ]);
+        await waitForComposerText("Ship it");
+        await vi.waitFor(() => expect(file.arrayBuffer).toHaveBeenCalled());
+        (await waitForSendButton()).click();
+        if (action === "type") store.setPrompt(THREAD_REF, "Next idea");
+        else
+          await mounted.router.navigate({
+            to: "/$environmentId/$threadId",
+            params: { environmentId: LOCAL_ENVIRONMENT_ID, threadId: other },
+          });
+        await vi.waitFor(() => {
+          expect(
+            wsRequests.filter((request) => request.type === "thread.turn.start"),
+          ).toMatchObject([
+            {
+              threadId: THREAD_ID,
+              message: { text: "Ship it", attachments: [{ name: file.name }] },
+            },
+          ]);
+        });
+        expect(store.getComposerDraft(THREAD_REF)?.prompt ?? "").toBe(
+          action === "type" ? "Next idea" : "",
+        );
+      } finally {
+        completeSave(new ArrayBuffer(file.size));
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it.each(["idle", "working"])(
+    "moves a message lost while I type the next one from the chat to the box (agent %s)",
+    async (agent) => {
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "msg-lost" as MessageId,
+          targetText: "initial",
+          ...(agent === "working"
+            ? { sessionStatus: "running", sessionActiveTurnId: "turn-lost" as TurnId }
+            : {}),
+        }),
+      });
+      const type = agent === "working" ? "thread.follow-up.submit" : "thread.turn.start";
+      const { orchestration } = getPrimaryEnvironmentConnection().client;
+      const dispatch = orchestration.dispatchCommand;
+      let lose!: () => void;
+      const lost = new Promise<void>((resolve) => {
+        lose = resolve;
+      });
+      const sends = vi
+        .spyOn(orchestration, "dispatchCommand")
+        .mockImplementation(async (command) => {
+          if (command.type !== type) return dispatch(command);
+          await lost;
+          throw new TransportRequestLostError();
+        });
+      const prompt = () => useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.prompt;
+      const inChat = () => document.body.textContent?.split("Lost message").length ?? 0;
+      try {
+        useComposerDraftStore.getState().setPrompt(THREAD_REF, "Lost message");
+        await waitForComposerText("Lost message");
+        if (agent === "working")
+          await page.getByLabelText("Steer active turn").click({ timeout: 5_000 });
+        else (await waitForSendButton()).click();
+        await vi.waitFor(() =>
+          expect(sends).toHaveBeenCalledWith(expect.objectContaining({ type })),
+        );
+        await userEvent.click(page.getByTestId("composer-editor").element());
+        await userEvent.keyboard("Next");
+        await vi.waitFor(() => expect(prompt()).toBe("Next"));
+        expect(inChat()).toBe(2);
+        lose();
+        await vi.waitFor(() => expect(prompt()).toBe("Lost message\n\nNext"), { timeout: 8_000 });
+        await waitForLayout();
+        // Typing carries on where it was, and only the box has the lost message.
+        await userEvent.keyboard(" idea");
+        await vi.waitFor(() => expect(prompt()).toBe("Lost message\n\nNext idea"));
+        expect(inChat()).toBe(2);
+      } finally {
+        lose();
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "sends a recovered message as a new one only if the agent never got it (%s)",
+    async (failed) => {
+      const lost = {
+        threadKey: THREAD_KEY,
+        commandId: CommandId.make("lost-steer-command"),
+        messageId: "lost-steer" as MessageId,
+      };
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Check the totals");
+      clearComposerContent(THREAD_REF, lost);
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: "msg-before-steer" as MessageId,
+        targetText: "initial",
+      });
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: {
+          ...snapshot,
+          threads: snapshot.threads.map((thread) => ({
+            ...thread,
+            activities: failed
+              ? [
+                  {
+                    id: EventId.make("steer-failed"),
+                    tone: "error" as const,
+                    kind: "provider.follow-up.failed",
+                    summary: "Follow-up send failed",
+                    payload: { detail: "The agent stopped.", requestId: lost.messageId },
+                    turnId: null,
+                    createdAt: NOW_ISO,
+                  },
+                ]
+              : [],
+          })),
+        },
+      });
+      try {
+        await waitForComposerText("Check the totals");
+        (await waitForSendButton()).click();
+        const sent = () => wsRequests.filter((request) => request.type === "thread.turn.start");
+        await vi.waitFor(() => expect(sent()).toHaveLength(1));
+        // The server delivers nothing for a command it already has a receipt for.
+        const ids = failed
+          ? {
+              commandId: expect.not.stringMatching(lost.commandId),
+              message: { messageId: expect.not.stringMatching(lost.messageId) },
+            }
+          : { commandId: lost.commandId, message: { messageId: lost.messageId } };
+        expect(sent()[0]).toMatchObject(ids);
+        expect(sent()[0]).toMatchObject({ message: { text: "Check the totals" } });
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("still shows the picture of a message whose Retry is lost while I type", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-retry-lost" as MessageId,
+        targetText: "initial",
+      }),
+    });
+    const { orchestration } = getPrimaryEnvironmentConnection().client;
+    const dispatch = orchestration.dispatchCommand;
+    const losing: Array<() => void> = [];
+    vi.spyOn(orchestration, "dispatchCommand").mockImplementation(async (command) => {
+      if (command.type !== "thread.turn.start") return dispatch(command);
+      await new Promise<void>((resolve) => losing.push(resolve));
+      throw new TransportRequestLostError();
+    });
+    const draft = () => useComposerDraftStore.getState().getComposerDraft(THREAD_REF);
+    const png = Uint8Array.from(atob("iVBORw0KGgo="), (char) => char.charCodeAt(0));
+    const file = new File([png], "policy.png", { type: "image/png" });
+    try {
+      const store = useComposerDraftStore.getState();
+      store.setPrompt(THREAD_REF, "Look at this");
+      store.addAttachments(THREAD_REF, [
+        {
+          type: "image",
+          id: "retry-picture",
+          file,
+          name: file.name,
+          mimeType: file.type,
+          sizeBytes: file.size,
+          previewUrl: URL.createObjectURL(file),
+        },
+      ]);
+      await waitForComposerText("Look at this");
+      (await waitForSendButton()).click();
+      await vi.waitFor(() => expect(losing).toHaveLength(1));
+      losing[0]!();
+      await vi.waitFor(() => expect(draft()?.prompt).toBe("Look at this"));
+      // The notice has its own Retry, beside the one in the chat.
+      await page.getByRole("button", { name: "Retry" }).last().click({ timeout: 5_000 });
+      await vi.waitFor(() => expect(losing).toHaveLength(2));
+      store.setPrompt(THREAD_REF, "Next");
+      losing[1]!();
+      await vi.waitFor(() => expect(draft()?.prompt).toBe("Look at this\n\nNext"), {
+        timeout: 8_000,
+      });
+      await vi.waitFor(() => expect(draft()?.attachments).toHaveLength(1));
+      const [picture] = draft()!.attachments;
+      const shown = picture?.type === "image" ? await fetch(picture.previewUrl) : null;
+      expect((await shown?.blob())?.size).toBe(file.size);
+    } finally {
+      for (const lose of losing) lose();
       await mounted.cleanup();
     }
   });

@@ -1,8 +1,10 @@
 import { QueryClient } from "@tanstack/react-query";
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import {
+  CommandId,
   EnvironmentId,
   EventId,
+  MessageId,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -327,6 +329,7 @@ describe("retainThreadDetailSubscription", () => {
   afterEach(async () => {
     const { resetEnvironmentServiceForTests } = await import("./service");
     await resetEnvironmentServiceForTests();
+    vi.doUnmock("~/draftSend");
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -515,6 +518,125 @@ describe("retainThreadDetailSubscription", () => {
     release();
     stop();
     await resetEnvironmentServiceForTests();
+  });
+
+  async function openThreadWithPendingSend() {
+    const { retainThreadDetailSubscription, startEnvironmentConnectionService } =
+      await import("./service");
+    const { clearComposerContent } = await import("~/composerDraftContent");
+    const { useComposerDraftStore } = await import("~/composerDraftStore");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    const ref = scopeThreadRef(EnvironmentId.make("env-1"), ThreadId.make("pending"));
+    const send = {
+      threadKey: scopedThreadKey(ref),
+      commandId: CommandId.make("command"),
+      messageId: MessageId.make("message"),
+    };
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(ref, "Check the charts");
+    clearComposerContent(ref, send);
+    const release = retainThreadDetailSubscription(ref.environmentId, ref.threadId);
+    return {
+      ref,
+      send,
+      store,
+      close: () => {
+        release();
+        stop();
+      },
+    };
+  }
+
+  it("retries recovery on the next snapshot if the chunk failed to load", async () => {
+    const { ref, store, close } = await openThreadWithPendingSend();
+    vi.doMock("~/draftSend", () => {
+      throw new Error("Offline");
+    });
+    deliverThreadSnapshot(ref.threadId);
+    await vi.dynamicImportSettled();
+    expect(store.getComposerDraft(ref)).toBeNull();
+
+    vi.doUnmock("~/draftSend");
+    deliverThreadSnapshot(ref.threadId);
+    await vi.dynamicImportSettled();
+    expect(store.getComposerDraft(ref)?.prompt).toBe("Check the charts");
+    close();
+  });
+
+  it("applies a snapshot before a late steer acceptance while recovery loads", async () => {
+    const { ref, send, store, close } = await openThreadWithPendingSend();
+    const { useComposerDraftStore } = await import("~/composerDraftStore");
+    let finishLoading!: () => void;
+    const loading = new Promise<void>((resolve) => {
+      finishLoading = resolve;
+    });
+    vi.doMock("~/draftSend", async (load) => {
+      await loading;
+      return load();
+    });
+    const prompts: Array<string | undefined> = [];
+    const stop = useComposerDraftStore.subscribe(() => {
+      prompts.push(store.getComposerDraft(ref)?.prompt);
+    });
+    deliverThreadSnapshot(ref.threadId);
+    const [, listener] = mockSubscribeThread.mock.calls[0]!;
+    const createdAt = "2026-04-01T00:00:00.000Z";
+    listener({
+      kind: "event",
+      event: {
+        sequence: 43,
+        eventId: EventId.make("accepted"),
+        aggregateKind: "thread",
+        aggregateId: ref.threadId,
+        occurredAt: createdAt,
+        commandId: send.commandId,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "thread.follow-up-accepted",
+        payload: {
+          threadId: ref.threadId,
+          turnId: TurnId.make("turn"),
+          messageId: send.messageId,
+          role: "user",
+          text: "Check the charts",
+          createdAt,
+        },
+      },
+    });
+    expect(prompts).toEqual([]);
+    finishLoading();
+    await vi.dynamicImportSettled();
+    expect(prompts).toEqual(["Check the charts", undefined]);
+    expect(store.getComposerDraft(ref)).toBeNull();
+    stop();
+    close();
+  });
+
+  it("refreshes a tab opened mid-send when the sending tab closes", async () => {
+    const { ref, store, close } = await openThreadWithPendingSend();
+    let unlock!: () => void;
+    const held = new Promise<void>((resolve) => {
+      unlock = resolve;
+    });
+    const request = vi
+      .fn()
+      .mockImplementationOnce(async (_id, _options, callback) => callback(null))
+      .mockImplementationOnce((_id, callback) => held.then(callback))
+      .mockImplementationOnce(async (_id, _options, callback) => callback({}));
+    vi.stubGlobal("navigator", { locks: { request } });
+    deliverThreadSnapshot(ref.threadId);
+    expect(store.getComposerDraft(ref)).toBeNull();
+    expect(subscribedThreadIds()).toEqual([ref.threadId]);
+    await vi.dynamicImportSettled();
+    unlock();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(subscribedThreadIds()).toEqual([ref.threadId, ref.threadId]);
+    expect(store.getComposerDraft(ref)).toBeNull();
+    deliverThreadSnapshot(ref.threadId);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.getComposerDraft(ref)?.prompt).toBe("Check the charts");
+    close();
   });
 
   it("asks for a fresh snapshot after a revert, which can refill the activity window", async () => {

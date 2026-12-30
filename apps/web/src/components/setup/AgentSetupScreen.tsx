@@ -37,6 +37,7 @@ import {
 import { APP_BASE_NAME } from "../../branding";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
+import { clearComposerContent } from "../../composerDraftContent";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { useNavigateBackWithinApp } from "../../hooks/useNavigateBackWithinApp";
 import { scopeGeneralChatsProjectRef } from "../../lib/generalChats";
@@ -276,7 +277,6 @@ export function AgentSetupScreen() {
     (state) => state.getComposerDraft(FIRST_MESSAGE_DRAFT_ID)?.prompt ?? "",
   );
   const setPrompt = useComposerDraftStore((state) => state.setPrompt);
-  const clearComposerContent = useComposerDraftStore((state) => state.clearComposerContent);
   const [pickedSelection, setPickedSelection] = useState<ModelSelection | null>(null);
   const [pickedRuntimeMode, setPickedRuntimeMode] = useState<RuntimeMode | null>(null);
   const [starting, setStarting] = useState<FirstMessage | null>(null);

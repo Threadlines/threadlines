@@ -44,6 +44,7 @@ import {
   resetServerStateForTests,
   setServerConfigSnapshot,
 } from "../../rpc/serverState";
+import { clearComposerContent } from "../../composerDraftContent";
 import {
   composerDraftActiveModelSelection,
   DraftId,
@@ -218,7 +219,7 @@ describe("AgentSetupScreen", () => {
       stickyModelSelectionByProvider: {},
       stickyActiveProvider: null,
     });
-    useComposerDraftStore.getState().clearComposerContent(DraftId.make("setup-first-message"));
+    clearComposerContent(DraftId.make("setup-first-message"));
     resetServerStateForTests();
     __resetEnvironmentApiOverridesForTests();
     resetAppAtomRegistryForTests();
