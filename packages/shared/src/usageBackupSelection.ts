@@ -16,6 +16,7 @@ import {
   selectUsageAccount,
   sharesUsageHistory,
 } from "./usageAccountSelection.ts";
+import { providerNotReady } from "./providerAuth.ts";
 import { hasPerUseBilling } from "./usageLimits.ts";
 
 /** The user's lists and the latest reading of every login, as routing holds them. */
@@ -130,6 +131,22 @@ export function billedPerUse(provider: ServerProvider): boolean {
 /** A Meta account that may lack a subscription, and so be billed per use: Muse can't always say. */
 export function planUnknown({ driver, auth }: ServerProvider): boolean {
   return driver === "muse" && auth.type === "metaAccount" && auth.subscriptionActive === undefined;
+}
+
+/** Whether another signed-in login could take over from `current`, once the user lists them. */
+export function hasOtherSwitchLogin(
+  providers: readonly ServerProvider[],
+  current: ProviderInstanceId,
+): boolean {
+  const twins = usedLogins({ providers, current });
+  return providers.some(
+    (provider) =>
+      provider.instanceId !== current &&
+      !twins.includes(provider.instanceId) &&
+      provider.auth.status === "authenticated" &&
+      providerNotReady(provider) === null &&
+      !billedPerUse(provider),
+  );
 }
 
 /** Whether the provider charges for each use of this model, or may, such as a paid OpenCode Zen one. */

@@ -5,12 +5,14 @@
  */
 import type { OrchestrationUsageLimitWindow, ScopedThreadRef } from "@threadlines/contracts";
 import { isProviderPlanGateMessage } from "@threadlines/shared/providerPlan";
+import { Link } from "@tanstack/react-router";
 import { ChevronDownIcon, ExternalLinkIcon, RefreshCwIcon, RotateCcwIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { useRelativeTimeTick } from "~/hooks/useRelativeTimeTick";
 import { openExternalUrl } from "../../lib/externalLinks";
 import { LinkifiedText } from "../../lib/linkifiedText";
+import { placeArrivalHash } from "../../placeArrival";
 import type { ProviderAuthReconnectPrompt } from "../ChatView.logic";
 import { formatProviderRateLimitResetCreditTooltip } from "../ProviderRateLimitResetCredit";
 import { Button } from "../ui/button";
@@ -51,6 +53,8 @@ export interface UsageLimitNoticeState {
   readonly switchingOnLimit?: boolean;
   /** Another account had room at the stop: the switch to it waits for the thread's background work. */
   readonly switchAfterWork?: boolean;
+  /** A missing setting this app can show for the account that hit the limit. */
+  readonly switchSetup: "off" | "unlisted" | null;
   /** Whether the switch is offered: the reset time is known. */
   readonly canContinue: boolean;
   readonly isSaving: boolean;
@@ -424,13 +428,27 @@ function buildUsageLimitNotice({
         waiting ? undefined : (
           <LinkifiedText text={error} threadRef={threadRef} />
         )
-      ) : waiting ? (
-        <>
-          {agentLabel}'s {limitLabel} resets <ResetMoment iso={resetsAt} />.
-        </>
       ) : (
         <>
-          Resets <ResetMoment iso={resetsAt} />.
+          {waiting ? `${agentLabel}'s ${limitLabel} resets` : "Resets"}{" "}
+          <ResetMoment iso={resetsAt} />.
+          {usageLimit.switchSetup ? (
+            // The dock truncates a long line. Keep the link reachable on a phone.
+            <span className="block whitespace-normal">
+              {usageLimit.switchSetup === "off"
+                ? "Automatic account switching is off."
+                : "This account isn't listed for automatic switching."}{" "}
+              <Link
+                to="/settings/threads"
+                hash={placeArrivalHash("threads.usageSwitchAccounts", 0)}
+                hashScrollIntoView={false}
+                aria-label="Account switching settings"
+                className="rounded-sm text-primary-readable underline underline-offset-2 focus-ring"
+              >
+                Settings
+              </Link>
+            </span>
+          ) : null}
         </>
       ),
     actions: (

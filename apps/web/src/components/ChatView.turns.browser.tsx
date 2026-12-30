@@ -2904,6 +2904,92 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  /** A known reset keeps Continue at reset available alongside the settings link. */
+  function mountSwitchingNotice(configureFixture: (next: TestFixture) => void) {
+    return mountHandoffChat(
+      null,
+      {
+        status: "error",
+        lastError: "You've hit your weekly limit",
+        lastErrorAt: NOW_ISO,
+        lastErrorUsageLimit: { window: "weekly", resetsAt: isoAt(3_600) },
+      },
+      { configureFixture },
+    );
+  }
+
+  /** Leave the same-provider list empty to isolate the backup list's effect. */
+  function withBackupsOnly(...usageSwitchBackups: ModelSelection[]) {
+    return (next: TestFixture) => {
+      withoutSwitching(next);
+      next.serverConfig = {
+        ...next.serverConfig,
+        settings: { ...next.serverConfig.settings, usageSwitchBackups },
+      };
+    };
+  }
+
+  const switchingSettingsLink = () =>
+    page.getByRole("link", { name: "Account switching settings" });
+
+  it("links the usage limit notice to account switching settings when both lists are empty", async () => {
+    const mounted = await mountSwitchingNotice(withoutSwitching);
+    try {
+      await expect.element(page.getByText(/Automatic account switching is off\./)).toBeVisible();
+      await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+
+      await switchingSettingsLink().click();
+
+      await expect.element(page.getByRole("button", { name: "Choose accounts" })).toBeVisible();
+      expect(mounted.router.state.location.hash).toContain("place=threads.usageSwitchAccounts");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("explains in the usage limit notice when neither list includes this account", async () => {
+    const mounted = await mountSwitchingNotice(withBackupsOnly(pickedClaude));
+    try {
+      await expect
+        .element(page.getByText(/This account isn't listed for automatic switching\./))
+        .toBeVisible();
+      await expect.element(switchingSettingsLink()).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  /** The only account there is, so nothing in Settings could switch it. */
+  function withOneAccount(next: TestFixture) {
+    withoutSwitching(next);
+    next.serverConfig = {
+      ...next.serverConfig,
+      providers: next.serverConfig.providers.slice(0, 1),
+    };
+  }
+
+  // Either list can allow a switch, even when the other list is empty.
+  it.each([
+    { when: "no other account is signed in", configure: withOneAccount },
+    { when: "this account is on the accounts list", configure: withHandoffAccounts },
+    {
+      when: "this account is only a backup",
+      configure: withBackupsOnly(
+        createModelSelection(ProviderInstanceId.make("codex"), "gpt-5"),
+        pickedClaude,
+      ),
+    },
+  ])("omits setup from the usage limit notice when $when", async ({ configure }) => {
+    const mounted = await mountSwitchingNotice(configure);
+    try {
+      await waitForServerConfigToApply();
+      await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+      await expect.element(switchingSettingsLink()).not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   function emitContinueAtReset(continueAtReset: { resetsAt: string; at: string } | null) {
     rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
       kind: "event",
@@ -2982,6 +3068,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       const manual = page.getByRole("button", { name: /Use .*Team/ });
       const wait = page.getByRole("switch", { name: "Continue at reset" });
       await expect.element(cancel).toBeVisible();
+      await expect.element(switchingSettingsLink()).not.toBeInTheDocument();
       await expect.element(manual).not.toBeInTheDocument();
       await expect.element(wait).not.toBeInTheDocument();
       await cancel.click();
@@ -3344,6 +3431,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       const switchAccount = page.getByRole("button", { name: /Use .*Team/ });
       await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
       await expect.element(page.getByText("GPT-5 2 weekly limit.")).toBeVisible();
+      await expect.element(switchingSettingsLink()).not.toBeInTheDocument();
       await expect.element(switchAccount).toBeVisible();
       await switchAccount.click();
 
