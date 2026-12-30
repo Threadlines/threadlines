@@ -8,6 +8,9 @@ import * as Effect from "effect/Effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { ServerAuth } from "../auth/Services/ServerAuth.ts";
+import { requestRemoteAddress } from "../auth/utils.ts";
+import { ServerConfig } from "../config.ts";
+import { allowRefusal, mayAllowRequests } from "./approvalClient.ts";
 import { normalizeDispatchCommand, toDispatchCommandError } from "./Normalizer.ts";
 import {
   messageSentFromSession,
@@ -98,11 +101,22 @@ export const orchestrationDispatchRouteLayer = HttpRouter.add(
         { status: 403 },
       );
     }
+    const config = yield* ServerConfig;
+    // The socket's own address: a page's scripts can write a proxy's header here.
+    const connectedFrom = requestRemoteAddress(yield* HttpServerRequest.HttpServerRequest);
+    const mayAllow = mayAllowRequests({ ...session, connectedFrom }, config.mode);
+    if (!mayAllow) {
+      const refusal = yield* allowRefusal(command, yield* ProjectionSnapshotQuery);
+      if (refusal !== undefined) {
+        return HttpServerResponse.jsonUnsafe({ error: refusal }, { status: 403 });
+      }
+    }
     const normalized = yield* normalizeDispatchCommand(command);
     const normalizedCommand = writesUserMessage(normalized)
       ? withMessageSentFrom(
           normalized,
           messageSentFromSession(session, sessionDevicePlace(session)),
+          mayAllow,
         )
       : normalized;
     // No ThreadBootstrap here: the app's first sends go over the WebSocket, and

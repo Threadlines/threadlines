@@ -8,7 +8,7 @@ import { ServerSecretStoreLive } from "./ServerSecretStore.ts";
 import { SessionCredentialServiceLive } from "./SessionCredentialService.ts";
 import { BootstrapCredentialService } from "../Services/BootstrapCredentialService.ts";
 import { SessionCredentialService } from "../Services/SessionCredentialService.ts";
-import { PAIRING_SESSION_SUBJECTS } from "../utils.ts";
+import { RESERVED_SESSION_SUBJECTS } from "../utils.ts";
 import { layerConfig as SqlitePersistenceLayerLive } from "../../persistence/Layers/Sqlite.ts";
 import {
   AuthControlPlane,
@@ -102,10 +102,10 @@ export const makeAuthControlPlane = Effect.gen(function* () {
       .pipe(Effect.mapError(toAuthControlPlaneError("Failed to revoke pairing link.")));
 
   const issueSession: AuthControlPlaneShape["issueSession"] = (input) =>
-    input?.subject !== undefined && PAIRING_SESSION_SUBJECTS.has(input.subject)
+    input?.subject !== undefined && RESERVED_SESSION_SUBJECTS.has(input.subject)
       ? Effect.fail(
           new AuthControlPlaneError({
-            message: `The subject "${input.subject}" is kept for sessions made from a pairing code.`,
+            message: `The subject "${input.subject}" is kept for sessions Threadlines makes when a device signs in.`,
           }),
         )
       : sessions

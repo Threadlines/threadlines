@@ -6935,11 +6935,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const scheduledQueued = queued.scheduledTaskId !== undefined;
       // A card reply carries no choice of access or interaction mode.
       const useThreadModes = agentQueued || isQuestionAnswerMessageId(queued.messageId);
+      // Nor may one from an app that can't raise access itself (mayAllowRequests).
+      const mayRaiseAccess = !scheduledQueued && queued.sentFrom?.mayRaiseAccess !== false;
       const runtimeMode = useThreadModes
         ? targetThread.runtimeMode
-        : scheduledQueued
-          ? saferRuntimeMode(queued.runtimeMode, targetThread.runtimeMode)
-          : queued.runtimeMode;
+        : mayRaiseAccess
+          ? queued.runtimeMode
+          : saferRuntimeMode(queued.runtimeMode, targetThread.runtimeMode);
       const interactionMode =
         useThreadModes || scheduledQueued ? targetThread.interactionMode : queued.interactionMode;
       // The agent it was queued for, while it is still in the thread;

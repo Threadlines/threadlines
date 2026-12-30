@@ -39,11 +39,11 @@ export function isTrustedComputerApprovalClient(
   ownAddresses: () => ReadonlySet<string> = thisComputerAddresses,
 ): boolean {
   if (session.role === "peer") return false;
+  if (session.client.deviceType === "bot") return false;
   if (session.subject === DESKTOP_BOOTSTRAP_SUBJECT) return true;
   if (session.subject === RELAY_DEVICE_SESSION_SUBJECT) {
     return session.client.deviceType === "mobile" || session.client.deviceType === "tablet";
   }
-  if (session.client.deviceType === "bot") return false;
   return sessionDevicePlace(session, ownAddresses) === "elsewhere";
 }
 

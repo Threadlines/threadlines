@@ -98,6 +98,7 @@ import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { formatForkSourceExcerpt, truncate } from "@threadlines/shared/String";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
+import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { Debouncer } from "@tanstack/react-pacer";
 import { useQueryClient } from "@tanstack/react-query";
 import * as Option from "effect/Option";
@@ -119,6 +120,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useGitStatus } from "~/lib/gitStatusState";
 import { shouldShowCheckoutPicker } from "~/lib/checkoutRecovery";
 import { useCheckoutRecovery } from "../hooks/useCheckoutRecovery";
+import { useMayAllowRequests } from "../hooks/useMayAllowRequests";
 import { fetchNewWorktreeBaseBranch, useHasNoCommits } from "../hooks/useNewWorktreeBaseBranch";
 import { buildCheckoutMissingNotice } from "./chat/checkoutMissingNotice";
 import { openAddProject } from "./addProject/addProjectStore";
@@ -1706,8 +1708,15 @@ export default function ChatView(props: ChatViewProps) {
     activeThread?.environmentId,
     activeThread?.scheduledRun,
   );
-  const runtimeMode =
+  const pickedRuntimeMode =
     composerRuntimeMode ?? activeThread?.runtimeMode ?? DEFAULT_COMPOSER_RUNTIME_MODE;
+  // The chat may have been lowered from another device since that pick. An app
+  // that can't raise it would have every message refused.
+  const mayAllowRequests = useMayAllowRequests(environmentId);
+  const runtimeMode =
+    isServerThread && !mayAllowRequests
+      ? saferRuntimeMode(pickedRuntimeMode, serverThread.runtimeMode)
+      : pickedRuntimeMode;
   const interactionMode =
     composerInteractionMode ?? activeThread?.interactionMode ?? DEFAULT_INTERACTION_MODE;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;

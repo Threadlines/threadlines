@@ -124,6 +124,7 @@ import {
 } from "./imageMime.ts";
 import { Keybindings, keybindingsForClients } from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import { allowRefusal, mayAllowRequests } from "./orchestration/approvalClient.ts";
 import { normalizeDispatchCommand, toDispatchCommandError } from "./orchestration/Normalizer.ts";
 import {
   type DeviceSession,
@@ -337,7 +338,12 @@ import {
 import { respondToAuthError } from "./auth/http.ts";
 import { shareRepeatedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
-import { isInternalClientSession, isLoopbackAddress, requestRemoteAddress } from "./auth/utils.ts";
+import {
+  isInternalClientSession,
+  isLoopbackAddress,
+  requestRemoteAddress,
+  webSocketRemoteAddress,
+} from "./auth/utils.ts";
 
 const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
@@ -2014,6 +2020,7 @@ const EventTasksRpcLayer = WsEventTasksRpcGroup.toLayer(
 /** Every RPC the WebSocket serves, for one connection. */
 const makeWsRpcLayer = (
   currentSession: {
+    readonly connectedFrom?: string | undefined;
     readonly localDesktopRenderer: boolean;
     readonly sessionId: AuthSessionId;
     readonly role: "owner" | "client";
@@ -2104,6 +2111,7 @@ const makePresenceRpcLayer = (viewerId: string, computer: boolean) =>
 
 const makeCoreRpcLayer = (
   currentSession: {
+    readonly connectedFrom?: string | undefined;
     readonly sessionId: AuthSessionId;
     readonly role: "owner" | "client";
     readonly method: ServerAuthSessionMethod;
@@ -2180,6 +2188,7 @@ const makeCoreRpcLayer = (
           : Effect.void;
       const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
       const config = yield* ServerConfig;
+      const mayAllow = mayAllowRequests(currentSession, config.mode);
       const fileSystem = yield* FileSystem.FileSystem;
       const lifecycleEvents = yield* ServerLifecycleEvents;
       const serverSettings = yield* ServerSettingsService;
@@ -2439,6 +2448,7 @@ const makeCoreRpcLayer = (
           },
           settings,
           ...(sourceControlAuthRevision !== undefined ? { sourceControlAuthRevision } : {}),
+          ...(mayAllow ? {} : { mayAllowRequests: false }),
         };
       });
       const loadServerConfig = loadServerConfigWith();
@@ -2703,9 +2713,15 @@ const makeCoreRpcLayer = (
               message: PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
             });
           }
+          const refusal = mayAllow
+            ? undefined
+            : yield* allowRefusal(command, projectionSnapshotQuery);
+          if (refusal !== undefined) {
+            return yield* new OrchestrationDispatchCommandError({ message: refusal });
+          }
           const dispatched = yield* normalizeDispatchCommand(command);
           const normalizedCommand = writesUserMessage(dispatched)
-            ? withMessageSentFrom(dispatched, yield* currentSentFrom)
+            ? withMessageSentFrom(dispatched, yield* currentSentFrom, mayAllow)
             : dispatched;
           if (
             writesUserMessage(normalizedCommand) ||
@@ -5525,6 +5541,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                 localDesktopRenderer:
                   session.method === "browser-session-cookie" &&
                   isLoopbackAddress(requestRemoteAddress(request) ?? ""),
+                connectedFrom: webSocketRemoteAddress(request, yield* ServerConfig),
               },
               viewerId,
               sentFromRef,

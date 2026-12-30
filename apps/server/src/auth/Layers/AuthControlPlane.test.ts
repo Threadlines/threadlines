@@ -75,7 +75,9 @@ it.layer(NodeServices.layer)("AuthControlPlane", (it) => {
       const refused = yield* Effect.flip(
         authControlPlane.issueSession({ subject: "one-time-token", ttl: Duration.hours(1) }),
       );
-      expect(refused.message).toContain("pairing code");
+      expect(refused.message).toContain("when a device signs in");
+      // This one would pass as the desktop app's own window.
+      yield* Effect.flip(authControlPlane.issueSession({ subject: "desktop-bootstrap" }));
 
       const issued = yield* authControlPlane.issueSession({
         label: "deploy-bot",

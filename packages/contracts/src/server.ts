@@ -1098,6 +1098,11 @@ export const ServerConfig = Schema.Struct({
    * older clients.
    */
   sourceControlAuthRevision: Schema.optionalKey(NonNegativeInt),
+  /**
+   * False when this connection may decline an agent's requests but not approve
+   * them or raise a chat's access. Absent when it may, and from older servers.
+   */
+  mayAllowRequests: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerConfig = typeof ServerConfig.Type;
 

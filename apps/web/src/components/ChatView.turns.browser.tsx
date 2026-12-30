@@ -1134,6 +1134,106 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("declines but can't approve where the server says so", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-approval-here" as MessageId,
+      targetText: "approval here target",
+      sessionStatus: "running",
+      sessionActiveTurnId: "turn-approval-here" as TurnId,
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id !== THREAD_ID
+            ? thread
+            : {
+                ...thread,
+                runtimeMode: "auto-accept-edits" as const,
+                activities: [
+                  ...thread.activities,
+                  {
+                    id: EventId.make("activity-approval-here"),
+                    kind: "approval.requested",
+                    tone: "info" as const,
+                    summary: "Approval requested",
+                    payload: {
+                      requestId: "req-approval-here",
+                      requestKind: "command",
+                      detail: "npm test",
+                    },
+                    turnId: "turn-approval-here" as TurnId,
+                    createdAt: isoAt(1_001),
+                  },
+                ],
+              },
+        ),
+      },
+      configureFixture: (next) => {
+        next.serverConfig = { ...next.serverConfig, mayAllowRequests: false };
+      },
+    });
+    try {
+      await expect
+        .element(page.getByText("You can't approve this from a browser on the same computer"))
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Approve once" })).toBeDisabled();
+      await expect
+        .element(page.getByRole("button", { name: "Always allow this session" }))
+        .toBeDisabled();
+
+      await page.getByRole("button", { name: "Decline" }).click();
+      await vi.waitFor(() =>
+        expect(
+          wsRequests.find((request) => request.type === "thread.approval.respond"),
+        ).toMatchObject({ requestId: "req-approval-here", decision: "decline" }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("lowers a chat's access but can't raise it where the server says so", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-access-here" as MessageId,
+      targetText: "access here target",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === THREAD_ID ? { ...thread, runtimeMode: "auto-accept-edits" } : thread,
+        ),
+      },
+      configureFixture: (next) => {
+        next.serverConfig = { ...next.serverConfig, mayAllowRequests: false };
+      },
+    });
+    try {
+      const access = page.getByRole("button", { name: /^Access level/ });
+      // Picked here before the chat was lowered from another device.
+      useComposerDraftStore.getState().setRuntimeMode(THREAD_REF, "full-access");
+      await expect
+        .element(access)
+        .toHaveAttribute("data-chat-composer-access", "auto-accept-edits");
+      await access.click();
+      const level = (mode: string) =>
+        waitForElement(
+          () => document.querySelector<HTMLElement>(`[data-access-option="${mode}"]`),
+          `No ${mode} level.`,
+        );
+      await expect.element(await level("full-access")).toHaveAttribute("aria-disabled", "true");
+      (await level("approval-required")).click();
+      await expect
+        .element(access)
+        .toHaveAttribute("data-chat-composer-access", "approval-required");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("answers an approval once, however often its button is clicked", async () => {
     const turnId = "turn-approval-twice" as TurnId;
     const snapshot = createSnapshotForTargetUser({

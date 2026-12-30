@@ -13,7 +13,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-import { effectiveRuntimeMode, RUNTIME_MODE_LABELS } from "@threadlines/shared/runtimeMode";
+import {
+  effectiveRuntimeMode,
+  exceedsRuntimeMode,
+  RUNTIME_MODE_LABELS,
+} from "@threadlines/shared/runtimeMode";
 
 import {
   getModelUnsupportedRuntimeModes,
@@ -138,6 +142,8 @@ export function shownRuntimeMode(input: {
   return effectiveRuntimeMode(input.mode, offered);
 }
 
+const RAISE_ACCESS_ELSEWHERE = "Raise access from the desktop app or a paired phone.";
+
 /** The composer's access-level controls for one agent and model. */
 export function deriveAccessLevel(input: {
   providers: ReadonlyArray<ServerProvider>;
@@ -147,6 +153,8 @@ export function deriveAccessLevel(input: {
   model: string | null | undefined;
   /** The level the thread's user chose. */
   mode: RuntimeMode;
+  /** The most access this app may give the chat (useMayAllowRequests). Null: any. */
+  ceiling?: RuntimeMode | null;
 }): { options: RuntimeModeOption[]; shown: RuntimeMode } {
   const modelName = input.models.find((candidate) => candidate.slug === input.model)?.name;
   const options = deriveRuntimeModeOptions({
@@ -157,8 +165,17 @@ export function deriveAccessLevel(input: {
     model: input.model,
     ...(modelName ? { modelName } : {}),
   });
+  const ceiling = input.ceiling ?? null;
   return {
-    options,
+    options:
+      ceiling === null
+        ? options
+        : options.map((option) =>
+            option.disabled !== true && exceedsRuntimeMode(option.mode, ceiling)
+              ? { ...option, disabled: true, disabledReason: RAISE_ACCESS_ELSEWHERE }
+              : option,
+          ),
+    // From what the agent offers: the ceiling limits picks, not what runs.
     shown: shownRuntimeMode({ providers: input.providers, mode: input.mode, options }),
   };
 }
