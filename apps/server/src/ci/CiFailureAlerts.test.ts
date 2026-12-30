@@ -53,6 +53,8 @@ const makeHarness = Effect.gen(function* () {
     holdingBack: false,
     /** Runs during the last read of a look, before anything is saved. */
     duringLook: Effect.void as Effect.Effect<void>,
+    /** When a run's jobs ended, by id. The others end as the run changes. */
+    jobsEnded: new Map<string, string>(),
     requests: 0,
   };
   const phone = {
@@ -157,6 +159,13 @@ const makeHarness = Effect.gen(function* () {
       failureOf: () =>
         Effect.suspend(() => host.duringLook).pipe(
           Effect.as({ job: "Build Windows x64 installer", step: null }),
+        ),
+      jobsEndedAt: (ref, { id }) =>
+        Effect.sync(
+          () =>
+            host.jobsEnded.get(id) ??
+            runs.get(ref.repository)?.find((run) => run.id === id)?.updatedAt ??
+            null,
         ),
       holdingBack: () => Effect.sync(() => host.holdingBack),
     }),
@@ -442,6 +451,31 @@ it.effect("finds old runs that failed again on a tag, and behind a page of other
       yield* pass(4);
       assert.sameMembers(runIds(yield* snapshot), [tag.id, main.id, laterTag.id]);
       assert.strictEqual(phone.sent.length, 3);
+    }),
+  ),
+);
+
+it.effect("takes no run for news because the host changed its date long after it failed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { host, phone, addRun, changeRun, pass, start } = yield* makeHarness;
+      // GitHub changes a run when it deletes its logs, 90 days later by default.
+      const old = yield* Effect.forEach([1, 2, 3, 4, 5, 6, 7], (workflow) =>
+        addRun("failure", { agoMinutes: 90 * 24 * 60, workflowId: `2${workflow}` }),
+      );
+      for (const { id, updatedAt } of old) host.jobsEnded.set(id, updatedAt);
+      yield* changeRun(old[0]!.id, {});
+      const { snapshot } = yield* start;
+      yield* pass(5);
+      assert.deepStrictEqual(runIds(yield* snapshot), []);
+
+      for (const { id } of old.slice(1)) yield* changeRun(id, {});
+      const again = yield* addRun("cancelled", { agoMinutes: 3 * 24 * 60, workflowId: "8" });
+      yield* changeRun(again.id, { attempt: 2, status: "failure" });
+      yield* pass(4);
+      // They don't take the turn of one that did fail now.
+      assert.deepStrictEqual(runIds(yield* snapshot), [again.id]);
+      assert.strictEqual(phone.sent.length, 1);
     }),
   ),
 );

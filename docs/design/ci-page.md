@@ -238,6 +238,9 @@ The numbers below are GitHub's. Another host's are the same share of its own all
   holds only release failures, on hosts that can ask for them. Before one of those counts, its workflow's
   newer runs are read when a pass may have been missed. The first look at a repository does
   the same and only records what is already broken.
+- An older run counts as failed lately by when its last job ended, not by the run's own date.
+  GitHub changes that date again when it deletes the run's logs, 90 days later by default, and
+  such a run would otherwise be announced as a new failure.
 - Not seen: an older run that was started again and timed out, when no look saw it running.
   GitHub's list of failures leaves timeouts out. On Bitbucket and Azure DevOps, which can't
   list release failures alone, an old release that goes on and fails is also missed once 100
@@ -311,7 +314,10 @@ The numbers below are GitHub's. Another host's are the same share of its own all
   started: it only borrows main's newest commit.
 - A row counts the newest run of each workflow at each stage, by when the run was made, so
   starting an old one again does not make it the newest. What a newer run replaced is behind
-  "N earlier runs" in the detail, and does not count as seen for the failure dot.
+  "N earlier runs" in the detail.
+- The failure dot goes away once the failed run is open or in the list. It also goes away
+  once All, or Main and releases, was read after the failure and doesn't have the run: it is
+  too far back by then, and nothing on the page would clear the dot.
 - Workflow lines (`ciOverview.logic.ts`) are split by title, without version numbers and
   dates, because Desktop Release does both the nightly and the stable release. A workflow with
   more than three titles is one line. Scheduled runs that only look whether there is something

@@ -215,6 +215,30 @@ describe("CiService", () => {
     );
   });
 
+  it.effect("says when the last job of a run ended, and nothing for a run without jobs", () =>
+    Effect.gen(function* () {
+      const service = yield* CiService;
+      const endOf = (id: string) => service.jobsEndedAt(REF, { id, attempt: 1 });
+      expect(yield* endOf("1")).toBe("2026-12-23T09:20:00Z");
+      expect(yield* endOf("2")).toBeNull();
+    }).pipe(
+      Effect.provide(
+        setup({
+          listJobs: (_repository, runId) =>
+            Effect.succeed(
+              runId === "1"
+                ? [
+                    job(),
+                    job({ id: "11", completedAt: "2026-12-23T09:20:00Z" }),
+                    job({ id: "12", completedAt: "2026-12-23T09:10:00Z" }),
+                  ]
+                : [],
+            ),
+        }),
+      ),
+    ),
+  );
+
   it.effect("reads the jobs again while a run goes on, though all of them are done", () => {
     const jobs = [job()];
     return Effect.gen(function* () {

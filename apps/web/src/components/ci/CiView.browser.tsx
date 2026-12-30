@@ -16,6 +16,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
+import { useCiAlertsStore } from "../../lib/ciAlertsStore";
 import {
   ACCESS,
   ago,
@@ -159,6 +160,47 @@ describe("CiView", () => {
     await expect.element(page.getByText("Unit tests")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "CodeQL, passed" }));
     await expect.element(page.getByText("Analyze")).toBeVisible();
+  });
+
+  it("clears the dot of a failure too far back to be listed, once a list is newer than it", async () => {
+    const ci = makeCiApi({
+      runs: vi.fn(async () => ({
+        access: ACCESS,
+        runs: [makeRun({ id: "901" })],
+        hasMore: true,
+        readAt: ago(60),
+      })),
+    });
+    const failAt = (failedAt: string) =>
+      useCiAlertsStore.setState({
+        failures: [
+          {
+            id: "github.com/acme/app/900/1",
+            projectId: PROJECT_ID,
+            host: "github.com",
+            repository: "acme/app",
+            runId: "900",
+            workflowName: "Weekly audit",
+            title: "Weekly audit",
+            kind: "main",
+            branch: "main",
+            job: null,
+            url: "https://github.com/acme/app/actions/runs/900",
+            failedAt,
+            announce: true,
+            seen: false,
+          },
+        ],
+      });
+    const unseen = () => useCiAlertsStore.getState().failures.filter(({ seen }) => !seen);
+    // Newer than the list, which may only not have it yet.
+    failAt(ago(30));
+    rendered = await renderCiView(ci);
+    await expect.element(page.getByTestId("ci-run-row")).toBeVisible();
+    expect(unseen()).toHaveLength(1);
+
+    failAt(ago(3_600));
+    await expect.poll(unseen).toHaveLength(0);
   });
 
   it("starts a workflow once with exactly what was chosen, and opens its run", async () => {
