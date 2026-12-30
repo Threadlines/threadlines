@@ -4751,6 +4751,20 @@ describe("decider continue at reset", () => {
     await expect(run(failed, retryCommand, duplicateLogin())).rejects.toThrow("same login");
   });
 
+  it("refreshes a stale reading when it refuses a same-login preset", async () => {
+    const asked: string[] = [];
+    const snapshot = {
+      ...duplicateLogin(),
+      nowMs: Date.parse(now) + 3_600_000,
+      onStaleUsage: Effect.sync(() => void asked.push("reading")),
+    };
+
+    await expect(run(makeReadModel(typed(makeThread())), send, snapshot)).rejects.toThrow(
+      "fresh usage reading",
+    );
+    expect(asked).toEqual(["reading"]);
+  });
+
   it.each([
     { when: "below the cap", snapshot: routing(39) },
     { when: "after the cap lifts", snapshot: routing(40, 4) },

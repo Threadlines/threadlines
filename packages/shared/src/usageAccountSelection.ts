@@ -81,18 +81,22 @@ export function hasConfiguredUsageCaps(account: UsageSwitchAccount | undefined):
   );
 }
 
-/** A pending probe can show a cached email. Gateways and API keys bill separately. */
+/**
+ * A pending probe can show a cached email. Gateways and API keys bill separately,
+ * and a gateway whose last check failed is reported only as unknown.
+ */
 function confirmedLogin(providers: readonly ServerProvider[], instanceId: ProviderInstanceId) {
   const provider = onlyProvider(providers, instanceId);
   return provider?.auth.status === "authenticated" &&
     provider.statusReason !== "provider_probe_pending" &&
     provider.auth.modelProvider === undefined &&
+    provider.auth.modelProviderUnknown !== true &&
     !hasPerUseBilling(provider)
     ? provider
     : undefined;
 }
 
-/** Check a same-login preset against the listed entry's caps without switching accounts. */
+/** Why the listed entry's caps hold a same-login preset, or null. Never switches accounts. */
 export function blockedBySharedCap(
   selection: ModelSelection,
   input: {
@@ -100,23 +104,30 @@ export function blockedBySharedCap(
     readonly providers: readonly ServerProvider[];
     readonly nowMs: number;
   },
-): boolean {
+): "cap_reached" | "usage_stale" | null {
   const { accounts, providers, nowMs } = input;
   const { instanceId } = selection;
-  if (accounts.some((account) => account.instanceId === instanceId)) return false;
+  if (accounts.some((account) => account.instanceId === instanceId)) return null;
   const pick = confirmedLogin(providers, instanceId);
-  if (!pick) return false;
-  return accounts.some((account) => {
-    if (!hasConfiguredUsageCaps(account)) return false;
+  if (!pick) return null;
+  let stale = false;
+  for (const account of accounts) {
+    if (!hasConfiguredUsageCaps(account)) continue;
     const listed = confirmedLogin(providers, account.instanceId);
-    if (!listed || !sameProviderAccount(pick, listed)) return false;
+    if (!listed || !sameProviderAccount(pick, listed)) continue;
     // Separate ChatGPT workspaces on the same login can have independent allowances.
     const here = usageWorkspace(pick.auth);
     const there = usageWorkspace(listed.auth);
-    if (here && there && here !== there) return false;
+    if (here && there && here !== there) continue;
     const model = listedModel(listed, selection.model, { allowAlias: true });
-    return !model || !evaluateEligibility(listed, model, account, nowMs).ok;
-  });
+    // A fresh reading can't tell which cap applies to an unknown model.
+    if (!model) return "cap_reached";
+    const verdict = evaluateEligibility(listed, model, account, nowMs);
+    if (verdict.ok) continue;
+    if (verdict.reason !== "usage_stale") return "cap_reached";
+    stale = true;
+  }
+  return stale ? "usage_stale" : null;
 }
 
 function ownsReading(provider: ServerProvider, usage: ServerProviderAccountUsage): boolean {

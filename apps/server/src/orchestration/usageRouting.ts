@@ -991,12 +991,21 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       thread?.modelSelection ??
       selection;
     if (
-      message &&
-      turnMessageOrigin({ message }) === "person" &&
-      snapshot &&
-      "providers" in snapshot &&
-      blockedBySharedCap(target, snapshot)
+      !message ||
+      turnMessageOrigin({ message }) !== "person" ||
+      !snapshot ||
+      !("providers" in snapshot)
     ) {
+      return route;
+    }
+    const block = blockedBySharedCap(target, snapshot);
+    if (block === "usage_stale") {
+      if (snapshot.onStaleUsage) yield* snapshot.onStaleUsage;
+      return yield* refuse(
+        "Waiting for a fresh usage reading to check your configured caps. Retry in a moment or choose another account.",
+      );
+    }
+    if (block) {
       return yield* refuse(
         "Another entry for the same login has a usage cap. Check Usage or choose another login.",
       );

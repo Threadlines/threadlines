@@ -359,13 +359,13 @@ describe("selectUsageAccount", () => {
         providers: [workspace("a"), workspace("b")],
         nowMs: NOW_MS,
       }),
-    ).toBe(false);
+    ).toBeNull();
   });
 
   it.each([
-    { scenario: "below the cap", used: 39, reset: 48, fable: 79, blocked: false },
-    { scenario: "after release", used: 42, reset: 4, fable: 79, blocked: false },
-    { scenario: "at the model cap", used: 39, reset: 48, fable: 80, blocked: true },
+    { scenario: "below the cap", used: 39, reset: 48, fable: 79, blocked: null },
+    { scenario: "after release", used: 42, reset: 4, fable: 79, blocked: null },
+    { scenario: "at the model cap", used: 39, reset: 48, fable: 80, blocked: "cap_reached" },
   ])(
     "checks a custom preset against the listed model's alias $scenario",
     ({ used, reset, fable, blocked }) => {
@@ -404,7 +404,7 @@ describe("selectUsageAccount", () => {
         { ...SELECTION, model: "fable" },
         { accounts: [{ instanceId: id("b"), capPercent: 90 }], providers, nowMs: NOW_MS },
       ),
-    ).toBe(true);
+    ).toBe("cap_reached");
   });
 
   // Each row pairs an unlisted entry with the settings on the listed one.
@@ -414,7 +414,7 @@ describe("selectUsageAccount", () => {
       pick: makeProvider("a", { email: " B@example.invalid ", groupKey: "other" }),
       listed: makeProvider("b", { weeklyUsed: 90 }),
       limits: { capPercent: 90 },
-      expected: true,
+      expected: "cap_reached",
     },
     {
       scenario: "the same account ID with a model cap",
@@ -424,42 +424,57 @@ describe("selectUsageAccount", () => {
         scoped: [{ ...window(80, 24), scopeLabel: "Fable" }],
       }),
       limits: { modelCaps: { Fable: 80 } },
-      expected: true,
+      expected: "cap_reached",
     },
     {
       scenario: "the same login but no fresh usage reading",
       pick: makeProvider("a", { email: "b@example.invalid" }),
       listed: makeProvider("b", { accountUsage: undefined }),
       limits: { capPercent: 90 },
-      expected: true,
+      expected: "usage_stale",
+    },
+    {
+      scenario: "the same email on a gateway whose last check failed",
+      pick: makeProvider("a", {
+        driver: "codex",
+        email: "b@example.invalid",
+        auth: { type: "chatgpt", modelProviderUnknown: true },
+      }),
+      listed: makeProvider("b", {
+        driver: "codex",
+        weeklyUsed: 90,
+        auth: { type: "chatgpt" },
+      }),
+      limits: { capPercent: 90 },
+      expected: null,
     },
     {
       scenario: "the same login below its account cap",
       pick: makeProvider("a", { email: "b@example.invalid" }),
       listed: makeProvider("b"),
       limits: { capPercent: 90 },
-      expected: false,
+      expected: null,
     },
     {
       scenario: "a different login",
       pick: makeProvider("a"),
       listed: makeProvider("b"),
       limits: { capPercent: 90 },
-      expected: false,
+      expected: null,
     },
     {
       scenario: "an unconfirmed login",
       pick: makeProvider("a", { email: "" }),
       listed: makeProvider("b"),
       limits: { capPercent: 90 },
-      expected: false,
+      expected: null,
     },
     {
       scenario: "the same login without a reserve",
       pick: makeProvider("a", { email: "b@example.invalid" }),
       listed: makeProvider("b"),
       limits: { capPercent: 100 },
-      expected: false,
+      expected: null,
     },
   ])("checks an unlisted entry with $scenario", ({ pick, listed, limits, expected }) => {
     const result = blockedBySharedCap(SELECTION, {
