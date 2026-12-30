@@ -70,6 +70,7 @@ const START_DELAY_MS = 30_000;
 /** How often to check for a repository that is due and someone to tell. */
 const WAKE_EVERY_MS = 30_000;
 const LOOKS_AT_ONCE = 3;
+const END_READS_AT_ONCE = 3;
 const PAGE_SIZE = 100;
 /** 1,000 runs, the most GitHub lists for one question. */
 const MAX_PAGES = 10;
@@ -239,6 +240,23 @@ const make = Effect.gen(function* () {
       return { runs, cutOff: true };
     });
 
+  /**
+   * Whether a run ended since then. Its own date doesn't say: GitHub changes it
+   * again when it deletes the run's logs, 90 days later by default.
+   */
+  const endedSince = (ref: CiRepositoryRef, run: CiRun, since: number) =>
+    Effect.gen(function* () {
+      if (run.endedAt !== undefined) return Date.parse(run.endedAt) >= since;
+      // A run that failed before it had a job ended as it started.
+      const endedAt = (yield* ci.jobsEndedAt(ref, run)) ?? run.startedAt;
+      return Date.parse(endedAt) >= since;
+    }).pipe(
+      // Deleted on the host by now.
+      Effect.catch((error) =>
+        error.reason === "not-found" ? Effect.succeed(false) : Effect.fail(error),
+      ),
+    );
+
   /** Runs that failed lately without being in the list: they are older, and were slow or ran again. */
   const readOlderFailures = (input: {
     readonly ref: CiRepositoryRef;
@@ -265,12 +283,20 @@ const make = Effect.gen(function* () {
         }
       }
       const inList = new Set(listed.runs.map((run) => run.id));
+      const failedLately = yield* Effect.filter(
+        [...found.values()].filter(
+          (run) =>
+            countsForAlerts(run) &&
+            !inList.has(run.id) &&
+            Date.parse(run.updatedAt) >= input.failedSince,
+        ),
+        (run) => endedSince(ref, run, input.failedSince),
+        { concurrency: END_READS_AT_ONCE },
+      );
       const runs: CiRun[] = [];
       /** By workflow: failures that a run we know nothing of may have fixed since. */
       const doubtful = new Map<string, CiRun[]>();
-      for (const run of found.values()) {
-        if (!countsForAlerts(run) || inList.has(run.id)) continue;
-        if (Date.parse(run.updatedAt) < input.failedSince) continue;
+      for (const run of failedLately) {
         if (!listed.cutOff && input.known.has(streamKey(input.key, run))) {
           runs.push(run);
           continue;

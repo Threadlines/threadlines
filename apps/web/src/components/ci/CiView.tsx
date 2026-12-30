@@ -338,6 +338,13 @@ export function CiView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasDetail]);
 
+  // A list read since the failure that doesn't have it won't get it any more: the
+  // run is too far back, and its dot would stay with nothing on the page to open.
+  const isPastTheList = (key: string, failedAt: string) => {
+    const list = drawn.lists[drawn.shown.findIndex((entry) => entry.key === key)]?.data;
+    // The pull requests' list never has what fails on main or in a release.
+    return hasOverview && list !== undefined && Date.parse(list.readAt) >= Date.parse(failedAt);
+  };
   // Looking at a failure, open or in the list, is what takes its dot away.
   const seenNow = useCiFailures()
     .filter((failure) => {
@@ -345,12 +352,12 @@ export function CiView({
       const key = ciRepositoryKey(failure);
       return (
         (selection !== null && key === selectionKey && failure.runId === selection.runId) ||
-        // One behind a newer run of its workflow is not on screen.
         (listShown &&
-          changes.some(
-            (change) =>
-              change.repositoryKey === key && change.runs.some((run) => run.id === failure.runId),
-          ))
+          (isPastTheList(key, failure.failedAt) ||
+            changes.some(
+              (change) =>
+                change.repositoryKey === key && change.runs.some((run) => run.id === failure.runId),
+            )))
       );
     })
     .map((failure) => failure.id)

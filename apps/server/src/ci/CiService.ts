@@ -95,6 +95,14 @@ export interface CiServiceShape {
     ref: CiRepositoryRef,
     run: Pick<CiRun, "id" | "attempt" | "endedAt">,
   ) => Effect.Effect<NonNullable<CiRun["failure"]> | null, CiServiceError>;
+  /**
+   * When the last job of a finished run ended; null when no job says so. GitHub
+   * changes a run's own date again when it deletes the logs, weeks later.
+   */
+  readonly jobsEndedAt: (
+    ref: CiRepositoryRef,
+    run: Pick<CiRun, "id" | "attempt" | "endedAt">,
+  ) => Effect.Effect<string | null, CiServiceError>;
   /** For the Insights (CiInsights): the repository, once the account proved it can read it. */
   readonly source: (ref: CiRepositoryRef) => Effect.Effect<CiSource, CiServiceError>;
   /** A finished run's jobs in its latest attempt, or in the one before. */
@@ -738,6 +746,16 @@ export const make = Effect.fn("makeCiService")(function* () {
     failureOf: Effect.fn("CiService.failureOf")(function* (ref, failed) {
       const target = yield* resolve("failureOf", ref);
       return firstFailure(yield* jobsOf(target, failed.id, { ...failed, status: "failure" }));
+    }),
+    jobsEndedAt: Effect.fn("CiService.jobsEndedAt")(function* (ref, ended) {
+      const target = yield* resolve("jobsEndedAt", ref);
+      const jobs = yield* jobsOf(target, ended.id, { ...ended, status: "failure" });
+      return (
+        jobs
+          .flatMap(({ completedAt }) => completedAt ?? [])
+          .toSorted((left, right) => Date.parse(left) - Date.parse(right))
+          .at(-1) ?? null
+      );
     }),
     source: (ref) =>
       sameAccount(
