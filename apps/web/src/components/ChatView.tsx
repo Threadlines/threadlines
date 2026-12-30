@@ -32,7 +32,6 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   type ResolvedKeybindingsConfig,
-  type RetryAccountPick,
   type ScopedThreadRef,
   SideTurnId,
   type ThreadId,
@@ -61,7 +60,6 @@ import { providerNotReady } from "@threadlines/shared/providerAuth";
 import { CONTINUE_AT_RESET_MESSAGE, usageContinuation } from "@threadlines/shared/usageLimits";
 import {
   compatibleUsageModel,
-  isRetryPickCurrent,
   selectUsageAccount,
   sharesUsageHistory,
   wasOutWhenLastRead,
@@ -449,6 +447,7 @@ import { useHomeDraftSurface } from "./chat/draftSurface";
 import { addWorktreeThreads } from "../worktreePickup";
 import { ExistingWorktreeThreadEmptyState } from "./chat/WorktreePickup";
 import { ProviderModelPicker } from "./chat/ProviderModelPicker";
+import { currentRetryPick, forgetRetryPick, saveRetryPick } from "./chat/retryPicks";
 import {
   ChatHeader,
   type ForkHeaderContext,
@@ -481,10 +480,6 @@ import { SuspenseEscapeTrap } from "./SuspenseEscapeTrap";
 // switch never overwrites an account picked since then.
 const syncedAutoSwitchByThread = new Map<string, FollowedSwitches>();
 const MAX_SYNCED_AUTO_SWITCH_THREADS = 500;
-
-// Visiting Usage rebuilds the chat view. Keep explicit picks for that trip,
-// separate from drafts that may predate the failure or Stop, or follow an automatic switch.
-const retryPicks = new Map<string, RetryAccountPick>();
 
 /** What the message Retry sends again last went out on. An earlier Retry may have changed it. */
 function lastAttemptModel(thread: Thread, messageId: MessageId | null): ModelSelection {
@@ -8837,7 +8832,6 @@ export default function ChatView(props: ChatViewProps) {
     }
 
     const threadId = activeThread.id;
-    const pick = activeThreadKey && retryPicks.get(activeThreadKey);
     // Retry follows the message box, as a send does. Undefined until it is up.
     const shown = composerRef.current?.getSendContext().selectedModelSelection;
     // A catalog refresh can leave only the replacement for an alias. An unrelated
@@ -8857,12 +8851,13 @@ export default function ChatView(props: ChatViewProps) {
     // to the same model as the failed attempt.
     const sent = lastAttemptModel(activeThread, failedTurnMessageId);
     const currentPick =
-      pick &&
-      canPickRetryAccount &&
-      isRetryPickCurrent(pick, activeThread.session, failedTurnMessageId) &&
-      pick.instanceId === composerActiveModelSelection?.instanceId &&
-      pick.model === composerActiveModelSelection.model
-        ? pick
+      activeThreadKey && canPickRetryAccount
+        ? currentRetryPick(
+            activeThreadKey,
+            composerActiveModelSelection,
+            activeThread.session,
+            failedTurnMessageId,
+          )
         : null;
     const retryAccount =
       currentPick && (replacedAlias ? shown.model : currentPick.model) === sent.model
@@ -8972,9 +8967,7 @@ export default function ChatView(props: ChatViewProps) {
       ) {
         pickedHandoff.current = null;
       }
-      if (activeThreadKey && retryPicks.get(activeThreadKey) === pick) {
-        retryPicks.delete(activeThreadKey);
-      }
+      if (activeThreadKey && currentPick) forgetRetryPick(activeThreadKey, currentPick);
     } catch (error) {
       toastManager.add(
         failureNotice({
@@ -9371,6 +9364,18 @@ export default function ChatView(props: ChatViewProps) {
       (activeThread.session?.providerInstanceId === draft.activeProvider ||
         activeThread.session?.status === "connecting" ||
         activeThread.session?.lastError)
+    ) {
+      return;
+    }
+    // A reload also keeps an account picked for Retry, even the one the automatic switch left.
+    if (
+      !before &&
+      currentRetryPick(
+        threadKey,
+        composerDraftActiveModelSelection(draft),
+        activeThread.session,
+        followed.follows.calledOffId ?? followed.follows.latestId ?? null,
+      )
     ) {
       return;
     }
@@ -10773,7 +10778,7 @@ export default function ChatView(props: ChatViewProps) {
       setStickyComposerModelSelection(nextModelSelection);
       // Keep room agents, automatic continuations and unfinished handoffs on their existing
       // retry paths. The server owns the original model options.
-      if (activeThreadKey) retryPicks.delete(activeThreadKey);
+      if (activeThreadKey) forgetRetryPick(activeThreadKey);
       // Stop marks the turn interrupted before its session ends. A pick in between is for its Retry.
       const { latestTurn } = activeThread;
       const isStopping =
@@ -10809,11 +10814,7 @@ export default function ChatView(props: ChatViewProps) {
               activeThread.session?.providerInstanceId !==
                 sent.automaticSwitchFromModel.instanceId))
         ) {
-          if (retryPicks.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
-            const oldestKey = retryPicks.keys().next().value;
-            if (oldestKey !== undefined) retryPicks.delete(oldestKey);
-          }
-          retryPicks.set(activeThreadKey, {
+          saveRetryPick(activeThreadKey, {
             instanceId,
             model: resolvedModel,
             // The end of a Stop clears the session's error, so an earlier pick names the message.
