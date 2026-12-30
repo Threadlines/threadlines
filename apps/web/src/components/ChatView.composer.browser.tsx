@@ -16,8 +16,14 @@ import { createModelCapabilities } from "@threadlines/shared/model";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import {
+  writeBrowserSavedEnvironmentRegistry,
+  writeBrowserSavedEnvironmentSecret,
+} from "../clientPersistenceStorage";
 import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "../composerDraftStore";
 import { saveComposerDraftAttachments } from "../composerDraftAttachmentSave";
+import { resetPrimaryEnvironmentDescriptorForTests } from "../environments/primary";
+import { readEnvironmentConnection } from "../environments/runtime";
 import {
   clearAttachmentBlobsForTest,
   createMemoryAttachmentBlobBackend,
@@ -36,6 +42,7 @@ import { type NormalizedWsRpcRequestBody } from "../../test/wsRpcHarness";
 import { nextFrames } from "../lib/frameProbe.browser-harness";
 
 import {
+  LOCAL_ENVIRONMENT_ID,
   THREAD_ID,
   PROJECT_ID,
   THREAD_REF,
@@ -147,6 +154,67 @@ describe("ChatView (full app): composer", () => {
     } finally {
       await mounted.cleanup();
     }
+  });
+
+  it("shows a pending schedule request on a hosted phone paired with a computer", async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv("VITE_HTTP_URL", "");
+    vi.stubEnv("VITE_WS_URL", "");
+    vi.stubEnv("VITE_HOSTED_APP_CHANNEL", "nightly");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    // The harness server is the phone's saved computer, with no server at the page origin.
+    resetPrimaryEnvironmentDescriptorForTests();
+    writeBrowserSavedEnvironmentRegistry([
+      {
+        environmentId: LOCAL_ENVIRONMENT_ID,
+        label: "Paired computer",
+        httpBaseUrl: "https://paired.example.test/",
+        wsBaseUrl: "wss://paired.example.test/",
+        createdAt: NOW_ISO,
+        lastConnectedAt: null,
+      },
+    ]);
+    writeBrowserSavedEnvironmentSecret(LOCAL_ENVIRONMENT_ID, "example-token-1");
+    onTestFinished(() => writeBrowserSavedEnvironmentRegistry([]));
+
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-schedule" as MessageId,
+        targetText: "Remind me tomorrow",
+      }),
+      configureFixture(server) {
+        withPrimaryCapabilities(server, { scheduledTasks: true });
+        server.scheduledTasks = {
+          tasks: [],
+          timeZone: "UTC",
+          requests: [
+            {
+              requestId: "request-1",
+              threadId: THREAD_ID,
+              action: "create",
+              taskId: null,
+              name: "Tomorrow's reminder",
+              details: ["Once, tomorrow"],
+              createdAt: NOW_ISO,
+            },
+          ],
+        };
+      },
+    });
+    onTestFinished(mounted.cleanup);
+
+    expect(mounted.router.state.matches[0]?.context.authGateState?.status).toBe("hosted-static");
+    const heading = page.getByTestId("schedule-request-panel-heading");
+    await expect.element(heading, { timeout: 5_000 }).toBeVisible();
+    expect(readEnvironmentConnection(LOCAL_ENVIRONMENT_ID)?.kind).toBe("saved");
+    await expect
+      .element(heading)
+      .toHaveTextContent(`The agent wants to schedule "Tomorrow's reminder"`);
   });
 
   it("surrounds text after a mention using the correct expanded offsets", async () => {

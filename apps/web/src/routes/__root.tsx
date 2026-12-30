@@ -345,7 +345,8 @@ function RootRouteView() {
           <AlertSoundRuntime />
           <DeviceSync />
           {isElectron ? <DesktopTaskbarStatusSync /> : null}
-          {primaryEnvironmentAuthenticated ? <ScheduledTasksSync /> : null}
+          {/* Hosted clients receive schedule approvals from their paired computers. */}
+          <ScheduledTasksSync />
           {primaryEnvironmentAuthenticated ? (
             <OptionalChunk>
               <ThemeLibrarySyncLazy.Component />
