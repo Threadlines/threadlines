@@ -26,7 +26,10 @@ import {
   useScheduledTasksStore,
 } from "../../lib/scheduledTasksState";
 import { cn } from "../../lib/utils";
-import { getCustomModelOptionsByInstance } from "../../modelSelection";
+import {
+  getCustomModelOptionsByInstance,
+  resolveListedModelForInstance,
+} from "../../modelSelection";
 import { uses12HourClock } from "../../timestampFormat";
 import {
   deriveProviderInstanceEntries,
@@ -34,6 +37,7 @@ import {
 } from "../../providerInstances";
 import { deriveAccessLevel, runtimeModeConfig } from "../../runtimeModeOptions";
 import {
+  normalizeModelSelection,
   selectEnvironmentState,
   selectProjectsAcrossEnvironments,
   selectSidebarThreadsAcrossEnvironments,
@@ -351,6 +355,17 @@ export function ScheduledTaskForm({ editing }: { readonly editing: LocatedTask |
     });
   };
 
+  // Continuing a thread and returning to its original agent inherit the same pick.
+  // Keep the old alias lookup if the computer hasn't supplied its model list yet.
+  const inheritedSelection = (selection: ModelSelection): ModelSelection => {
+    const entry = instanceEntries.find(
+      (candidate) => candidate.instanceId === selection.instanceId,
+    );
+    const model = entry && resolveListedModelForInstance(settings, entry, selection.model);
+    if (!model) return normalizeModelSelection(selection);
+    return model === selection.model ? selection : { ...selection, model };
+  };
+
   const continueThread = (threadId: ThreadId) => {
     if (form.environmentId === null) return;
     // Back to the thread it continued: its agent, model and access stay as set.
@@ -368,7 +383,10 @@ export function ScheduledTaskForm({ editing }: { readonly editing: LocatedTask |
       threadId,
       threadParticipantId: null,
       ...(shell !== undefined
-        ? { modelSelection: shell.modelSelection, runtimeMode: shell.runtimeMode }
+        ? {
+            modelSelection: inheritedSelection(shell.modelSelection),
+            runtimeMode: shell.runtimeMode,
+          }
         : {}),
     });
   };
@@ -609,7 +627,11 @@ export function ScheduledTaskForm({ editing }: { readonly editing: LocatedTask |
           onContinueThread={continueThread}
           onAgent={(agent) =>
             // Its runs start from that agent's model.
-            update({ threadParticipantId: agent.id, modelSelection: agent.modelSelection })
+            update({
+              threadParticipantId: agent.id,
+              modelSelection:
+                agent.id === null ? inheritedSelection(agent.modelSelection) : agent.modelSelection,
+            })
           }
           onCheckout={(checkout) => update({ checkout })}
           onComputer={chooseEnvironment}

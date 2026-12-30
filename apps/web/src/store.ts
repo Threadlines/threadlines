@@ -321,10 +321,11 @@ function arraysEqual<T>(left: readonly T[], right: readonly T[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-// Accepts the open `instanceId` string carried on `ModelSelection`; malformed
-// values pass through unchanged, while valid slugs use any registered alias
-// table for model normalization.
-function normalizeModelSelection<T extends { instanceId: string; model: string }>(selection: T): T {
+// Project defaults and schedules without a catalog can use old names. Keep
+// the server's exact ID on the thread for Retry and for comparing server echoes.
+export function normalizeModelSelection<T extends { instanceId: string; model: string }>(
+  selection: T,
+): T {
   if (!isProviderDriverKind(selection.instanceId)) {
     return selection;
   }
@@ -1010,7 +1011,7 @@ function mapThread(thread: OrchestrationThread, environmentId: EnvironmentId): T
       thread.session?.providerName === "codex" ? (thread.session.providerThreadId ?? null) : null,
     projectId: thread.projectId,
     title: thread.title,
-    modelSelection: normalizeModelSelection(thread.modelSelection),
+    modelSelection: thread.modelSelection,
     runtimeMode: thread.runtimeMode,
     interactionMode: thread.interactionMode,
     session: thread.session ? mapSession(thread.session) : null,
@@ -1088,7 +1089,7 @@ function mapThreadShell(
       thread.session?.providerName === "codex" ? (thread.session.providerThreadId ?? null) : null,
     projectId: thread.projectId,
     title: thread.title,
-    modelSelection: normalizeModelSelection(thread.modelSelection),
+    modelSelection: thread.modelSelection,
     runtimeMode: thread.runtimeMode,
     interactionMode: thread.interactionMode,
     error: sessionNoticeError(thread.session),
@@ -3417,7 +3418,7 @@ function applyEnvironmentOrchestrationEvent(
         ...thread,
         ...(event.payload.title !== undefined ? { title: event.payload.title } : {}),
         ...(event.payload.modelSelection !== undefined
-          ? { modelSelection: normalizeModelSelection(event.payload.modelSelection) }
+          ? { modelSelection: event.payload.modelSelection }
           : {}),
         ...(event.payload.branch !== undefined ? { branch: event.payload.branch } : {}),
         ...(event.payload.worktreePath !== undefined
@@ -3489,10 +3490,7 @@ function applyEnvironmentOrchestrationEvent(
         // A turn for a room agent carries that agent's model; the thread's own
         // agent keeps its selection.
         const participantId = event.payload.participantId ?? null;
-        const requestedModelSelection =
-          event.payload.modelSelection !== undefined
-            ? normalizeModelSelection(event.payload.modelSelection)
-            : undefined;
+        const requestedModelSelection = event.payload.modelSelection;
         // Retry can send a message that switched accounts on yet another one, which the server
         // doesn't save. The message box follows the sends that name the message. An older
         // server names none, so there it still follows the change here.

@@ -361,6 +361,30 @@ describe("thread detail loaded", () => {
     session: null,
   });
 
+  it("keeps the exact model ID when a thread loads and the server echoes a pick", () => {
+    const loaded = syncServerThreadDetail(makeState(makeThread()), detail, localEnvironmentId);
+    const modelOf = (state: AppState) =>
+      localEnvironmentStateOf(state).threadShellById[threadId]?.modelSelection.model;
+    expect(modelOf(loaded)).toBe("gpt-5-codex");
+    const change = (state: AppState, model: string, sequence: number) =>
+      applyOrchestrationEvent(
+        state,
+        makeEvent(
+          "thread.meta-updated",
+          {
+            threadId,
+            modelSelection: { ...detail.modelSelection, model },
+            updatedAt: "2026-02-27T00:00:00.000Z",
+          },
+          { sequence },
+        ),
+        localEnvironmentId,
+      );
+    const switched = change(loaded, "gpt-5.5", 1);
+    expect(modelOf(switched)).toBe("gpt-5.5");
+    expect(modelOf(change(switched, "gpt-5-codex", 2))).toBe("gpt-5-codex");
+  });
+
   it("counts a thread's history as loaded only from its detail snapshot", () => {
     // A streamed event fills the thread's messages too, but only partly.
     const fromEvents = applyOrchestrationEvent(
@@ -3421,6 +3445,7 @@ describe("selectRunningSidebarThreadsAcrossEnvironments", () => {
     );
     const firstShell = localEnvironmentStateOf(first).threadShellById[thread.id];
     expect(firstShell).toBeDefined();
+    expect(firstShell?.modelSelection.model).toBe("gpt-5-codex");
 
     // Exact same content with a fresh modelSelection object must keep the shell reference.
     const second = applyShellEvent(
