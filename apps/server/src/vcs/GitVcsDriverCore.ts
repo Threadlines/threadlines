@@ -68,6 +68,7 @@ import {
   includesPackages,
   removeIgnoredPaths,
 } from "./rebuildableIgnoredPaths.ts";
+import { findUnselectedInTheWay } from "./revertedFiles.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
 import { resolveGitLaunch, spawnGitWithFallback } from "./gitLaunch.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "./gitConfigSnapshot.ts";
@@ -4208,6 +4209,50 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
+  /** Stops a discard that would delete a file outside the selection to put another one back. */
+  const protectUnselectedFiles = Effect.fnUntraced(function* (
+    operation: string,
+    cwd: string,
+    paths: ReadonlyArray<string>,
+    selected: ReadonlySet<string>,
+    source: "index" | "HEAD",
+  ) {
+    const inTheWay = yield* findUnselectedInTheWay(cwd, paths, selected);
+    if (inTheWay.length === 0) return;
+    // Git leaves what is in a submodule's folder alone, but not a file that took the name of a
+    // folder above it. For a file `HEAD` doesn't have it puts nothing back.
+    const listed = yield* runGitStdoutWithOptions(
+      operation,
+      cwd,
+      [
+        "--literal-pathspecs",
+        ...(source === "HEAD" ? ["ls-tree", "-z", "HEAD"] : ["ls-files", "--stage", "-z"]),
+        "--",
+        ...inTheWay.map(({ path }) => path),
+      ],
+      { maxOutputBytes: 16 * 1024 * 1024 },
+    );
+    const isSubmodule = new Map(
+      listed
+        .split("\0")
+        .map((entry) => [entry.slice(entry.indexOf("\t") + 1), entry.startsWith("160000 ")]),
+    );
+    const first = inTheWay.find(({ path, unselected }) => {
+      const submodule = isSubmodule.get(path);
+      if (submodule === undefined) return source === "index";
+      return !submodule || !`${unselected}/`.startsWith(`${path}/`);
+    });
+    if (first === undefined) return;
+    const { path, unselected } = first;
+    const toMove = unselected.startsWith(`${path}/`) ? `the folder ${path}` : unselected;
+    return yield* createGitCommandError(
+      operation,
+      cwd,
+      ["restore"],
+      `Discarding would put the old ${path} back and delete ${unselected}, which isn't selected. Move ${toMove} somewhere else, then try again.`,
+    );
+  });
+
   const discardChanges: GitVcsDriver.GitVcsDriverShape["discardChanges"] = Effect.fn(
     "discardChanges",
   )(function* (input) {
@@ -4281,6 +4326,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     const headExists = yield* hasHeadCommit(input.cwd);
     const uniqueTrackedPathspecs = [...new Set(trackedPathspecs)];
+    yield* protectUnselectedFiles(
+      operation,
+      input.cwd,
+      uniqueTrackedPathspecs,
+      new Set(requestedPaths),
+      discardScope === "all" && headExists ? "HEAD" : "index",
+    );
     const pathspecsToClean = [...new Set(untrackedPathspecs)];
 
     if (discardScope === "unstaged") {
@@ -4392,7 +4444,40 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
       }
 
-      yield* runGit(operation, input.cwd, ["--literal-pathspecs", "add", "-A", "--", ...pathspecs]);
+      // A folder can have the name of a deleted file, and Git would stage all of it with that name.
+      const selectedPaths = new Set(requestedPaths);
+      const unselectedInside = new Map<string, string[]>();
+      for (const { path: filePath, worktreeStatus } of changedFilesByPath.values()) {
+        if (selectedPaths.has(filePath) || worktreeStatus === "deleted") continue;
+        for (let end = filePath.indexOf("/"); end > 0; end = filePath.indexOf("/", end + 1)) {
+          const folder = filePath.slice(0, end);
+          if (!pathspecs.has(folder)) continue;
+          const files = unselectedInside.get(folder);
+          if (files) files.push(filePath);
+          else unselectedInside.set(folder, [filePath]);
+        }
+      }
+      const excluded: string[] = [];
+      for (const [folder, files] of unselectedInside) {
+        if (!requestedPaths.some((filePath) => filePath.startsWith(`${folder}/`))) {
+          excluded.push(`${folder}/`);
+        } else if (changedFilesByPath.get(folder)?.worktreeStatus === "unmerged") {
+          for (const filePath of files) excluded.push(filePath);
+        } else {
+          // Staging a file inside already replaces the deleted one.
+          pathspecs.delete(folder);
+        }
+      }
+      yield* runGit(
+        operation,
+        input.cwd,
+        excluded.length === 0
+          ? ["--literal-pathspecs", "add", "-A", "--", ...pathspecs]
+          : ["add", "-A", "--"].concat(
+              Array.from(pathspecs, (filePath) => `:(literal)${filePath}`),
+              excluded.map((filePath) => `:(exclude,literal)${filePath}`),
+            ),
+      );
 
       return { stagedPaths: requestedPaths };
     },

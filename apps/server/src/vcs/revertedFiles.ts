@@ -20,7 +20,9 @@ async function look(path: string) {
     return { kind, fileId: `${info.dev}:${info.ino}` } as const;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? null : ({ kind: "other" } as const);
+    return code === "ENOENT" || code === "ENOTDIR"
+      ? null
+      : ({ kind: "other", fileId: undefined } as const);
   }
 }
 
@@ -50,6 +52,76 @@ export const lookAtWorktreePaths = (toplevel: string, paths: ReadonlyArray<strin
       else found.push({ kind: "missing" });
     }
     return found;
+  });
+
+/** Gives names the same form when they only differ in case or in how an accent is written. */
+const foldName = (path: string) => path.normalize("NFC").toLowerCase();
+
+/**
+ * Git puts a file back by deleting whatever has its name now, a whole folder included. Returns
+ * each of `paths` where that would delete a file that isn't in `selected`, with the first one
+ * found. Goes by the disk, because Git doesn't list ignored files or what a repository inside the
+ * folder holds. Whatever can't be read counts as not selected.
+ */
+export const findUnselectedInTheWay = (
+  toplevel: string,
+  paths: ReadonlyArray<string>,
+  selected: ReadonlySet<string>,
+) =>
+  Effect.promise(async () => {
+    const lookAt = (path: string) => look(NodePath.join(toplevel, path));
+    let selectedByFoldedName: Map<string, string> | undefined;
+    const isSelected = async (pathOnDisk: string) => {
+      // The list of changes leaves out spaces around a name.
+      const path = pathOnDisk.trim();
+      if (selected.has(path)) return true;
+      // macOS and Windows find one file under several spellings. On Linux those are several files.
+      selectedByFoldedName ??= new Map([...selected].map((name) => [foldName(name), name]));
+      const otherSpelling = selectedByFoldedName.get(foldName(path));
+      if (otherSpelling === undefined) return false;
+      const [found, other] = await Promise.all([lookAt(pathOnDisk), lookAt(otherSpelling)]);
+      return found?.fileId !== undefined && found.fileId === other?.fileId;
+    };
+    const findInFolder = async (folder: string): Promise<string | null> => {
+      const entries = await PlainFs.readdir(NodePath.join(toplevel, folder), {
+        withFileTypes: true,
+      }).catch(() => null);
+      if (entries === null) return folder;
+      for (const entry of entries) {
+        const path = `${folder}/${entry.name}`;
+        if (entry.name === ".git") return path;
+        if (entry.isDirectory()) {
+          const found = await findInFolder(path);
+          if (found !== null) return found;
+        } else if (!(await isSelected(path))) return path;
+      }
+      return null;
+    };
+    const parents = new Map<string, ReturnType<typeof look>>();
+    const find = async (path: string) => {
+      const names = path.split("/");
+      for (let depth = 1; depth < names.length; depth += 1) {
+        const parentPath = names.slice(0, depth).join("/");
+        const parent = parents.get(parentPath) ?? lookAt(parentPath);
+        parents.set(parentPath, parent);
+        const kind = (await parent)?.kind;
+        if (kind === undefined) return null;
+        if (kind !== "folder") return (await isSelected(parentPath)) ? null : parentPath;
+      }
+      const here = await lookAt(path);
+      if (here === null) return null;
+      if (here.kind === "folder") return findInFolder(path);
+      return (await isSelected(path)) ? null : path;
+    };
+
+    const inTheWay: Array<{ readonly path: string; readonly unselected: string }> = [];
+    for (let start = 0; start < paths.length; start += 64) {
+      const batch = paths.slice(start, start + 64);
+      for (const [index, unselected] of (await Promise.all(batch.map(find))).entries()) {
+        if (unselected !== null) inTheWay.push({ path: batch[index]!, unselected });
+      }
+    }
+    return inTheWay;
   });
 
 /**

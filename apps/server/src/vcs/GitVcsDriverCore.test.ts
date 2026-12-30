@@ -2791,6 +2791,160 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    /** Moves README.md to notes.md the way Git lists it as one unstaged rename. */
+    const renameReadme = Effect.fnUntraced(function* (cwd: string) {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* fs.rename(path.join(cwd, "README.md"), path.join(cwd, "notes.md"));
+      yield* git(cwd, ["add", "-N", "notes.md"]);
+    });
+
+    it.effect("keeps unselected files in a folder that took the name of a renamed file", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const inRepo = (name: string) => path.join(cwd, name);
+        yield* writeTextFile(cwd, ".git/info/exclude", "*.log\n");
+        yield* renameReadme(cwd);
+        yield* writeTextFile(cwd, "README.md/größe 1.md", "draft\n");
+        const renamed = { cwd, filePaths: ["notes.md"] };
+        const everything = { cwd, filePaths: ["notes.md", "README.md/größe 1.md"] };
+
+        for (const scope of ["unstaged", "all"] as const) {
+          const error = yield* driver.discardChanges({ ...renamed, scope }).pipe(Effect.flip);
+          assert.include(error.detail, "README.md/größe 1.md, which isn't selected");
+          assert.include(error.detail, "Move the folder README.md somewhere else");
+        }
+        assert.equal(yield* fs.readFileString(inRepo("README.md/größe 1.md")), "draft\n");
+        assert.equal(yield* fs.readFileString(inRepo("notes.md")), "# test\n");
+
+        yield* driver.stageChanges(renamed);
+        const staged = yield* git(cwd, ["diff", "--cached", "--name-status"]);
+        assert.equal(staged, "R100\tREADME.md\tnotes.md");
+        yield* git(cwd, ["reset", "-q"]);
+        yield* git(cwd, ["add", "-N", "notes.md"]);
+
+        // Source doesn't list the ignored file, so nobody can have selected it.
+        yield* writeTextFile(cwd, "README.md/debug.log", "ignored\n");
+        yield* driver.discardChanges({ ...everything, scope: "unstaged" }).pipe(Effect.flip);
+        assert.equal(yield* fs.readFileString(inRepo("README.md/debug.log")), "ignored\n");
+        assert.equal(yield* fs.readFileString(inRepo("README.md/größe 1.md")), "draft\n");
+
+        yield* fs.remove(inRepo("README.md/debug.log"));
+        yield* driver.discardChanges({ ...everything, scope: "unstaged" });
+        assert.equal(yield* fs.readFileString(inRepo("README.md")), "# test\n");
+      }),
+    );
+
+    it.effect("keeps a repository in a folder that took the name of a renamed file", () =>
+      Effect.gen(function* () {
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        for (const repository of ["README.md", "README.md/lib"]) {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          yield* renameReadme(cwd);
+          yield* fs.makeDirectory(path.join(cwd, repository), { recursive: true });
+          yield* git(path.join(cwd, repository), ["init"]);
+          yield* writeTextFile(cwd, `${repository}/work.txt`, "work\n");
+          if (repository === "README.md/lib") {
+            const inside = path.join(cwd, repository);
+            yield* git(inside, ["add", "."]);
+            const author = ["-c", "user.name=Test", "-c", "user.email=test@test.com"];
+            yield* git(inside, [...author, "commit", "-m", "work"]);
+          }
+          const { workingTree } = yield* driver.statusDetailsLocal(cwd);
+          const filePaths = workingTree.files.map((file) => file.path);
+          yield* driver.discardChanges({ cwd, filePaths, scope: "unstaged" }).pipe(Effect.flip);
+          assert.isTrue(yield* fs.exists(path.join(cwd, repository, ".git/HEAD")));
+          assert.isTrue(yield* fs.exists(path.join(cwd, repository, "work.txt")));
+        }
+      }),
+    );
+
+    it.effect("goes by the file and not by the spelling where a disk ignores case", (context) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        if (!(yield* fs.exists(path.join(cwd, "readme.md")))) return context.skip();
+        yield* renameReadme(cwd);
+        yield* writeTextFile(cwd, "readme.md/draft.md", "draft\n");
+
+        const renamed = { cwd, filePaths: ["notes.md"], scope: "unstaged" as const };
+        yield* driver.discardChanges(renamed).pipe(Effect.flip);
+        assert.equal(yield* fs.readFileString(path.join(cwd, "readme.md/draft.md")), "draft\n");
+        yield* driver.discardChanges({ ...renamed, filePaths: ["notes.md", "readme.md/draft.md"] });
+        assert.equal(yield* fs.readFileString(path.join(cwd, "README.md")), "# test\n");
+      }),
+    );
+
+    it.effect("stages a conflicted file that is gone without the folder that took its name", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* git(cwd, ["checkout", "-b", "theirs"]);
+        yield* writeTextFile(cwd, "README.md", "theirs\n");
+        yield* git(cwd, ["commit", "-am", "theirs"]);
+        yield* git(cwd, ["checkout", "-"]);
+        yield* writeTextFile(cwd, "README.md", "ours\n");
+        yield* git(cwd, ["commit", "-am", "ours"]);
+        yield* git(cwd, ["merge", "theirs"]).pipe(Effect.ignore);
+        yield* fs.remove(path.join(cwd, "README.md"));
+        yield* writeTextFile(cwd, "README.md/draft.md", "draft\n");
+        yield* writeTextFile(cwd, "README.md/picked.md", "picked\n");
+
+        yield* driver.stageChanges({ cwd, filePaths: ["README.md"] });
+        assert.equal(yield* git(cwd, ["ls-files"]), "");
+        yield* driver.stageChanges({ cwd, filePaths: ["README.md/picked.md"] });
+        assert.equal(yield* git(cwd, ["ls-files"]), "README.md/picked.md");
+      }),
+    );
+
+    it.effect("keeps an unselected file that took the name of a folder", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* writeTextFile(cwd, "tool/index.js", "old\n");
+        yield* git(cwd, ["add", "."]);
+        const commit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        yield* git(cwd, [
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${commit},libs/submodule`,
+        ]);
+        yield* git(cwd, ["commit", "-m", "tool"]);
+        yield* fs.remove(path.join(cwd, "tool"), { recursive: true });
+        yield* writeTextFile(cwd, "tool", "draft\n");
+
+        const deleted = { cwd, filePaths: ["tool/index.js"], scope: "unstaged" as const };
+        yield* driver.discardChanges(deleted).pipe(Effect.flip);
+        assert.equal(yield* fs.readFileString(path.join(cwd, "tool")), "draft\n");
+
+        yield* writeTextFile(cwd, "libs", "draft\n");
+        yield* driver
+          .discardChanges({ ...deleted, filePaths: ["libs/submodule"] })
+          .pipe(Effect.flip);
+        assert.equal(yield* fs.readFileString(path.join(cwd, "libs")), "draft\n");
+
+        yield* driver.discardChanges({ ...deleted, filePaths: ["tool", "tool/index.js"] });
+        assert.equal(yield* fs.readFileString(path.join(cwd, "tool/index.js")), "old\n");
+      }),
+    );
+
     it.effect("handles edits after a staged rename without staging a replacement", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
