@@ -41,7 +41,7 @@ import {
 } from "../../pictures/PictureStore.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
-import { isRoomAccountSwitch, type LastAttempt, UsageRouting } from "../usageRouting.ts";
+import { type LastAttempt, UsageRouting } from "../usageRouting.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
@@ -420,7 +420,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     if (
       accounts.length === 0 &&
       backups.length === 0 &&
-      !isRoomAccountSwitch(command) &&
+      !(command.type === "thread.turn.start" && command.trigger === "accountSwitch") &&
       !pickedRetry
     )
       return null;

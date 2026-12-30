@@ -143,6 +143,7 @@ export function messageAgentModels(
   agents: ReadonlyArray<{
     readonly participantId: ThreadParticipantId | null;
     readonly modelSelection: ModelSelection;
+    readonly limitSwitchHandled?: boolean;
     readonly automaticSwitchFrom?: ProviderInstanceId;
     readonly automaticSwitchFromModel?: ModelSelection;
     readonly automaticSwitchAfterTurn?: TurnId;
@@ -171,6 +172,7 @@ export function messageAgentModels(
     ).length;
     stamps[roomAgentKey(agent.participantId)] = {
       modelSelection: agent.modelSelection,
+      ...(agent.limitSwitchHandled ? { limitSwitchHandled: true as const } : {}),
       ...(agent.automaticSwitchFrom ? { automaticSwitchFrom: agent.automaticSwitchFrom } : {}),
       ...(agent.automaticSwitchFromModel
         ? { automaticSwitchFromModel: agent.automaticSwitchFromModel }

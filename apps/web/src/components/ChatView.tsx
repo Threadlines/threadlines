@@ -8698,7 +8698,11 @@ export default function ChatView(props: ChatViewProps) {
   );
   /** Carries the stopped work on with `modelSelection`. Resolves to whether it was sent. */
   const continueAfterLimit = useCallback(
-    async (modelSelection: ModelSelection, failure: `Couldn't ${string}`): Promise<boolean> => {
+    async (
+      modelSelection: ModelSelection,
+      failure: `Couldn't ${string}`,
+      limitSwitchFrom?: ProviderInstanceId,
+    ): Promise<boolean> => {
       if (!activeThread) return false;
       const api = readEnvironmentApi(environmentId);
       if (!api) {
@@ -8736,17 +8740,23 @@ export default function ChatView(props: ChatViewProps) {
           runtimeMode,
           interactionMode,
           trigger: "accountSwitch",
+          ...(limitSwitchFrom && activeSessionParticipantId === null ? { limitSwitchFrom } : {}),
           createdAt,
         });
         if (pickedHandoff.current === handoff) pickedHandoff.current = null;
         // A room turn saves the participant's selection itself. The draft and
         // the thread's saved agent belong to the thread's original agent.
         if (activeSessionParticipantId === null) {
-          setComposerDraftModelSelection(
-            scopeThreadRef(activeThread.environmentId, threadId),
-            modelSelection,
-          );
-          // It went out either way, and the next message saves the agent again.
+          const ref = scopeThreadRef(activeThread.environmentId, threadId);
+          // Keep a newer pick made while the limit switch was in flight.
+          const current = useComposerDraftStore.getState().getComposerDraft(ref);
+          if (
+            !limitSwitchFrom ||
+            composerDraftActiveModelSelection(current) === composerActiveModelSelection
+          ) {
+            setComposerDraftModelSelection(ref, modelSelection);
+          }
+          // Older servers still need this save.
           await persistThreadSettingsForNextTurn({
             threadId,
             createdAt,
@@ -8765,6 +8775,7 @@ export default function ChatView(props: ChatViewProps) {
     [
       activeSessionParticipantId,
       activeThread,
+      composerActiveModelSelection,
       environmentId,
       interactionMode,
       persistThreadSettingsForNextTurn,
@@ -9330,6 +9341,7 @@ export default function ChatView(props: ChatViewProps) {
       await continueAfterLimit(
         { ...usageLimitModel, instanceId: ProviderInstanceId.make(instanceId) },
         "Couldn't switch accounts",
+        usageLimitModel.instanceId,
       );
     },
     [continueAfterLimit, usageLimitModel],

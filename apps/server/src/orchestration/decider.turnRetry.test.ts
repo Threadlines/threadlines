@@ -4644,6 +4644,158 @@ describe("decider continue at reset", () => {
     ).toMatchObject({ usageBinding: { sourceInstanceId: alternate }, modelSelection });
   });
 
+  describe("the original agent's usage limit notice", () => {
+    const thread = makeThread({
+      session: {
+        ...failedSession,
+        lastError: limitText,
+        lastErrorAt: now,
+        lastErrorUsageLimit: { window: "session", resetsAt },
+      },
+    });
+    const chosen = { ...thread.modelSelection, instanceId: alternate };
+    const choice = {
+      ...untyped,
+      trigger: "accountSwitch",
+      modelSelection: chosen,
+      limitSwitchFrom: thread.modelSelection.instanceId,
+    } as const;
+    const followUp = {
+      type: "thread.meta.update",
+      commandId: CommandId.make("save-switch"),
+      threadId,
+      modelSelection: chosen,
+      sentWith: choice.message.messageId,
+    } as const;
+    const snapshot = routing();
+    const source = snapshot.providers[0]!;
+    const target = snapshot.providers[1]!;
+
+    it.each([
+      { account: "inside", accounts: snapshot.accounts },
+      { account: "outside", accounts: [{ instanceId: primary }] },
+    ])("saves a manual switch $account the pool with the start", async ({ accounts }) => {
+      // The client disconnects before it can send a separate settings update.
+      const { readModel, events } = await run(makeReadModel(thread), choice, {
+        ...snapshot,
+        accounts,
+      });
+
+      expect(readModel.threads[0]?.modelSelection).toEqual(chosen);
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(chosen);
+      expect(
+        events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+      ).toMatchObject({ modelSelection: chosen });
+    });
+
+    it("saves the original account's sibling after Stop left the session on a backup", async () => {
+      const stopped = makeReadModel({
+        ...thread,
+        session: { ...thread.session!, providerInstanceId: ProviderInstanceId.make("backup") },
+      });
+      const switched = await run(stopped, choice, { ...snapshot, accounts: [] });
+      expect(switched.readModel.threads[0]?.modelSelection).toEqual(chosen);
+    });
+
+    it("accepts the follow-up when the start had no provider list to check", async () => {
+      const switched = await run(makeReadModel(thread), choice, { blocked: [primary] });
+      const saved = await run(switched.readModel, followUp);
+      expect(saved.readModel.threads[0]?.modelSelection).toEqual(chosen);
+    });
+
+    // The same model name doesn't prove that the destination can reopen the conversation.
+    it.each([
+      {
+        reason: "another provider",
+        providers: [source, { ...target, driver: ProviderDriverKind.make("codex") }],
+      },
+      {
+        reason: "separate history",
+        providers: [source, { ...target, continuation: { groupKey: "other" } }],
+      },
+      { reason: "a missing account", providers: [source] },
+    ])("leaves the saved pick alone for $reason", async ({ providers }) => {
+      const { readModel } = await run(makeReadModel(thread), choice, {
+        ...snapshot,
+        accounts: [],
+        providers,
+      });
+
+      expect(readModel.threads[0]?.modelSelection).toEqual(thread.modelSelection);
+      expect(readModel.threads[0]?.sentModels?.primary).toEqual(chosen);
+      const saved = await run(readModel, followUp);
+      expect(saved.readModel.threads[0]?.modelSelection).toEqual(thread.modelSelection);
+    });
+
+    it("ignores a late save if the user has already switched back", async () => {
+      const switched = await run(makeReadModel(thread), choice, snapshot);
+      const back = await run(switched.readModel, {
+        type: "thread.meta.update",
+        commandId: CommandId.make("back"),
+        threadId,
+        modelSelection: thread.modelSelection,
+      });
+      const saved = await run(back.readModel, followUp);
+      expect(saved.readModel.threads[0]?.modelSelection).toEqual(thread.modelSelection);
+    });
+
+    it("uses the saved choice for a child report after the switched account fails to start", async () => {
+      const switched = await run(makeReadModel(thread), choice, snapshot);
+      const failed = await run(switched.readModel, {
+        type: "thread.session.set",
+        commandId: CommandId.make("start-failed"),
+        threadId,
+        session: failedSession,
+        createdAt: failedSession.updatedAt,
+      });
+      const { readModel } = await run(failed.readModel, {
+        ...untyped,
+        commandId: CommandId.make("deliver-report"),
+        message: { ...send.message, messageId: MessageId.make("child-report") },
+        fromThread: {
+          threadId: ThreadId.make("child"),
+          requestId: ChildRequestId.make("request"),
+          kind: "report",
+        },
+      });
+
+      expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.modelSelection).toEqual(
+        chosen,
+      );
+      expect(readModel.threads[0]?.modelSelection).toEqual(chosen);
+    });
+
+    it.each([
+      {
+        change: "effort",
+        newer: { ...thread.modelSelection, options: [{ id: "effort", value: "high" }] },
+      },
+      {
+        change: "account",
+        newer: { ...thread.modelSelection, instanceId: ProviderInstanceId.make("third") },
+      },
+    ])("keeps a newer $change when an old notice sends the switch", async ({ newer }) => {
+      const { readModel } = await run(
+        makeReadModel({
+          ...thread,
+          modelSelection: newer,
+          session: { ...thread.session!, providerInstanceId: newer.instanceId },
+        }),
+        choice,
+        { ...snapshot, providers: [{ ...source, instanceId: newer.instanceId }, target] },
+      );
+
+      expect(readModel.threads[0]?.modelSelection).toEqual(newer);
+      // The web client also saves after the reply for servers that need it.
+      const saved = await run(readModel, followUp);
+      expect(saved.readModel.threads[0]?.modelSelection).toEqual(newer);
+    });
+
+    it("refuses a switch when the chosen account has reached its cap", async () => {
+      await expect(run(makeReadModel(thread), choice, routing(90))).rejects.toThrow("usage cap");
+    });
+  });
+
   it("keeps implicit replies, retries and reset sends on a manually chosen account outside the pool", async () => {
     const current = typed(makeThread());
     const chosen = { ...current.modelSelection, instanceId: alternate };

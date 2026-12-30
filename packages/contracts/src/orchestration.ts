@@ -637,6 +637,8 @@ export type RoomAgentRef = typeof RoomAgentRef.Type;
 export const MessageAgentModel = Schema.Struct({
   /** Its model, options (reasoning and the like) included. */
   modelSelection: ModelSelection,
+  /** The start already decided whether to save this manual switch. Ignore its late settings save. */
+  limitSwitchHandled: Schema.optionalKey(Schema.Literal(true)),
   /** The account whose failed or interrupted turn this automatic switch continues. */
   automaticSwitchFrom: Schema.optionalKey(ProviderInstanceId),
   /** The pick a switch to a backup left. A switch between accounts keeps its model. */
@@ -4942,6 +4944,8 @@ export const ThreadTurnStartCommand = Schema.Struct({
     skills: Schema.optional(ChatSkillReferenceList),
   }),
   modelSelection: Schema.optional(ModelSelection),
+  /** The account shown when the user chose a different login in the limit notice. */
+  limitSwitchFrom: Schema.optionalKey(ProviderInstanceId),
   /** The agent this turn is for, in a room. Null or absent: the thread's own agent. */
   participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   titleSeed: Schema.optional(TrimmedNonEmptyString),
@@ -5091,6 +5095,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
     skills: Schema.optional(ChatSkillReferenceList),
   }),
   modelSelection: Schema.optional(ModelSelection),
+  limitSwitchFrom: Schema.optionalKey(ProviderInstanceId),
   handoffFrom: Schema.optional(ModelHandoffSource),
   /** The agent this turn is for, in a room. Null or absent: the thread's own agent. */
   participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),

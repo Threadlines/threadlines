@@ -29,6 +29,8 @@ import {
   PROVIDER_SEND_TURN_MAX_SKILLS,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import { sameProviderOptionSelections } from "@threadlines/shared/model";
+import { sharesUsageHistory } from "@threadlines/shared/usageAccountSelection";
 import {
   isSteerableThreadMessage,
   isUserQueuedFollowUp,
@@ -138,6 +140,7 @@ import {
   turnBeforeBackup,
   type UnsentHandoff,
   unsentHandoff,
+  UsageRouting,
   waitingPick,
 } from "./usageRouting.ts";
 import {
@@ -1204,14 +1207,46 @@ function continueStillStarting(
   return started !== undefined && isAutomaticContinue(started) ? started.id : null;
 }
 
-/** The pick this message left for a backup on another provider, if it moved the chat to one. */
-function leftForBackup(
-  thread: OrchestrationThread,
-  messageId: MessageId | undefined,
-): ModelSelection | undefined {
+function originalAgentStamp(thread: OrchestrationThread, messageId: MessageId | undefined) {
+  if (messageId === undefined) return undefined;
   const message = thread.messages.findLast((entry) => entry.id === messageId);
-  return message?.agentModels?.[roomAgentKey(null)]?.automaticSwitchFromModel;
+  return message?.agentModels?.[roomAgentKey(null)];
 }
+
+/** The limit notice changes only the account. Leave other handoffs to the client's save. */
+const manualLimitDecision = Effect.fn("manualLimitDecision")(function* (
+  thread: OrchestrationThread,
+  pick: ModelSelection,
+  from: ModelSelection["instanceId"] | undefined,
+) {
+  const { session, modelSelection } = thread;
+  // Older clients don't identify the notice. Don't suppress a Retry or handoff's save.
+  const keep = from !== undefined ? { save: undefined } : undefined;
+  if (
+    !session?.lastErrorUsageLimit ||
+    session.participantId != null ||
+    session.lastErrorDismissedAt ||
+    session.status === "starting" ||
+    session.status === "running" ||
+    (from !== undefined && from !== modelSelection.instanceId) ||
+    pick.instanceId === modelSelection.instanceId ||
+    pick.model !== modelSelection.model ||
+    !sameProviderOptionSelections(pick.options, modelSelection.options)
+  ) {
+    return keep;
+  }
+
+  // An instance id alone says nothing about the provider or its history.
+  const snapshot = yield* yield* UsageRouting;
+  if (!snapshot || "blocked" in snapshot) return undefined;
+  // Stop can leave the session on a backup while the notice offers the original account's peers.
+  const bound = from ?? session.providerInstanceId ?? modelSelection.instanceId;
+  const source = snapshot.providers.find((provider) => provider.instanceId === bound);
+  const target = snapshot.providers.find((provider) => provider.instanceId === pick.instanceId);
+  return bound === modelSelection.instanceId && sharesUsageHistory(source, target)
+    ? { save: pick }
+    : keep;
+});
 
 /** Even a solo thread needs Stop to invalidate a switch that is still being prepared. */
 function preparingAccountSwitch(thread: OrchestrationThread): boolean {
@@ -4935,9 +4970,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // A send still waiting behind a switch counts as moved. If it goes out itself instead,
       // its own start saves the pick.
       const waiting = thread.queuedFollowUps?.find((entry) => entry.messageId === command.sentWith);
-      const left = leftForBackup(thread, waiting?.overtakes ?? command.sentWith);
+      const stamp = originalAgentStamp(thread, waiting?.overtakes ?? command.sentWith);
+      const left = stamp?.automaticSwitchFromModel;
       const keepsBackup =
         left !== undefined && left.instanceId === command.modelSelection?.instanceId;
+      // The client still sends a save for older servers. Never replay it over a later pick.
+      const handled = !waiting && stamp?.limitSwitchHandled;
       const metaUpdatedEvent = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -4949,7 +4987,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           ...(command.title !== undefined ? { title: command.title } : {}),
-          ...(command.modelSelection !== undefined && !keepsBackup
+          ...(command.modelSelection !== undefined && !keepsBackup && !handled
             ? { modelSelection: command.modelSelection }
             : {}),
           ...(command.branch !== undefined ? { branch: command.branch } : {}),
@@ -5304,6 +5342,21 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : undefined;
       const switchedAtLimit = command.trigger === "usageLimitReset" && !!automaticSwitchFrom;
       const wait = switchedAtLimit ? usageContinuation(targetThread.session) : null;
+      // Save with the start so a lost reply cannot strand the chat on the old account.
+      const limitSwitch =
+        participantId === null &&
+        submitted.type === "thread.turn.start" &&
+        submitted.trigger === "accountSwitch" &&
+        submitted.modelSelection !== undefined
+          ? submitted
+          : undefined;
+      const decision = limitSwitch?.modelSelection
+        ? yield* manualLimitDecision(
+            targetThread,
+            limitSwitch.modelSelection,
+            limitSwitch.limitSwitchFrom,
+          )
+        : undefined;
       // A refused switch can leave the last attempted model on the backup.
       // Ordinary picker changes still use the previously sent model.
       const lastModel = sentAgentModel(targetThread, participantId);
@@ -5356,6 +5409,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   {
                     participantId,
                     modelSelection: messageModel,
+                    ...(decision ? { limitSwitchHandled: true } : {}),
                     ...(automaticSwitchFrom ? { automaticSwitchFrom } : {}),
                     ...(usageRoute?.leaves ? { automaticSwitchFromModel: usageRoute.leaves } : {}),
                     ...(usageRoute?.leaves && targetThread.latestTurn
@@ -5405,7 +5459,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // While this message waited behind a move to a backup, its pick was not saved, or was undone.
       const savedModelSelection =
         routedModelSelection ??
-        (participantId === null && leftForBackup(targetThread, drained?.overtakes)
+        decision?.save ??
+        (participantId === null &&
+        originalAgentStamp(targetThread, drained?.overtakes)?.automaticSwitchFromModel
           ? command.modelSelection
           : leavesFastMode
             ? turnFastModeOff(
