@@ -28,6 +28,7 @@ import {
   type ProjectSetupSource,
   type ProjectSetupStartInput,
   type RepositoryIdentity,
+  type ScheduledTasksSnapshot,
   type ScopedThreadRef,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -109,6 +110,7 @@ import { resetOptimisticThreadMessagesStoreForTests } from "../optimisticThreadM
 import { useLocalDispatchStore } from "./chat/localDispatch";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { getServerConfig } from "../rpc/serverState";
+import { useScheduledTasksStore } from "../lib/scheduledTasksState";
 import { getRouter } from "../router";
 import { deriveLogicalProjectKeyFromSettings } from "../logicalProject";
 import { resetRightPanelTabsForTests } from "../rightPanelTabs";
@@ -224,6 +226,7 @@ const ATTACHMENT_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='120' heig
 export const ADD_PROJECT_SUBMENU_PLACEHOLDER = "Enter path (e.g. ~/projects/my-app)";
 
 export interface TestFixture {
+  scheduledTasks?: ScheduledTasksSnapshot;
   snapshot: OrchestrationReadModel;
   serverConfig: ServerConfig;
   welcome: ServerLifecycleWelcomePayload;
@@ -2555,6 +2558,9 @@ const worker = setupWorker(
       },
     }),
   ),
+  http.post("https://paired.example.test/api/auth/ws-token", () =>
+    HttpResponse.json({ token: "example-token-2", expiresAt: "2099-01-01T00:00:00.000Z" }),
+  ),
   http.get("*/api/project-favicon", () => new HttpResponse(null, { status: 204 })),
 );
 
@@ -3565,6 +3571,9 @@ export function registerChatViewSuiteHooks(): void {
         if (request._tag === WS_METHODS.outsideAgentsSubscribe) {
           return primaryOutsideAgentsSnapshot === null ? [] : [primaryOutsideAgentsSnapshot];
         }
+        if (request._tag === WS_METHODS.scheduledTasksSubscribe) {
+          return fixture.scheduledTasks ? [fixture.scheduledTasks] : [];
+        }
         if (request._tag === WS_METHODS.subscribeDeviceState) {
           return primaryDeviceState === null ? [] : [primaryDeviceState];
         }
@@ -3629,6 +3638,7 @@ export function registerChatViewSuiteHooks(): void {
     __resetEnvironmentApiOverridesForTests();
     resetSavedEnvironmentRegistryStoreForTests();
     resetSavedEnvironmentRuntimeStoreForTests();
+    useScheduledTasksStore.setState({ byEnvironment: {} });
     resetRightPanelTabsForTests();
     resetFollowUpDeliveryOverridesForTests();
     __resetComposerPullRequestDismissalsForTests();
