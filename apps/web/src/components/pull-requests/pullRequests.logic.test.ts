@@ -16,7 +16,6 @@ import { pullRequestRecordKey } from "../../environments/pullRequests/pullReques
 import type { Project, SidebarThreadSummary } from "../../types";
 import {
   EMPTY_PULL_REQUEST_FILTERS,
-  buildPullRequestTimeline,
   countNeedsYou,
   formatPullRequestBaseFreshness,
   formatPullRequestBehindLabel,
@@ -24,7 +23,6 @@ import {
   formatPullRequestChecksHeadline,
   formatPullRequestChecksSummary,
   groupPullRequests,
-  groupTimelineRows,
   isLinkToPullRequest,
   linkThreadsToPullRequests,
   matchesPullRequestSelection,
@@ -57,6 +55,7 @@ import {
   type PullRequestLookupAnswers,
   type ThreadPullRequest,
 } from "./pullRequests.logic";
+import { buildPullRequestTimeline, groupTimelineRows } from "./pullRequestTimeline.logic";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 const OTHER_ENVIRONMENT_ID = EnvironmentId.make("environment-remote");

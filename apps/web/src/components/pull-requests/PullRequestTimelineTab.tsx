@@ -39,7 +39,7 @@ import {
   buildPullRequestTimeline,
   groupTimelineRows,
   type PullRequestTimelineEvent,
-} from "./pullRequests.logic";
+} from "./pullRequestTimeline.logic";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 
 export type PullRequestTimelineOrder = "newest" | "oldest";
