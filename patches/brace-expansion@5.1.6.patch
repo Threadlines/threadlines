@@ -1,0 +1,13 @@
+diff --git a/dist/commonjs/index.js b/dist/commonjs/index.js
+index 8d17860..df1e15c 100644
+--- a/dist/commonjs/index.js
++++ b/dist/commonjs/index.js
+@@ -60,6 +60,8 @@ exports.EXPANSION_MAX_REWRITES = 1_000;
+ // after it stay literal. A glob needs a few hundred steps, and nesting all the
+ // way to `EXPANSION_MAX_DEPTH` about 4M.
+ exports.EXPANSION_MAX_STEPS = 20_000_000;
++// Preserve the callable CommonJS API expected by minimatch versions before v10.
++module.exports = Object.assign(expand, module.exports);
+ // What one `expand_` call costs on top of what it scans and builds. Setting
+ // one up takes about as long as scanning 16 characters, and a set whose
+ // results are wrapped to be expanded again makes one call per result, each
