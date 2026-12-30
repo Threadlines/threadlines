@@ -949,6 +949,36 @@ describe("drafts kept across tabs and reloads", () => {
       .toEqual(["new"]);
   });
 
+  it("keeps a message that failed to send in the box after a reload, whatever another tab saves", async () => {
+    const send = {
+      commandId: CommandId.make("failed"),
+      messageId: MessageId.make("failed-message"),
+      threadKey,
+    };
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "Explain the charts");
+    clearComposerContent(threadRef, send);
+    finishDraftSend(send, "missing");
+    await settle();
+
+    useComposerDraftStore.setState({ draftsByThreadKey: {} });
+    await useComposerDraftStore.persist.rehydrate();
+    // The chat hasn't loaded yet, so nothing has checked whether the message arrived.
+    expect(store.getComposerDraft(threadRef)?.prompt).toBe("Explain the charts");
+    expect(unchangedDraftSend(store.getComposerDraft(threadRef))).toEqual(send);
+
+    writeFromAnotherTab((drafts) => {
+      drafts[scopedThreadKey(otherThread)] = { prompt: "from the other tab", attachments: [] };
+    });
+    store.setPrompt(threadRef, "Explain the charts and the tables");
+    await settle();
+    expect(storedDrafts()).toMatchObject({
+      [threadKey]: { prompt: "Explain the charts and the tables" },
+      [scopedThreadKey(otherThread)]: { prompt: "from the other tab" },
+    });
+    expect(Object.keys(storedDrafts())).toHaveLength(2);
+  });
+
   it("brings an empty file back after a reload", async () => {
     const store = useComposerDraftStore.getState();
     const empty = file("empty", 0);

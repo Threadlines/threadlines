@@ -21,6 +21,7 @@ import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { clearComposerContent } from "../composerDraftContent";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { applySettingsUpdated } from "../rpc/serverState";
@@ -3163,6 +3164,62 @@ describe("ChatView (full app): first sends and worktree setup", () => {
         expect(inChat()).toBe(2);
       } finally {
         lose();
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "sends a recovered message as a new one only if the agent never got it (%s)",
+    async (failed) => {
+      const lost = {
+        threadKey: THREAD_KEY,
+        commandId: CommandId.make("lost-steer-command"),
+        messageId: "lost-steer" as MessageId,
+      };
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Check the totals");
+      clearComposerContent(THREAD_REF, lost);
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: "msg-before-steer" as MessageId,
+        targetText: "initial",
+      });
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: {
+          ...snapshot,
+          threads: snapshot.threads.map((thread) => ({
+            ...thread,
+            activities: failed
+              ? [
+                  {
+                    id: EventId.make("steer-failed"),
+                    tone: "error" as const,
+                    kind: "provider.follow-up.failed",
+                    summary: "Follow-up send failed",
+                    payload: { detail: "The agent stopped.", requestId: lost.messageId },
+                    turnId: null,
+                    createdAt: NOW_ISO,
+                  },
+                ]
+              : [],
+          })),
+        },
+      });
+      try {
+        await waitForComposerText("Check the totals");
+        (await waitForSendButton()).click();
+        const sent = () => wsRequests.filter((request) => request.type === "thread.turn.start");
+        await vi.waitFor(() => expect(sent()).toHaveLength(1));
+        // The server delivers nothing for a command it already has a receipt for.
+        const ids = failed
+          ? {
+              commandId: expect.not.stringMatching(lost.commandId),
+              message: { messageId: expect.not.stringMatching(lost.messageId) },
+            }
+          : { commandId: lost.commandId, message: { messageId: lost.messageId } };
+        expect(sent()[0]).toMatchObject(ids);
+        expect(sent()[0]).toMatchObject({ message: { text: "Check the totals" } });
+      } finally {
         await mounted.cleanup();
       }
     },

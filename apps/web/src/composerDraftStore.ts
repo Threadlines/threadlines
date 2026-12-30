@@ -5041,7 +5041,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           normalizeCurrentPersistedComposerDraftStoreState(persistedState);
         const draftsByThreadKey = Object.fromEntries(
           Object.entries(normalizedPersisted.draftsByThreadKey).map(([threadKey, draft]) => [
-            draft.send ? sendingKey(draft.send) : threadKey,
+            threadKey,
             toHydratedThreadDraft(draft),
           ]),
         );

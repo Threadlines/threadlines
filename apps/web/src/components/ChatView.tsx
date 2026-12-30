@@ -7111,8 +7111,11 @@ export default function ChatView(props: ChatViewProps) {
     const threadRefForSend = scopeThreadRef(environmentId, threadIdForSend);
     const threadKeyForSend = scopedThreadKey(threadRefForSend);
     const savedSend = unchangedDraftSend(hydratedDraft);
+    // The server keeps a receipt for a steer the agent never got, so sending that
+    // command again would drop the message. It goes as a new one instead.
     const send =
-      savedSend?.threadKey === threadKeyForSend
+      savedSend?.threadKey === threadKeyForSend &&
+      !failedSteeringMessageIds.has(savedSend.messageId)
         ? savedSend
         : {
             threadKey: threadKeyForSend,
