@@ -12,6 +12,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  blockedBySharedCap,
   hasConfiguredUsageCaps,
   hasWeeklyReading,
   isRetryPickCurrent,
@@ -345,6 +346,129 @@ describe("selectUsageAccount", () => {
     });
 
     expect(selected).toEqual({ kind: "selected", instanceId: id("b") });
+  });
+
+  it("allows an unlisted entry in a separate workspace with its own allowance", () => {
+    const workspace = (name: string) => {
+      const entry = makeProvider(name, { driver: "codex", email: "same@example.invalid" });
+      return { ...entry, auth: { ...entry.auth, workspaces: [{ id: name, current: true }] } };
+    };
+    expect(
+      blockedBySharedCap(SELECTION, {
+        accounts: [{ instanceId: id("b"), capPercent: 40 }],
+        providers: [workspace("a"), workspace("b")],
+        nowMs: NOW_MS,
+      }),
+    ).toBe(false);
+  });
+
+  it.each([
+    { scenario: "below the cap", used: 39, reset: 48, fable: 79, blocked: false },
+    { scenario: "after release", used: 42, reset: 4, fable: 79, blocked: false },
+    { scenario: "at the model cap", used: 39, reset: 48, fable: 80, blocked: true },
+  ])(
+    "checks a custom preset against the listed model's alias $scenario",
+    ({ used, reset, fable, blocked }) => {
+      const pick = makeProvider("a", {
+        email: "b@example.invalid",
+        models: [{ ...DEFAULT_MODEL, slug: "fable", isCustom: true }],
+      });
+      const listed = makeProvider("b", {
+        models: [{ ...FABLE_52, aliases: ["fable"] }],
+        weeklyUsed: used,
+        weeklyResetHours: reset,
+        scoped: [{ ...window(fable, 24), scopeLabel: "Fable" }],
+      });
+      expect(
+        blockedBySharedCap(
+          { instanceId: pick.instanceId, model: "fable" },
+          {
+            accounts: [{ instanceId: id("b"), capPercent: 40, modelCaps: { [FABLE_52.slug]: 80 } }],
+            providers: [pick, listed],
+            nowMs: NOW_MS,
+          },
+        ),
+      ).toBe(blocked);
+    },
+  );
+
+  it("does not guess which model's cap applies to an ambiguous preset", () => {
+    const providers = [
+      makeProvider("a", { email: "b@example.invalid" }),
+      makeProvider("b", {
+        models: [DEFAULT_MODEL, FABLE_52].map((model) => ({ ...model, aliases: ["fable"] })),
+      }),
+    ];
+    expect(
+      blockedBySharedCap(
+        { ...SELECTION, model: "fable" },
+        { accounts: [{ instanceId: id("b"), capPercent: 90 }], providers, nowMs: NOW_MS },
+      ),
+    ).toBe(true);
+  });
+
+  // Each row pairs an unlisted entry with the settings on the listed one.
+  it.each([
+    {
+      scenario: "the same email in another history folder",
+      pick: makeProvider("a", { email: " B@example.invalid ", groupKey: "other" }),
+      listed: makeProvider("b", { weeklyUsed: 90 }),
+      limits: { capPercent: 90 },
+      expected: true,
+    },
+    {
+      scenario: "the same account ID with a model cap",
+      pick: makeProvider("a", { accountId: "shared" }),
+      listed: makeProvider("b", {
+        accountId: "shared",
+        scoped: [{ ...window(80, 24), scopeLabel: "Fable" }],
+      }),
+      limits: { modelCaps: { Fable: 80 } },
+      expected: true,
+    },
+    {
+      scenario: "the same login but no fresh usage reading",
+      pick: makeProvider("a", { email: "b@example.invalid" }),
+      listed: makeProvider("b", { accountUsage: undefined }),
+      limits: { capPercent: 90 },
+      expected: true,
+    },
+    {
+      scenario: "the same login below its account cap",
+      pick: makeProvider("a", { email: "b@example.invalid" }),
+      listed: makeProvider("b"),
+      limits: { capPercent: 90 },
+      expected: false,
+    },
+    {
+      scenario: "a different login",
+      pick: makeProvider("a"),
+      listed: makeProvider("b"),
+      limits: { capPercent: 90 },
+      expected: false,
+    },
+    {
+      scenario: "an unconfirmed login",
+      pick: makeProvider("a", { email: "" }),
+      listed: makeProvider("b"),
+      limits: { capPercent: 90 },
+      expected: false,
+    },
+    {
+      scenario: "the same login without a reserve",
+      pick: makeProvider("a", { email: "b@example.invalid" }),
+      listed: makeProvider("b"),
+      limits: { capPercent: 100 },
+      expected: false,
+    },
+  ])("checks an unlisted entry with $scenario", ({ pick, listed, limits, expected }) => {
+    const result = blockedBySharedCap(SELECTION, {
+      accounts: [{ instanceId: listed.instanceId, ...limits }],
+      providers: [pick, listed],
+      nowMs: NOW_MS,
+    });
+
+    expect(result).toBe(expected);
   });
 
   it("leaves off-pool selections manual and picks the earliest weekly reset among compatible accounts", () => {

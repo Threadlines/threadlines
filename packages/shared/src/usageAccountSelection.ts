@@ -41,6 +41,15 @@ function fresh(checkedAt: string, nowMs: number): boolean {
   return age >= -CLOCK_SKEW_SLACK_MS && age < STALE_AFTER_MS;
 }
 
+/** An ambiguous instance ID cannot identify a login for routing. */
+export function onlyProvider(
+  providers: readonly ServerProvider[],
+  instanceId: ProviderInstanceId,
+): ServerProvider | undefined {
+  const matches = providers.filter((provider) => provider.instanceId === instanceId);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** True when two configured instances of the same driver point at the same login. */
 export function sameProviderAccount(left: ServerProvider, right: ServerProvider): boolean {
   const email = left.auth.email?.trim().toLowerCase();
@@ -72,6 +81,44 @@ export function hasConfiguredUsageCaps(account: UsageSwitchAccount | undefined):
   );
 }
 
+/** A pending probe can show a cached email. Gateways and API keys bill separately. */
+function confirmedLogin(providers: readonly ServerProvider[], instanceId: ProviderInstanceId) {
+  const provider = onlyProvider(providers, instanceId);
+  return provider?.auth.status === "authenticated" &&
+    provider.statusReason !== "provider_probe_pending" &&
+    provider.auth.modelProvider === undefined &&
+    !hasPerUseBilling(provider)
+    ? provider
+    : undefined;
+}
+
+/** Check a same-login preset against the listed entry's caps without switching accounts. */
+export function blockedBySharedCap(
+  selection: ModelSelection,
+  input: {
+    readonly accounts: readonly UsageSwitchAccount[];
+    readonly providers: readonly ServerProvider[];
+    readonly nowMs: number;
+  },
+): boolean {
+  const { accounts, providers, nowMs } = input;
+  const { instanceId } = selection;
+  if (accounts.some((account) => account.instanceId === instanceId)) return false;
+  const pick = confirmedLogin(providers, instanceId);
+  if (!pick) return false;
+  return accounts.some((account) => {
+    if (!hasConfiguredUsageCaps(account)) return false;
+    const listed = confirmedLogin(providers, account.instanceId);
+    if (!listed || !sameProviderAccount(pick, listed)) return false;
+    // Separate ChatGPT workspaces on the same login can have independent allowances.
+    const here = usageWorkspace(pick.auth);
+    const there = usageWorkspace(listed.auth);
+    if (here && there && here !== there) return false;
+    const model = listedModel(listed, selection.model, { allowAlias: true });
+    return !model || !evaluateEligibility(listed, model, account, nowMs).ok;
+  });
+}
+
 function ownsReading(provider: ServerProvider, usage: ServerProviderAccountUsage): boolean {
   const { auth, driver } = provider;
   const email = auth.email?.trim().toLowerCase();
@@ -93,9 +140,17 @@ function ownsReading(provider: ServerProvider, usage: ServerProviderAccountUsage
   }
 }
 
-function listedModel(provider: ServerProvider, slug: string) {
+function listedModel(provider: ServerProvider, slug: string, options?: { allowAlias: boolean }) {
   const matches = provider.models.filter((row) => row.slug === slug);
-  return matches.length === 1 ? matches[0] : undefined;
+  if (matches.length || !options?.allowAlias) return matches.length === 1 ? matches[0] : undefined;
+  // A custom preset such as "fable" can name a provider alias on the capped entry.
+  // Only use it for the cap check. Switching accounts still requires an exact match.
+  const aliases = provider.models.filter(
+    (row) =>
+      advertised(provider, row) &&
+      row.aliases?.some((alias) => alias.toLowerCase() === slug.toLowerCase()),
+  );
+  return aliases.length === 1 ? aliases[0] : undefined;
 }
 
 /** Match the family as a whole word in either a display label or a versioned slug. */
@@ -674,10 +729,9 @@ export function selectUsageAccount(input: {
   const current = selection.instanceId;
   const currentAccount = accounts.find((account) => account.instanceId === current);
   if (!currentAccount) return { kind: "manual" };
-  const sources = providers.filter((provider) => provider.instanceId === current);
-  const source = sources[0];
+  const source = onlyProvider(providers, current);
   const group = source?.continuation?.groupKey;
-  if (sources.length !== 1 || !source || !group?.trim()) {
+  if (!source || !group?.trim()) {
     return { kind: "unavailable", reason: "unavailable" };
   }
   const enrolled = new Set(accounts.map((account) => account.instanceId));
@@ -697,10 +751,8 @@ export function selectUsageAccount(input: {
   for (const account of accounts) {
     const id = account.instanceId;
     if ((input.onlyCurrent && id !== current) || excluded?.includes(id)) continue;
-    const matches = providers.filter((provider) => provider.instanceId === id);
-    const candidate = matches[0];
+    const candidate = onlyProvider(providers, id);
     if (
-      matches.length !== 1 ||
       !candidate ||
       candidate.driver !== source.driver ||
       candidate.continuation?.groupKey !== group

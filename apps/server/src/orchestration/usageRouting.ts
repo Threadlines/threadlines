@@ -26,6 +26,7 @@ import { awaitingInvite, isAgentOrigin } from "@threadlines/shared/roomAgentRequ
 import {
   availableModel,
   compatibleUsageModel,
+  blockedBySharedCap,
   isClaudeFable,
   isRetryPickCurrent,
   selectUsageAccount,
@@ -64,6 +65,7 @@ import { continuesEarlierTurn } from "./continueTurns.ts";
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { sentAgentModel } from "./messageAgentModels.ts";
 import { hasBackgroundWork } from "./sessionBackgroundTasks.ts";
+import { turnMessageOrigin } from "./turnOrigin.ts";
 import { isMessageQuestionFor, messageQuestionClosures } from "./userInput.ts";
 
 export interface UsageRoutingSnapshot {
@@ -945,10 +947,15 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   commandType: OrchestrationCommand["type"],
   start?: TurnStart,
   sourceProposedPlan?: SourceProposedPlanReference,
-  /** How the message a retry or resend repeats was last sent. */
-  last?: LastAttempt,
+  /** A retry or resend keeps the original sender and the last routing decision. */
+  repeat?: {
+    readonly message: OrchestrationMessage;
+    readonly lastAttempt: LastAttempt | undefined;
+    readonly pickedModel: ModelSelection | undefined;
+  },
 ): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
   const thread = "session" in subject ? subject : undefined;
+  const last = repeat?.lastAttempt;
   // A direct handoff binds both ends to the user's pick. Only the same
   // undelivered message can repeat it, and only until a turn starts.
   const repeatPick =
@@ -965,7 +972,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   const manualChoice = start?.trigger === "accountSwitch" || directPick;
   // Direct choices still need a cap check when a goal precludes automatic switching.
   const roomChoice = isRoomAccountSwitch(start);
-  if (thread && !roomChoice && !directPick && !ownsSlot(thread, thread.session)) return undefined;
+  if (thread && !roomChoice && !directPick && isRoomThread(thread)) return undefined;
   const snapshot = yield* yield* UsageRouting;
   const refuse = (detail: string, isUsageRefusal = true) =>
     new OrchestrationCommandInvariantError({
@@ -973,6 +980,32 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       detail,
       ...(isUsageRefusal ? { refusal: "usage_routing" as const } : {}),
     });
+  // A send without an explicit model can use the saved account rather than the last
+  // one sent. Check the account this decision will actually request.
+  const checkedManual = Effect.fnUntraced(function* (route?: UsageRoute) {
+    const message = "session" in subject ? (start ?? repeat?.message) : subject;
+    const target =
+      route?.modelSelection ??
+      start?.modelSelection ??
+      repeat?.pickedModel ??
+      thread?.modelSelection ??
+      selection;
+    if (
+      message &&
+      turnMessageOrigin({ message }) === "person" &&
+      snapshot &&
+      "providers" in snapshot &&
+      blockedBySharedCap(target, snapshot)
+    ) {
+      return yield* refuse(
+        "Another entry for the same login has a usage cap. Check Usage or choose another login.",
+      );
+    }
+    return route;
+  });
+  if (thread && !roomChoice && !directPick && !ownsSlot(thread, thread.session)) {
+    return yield* checkedManual();
+  }
   if (
     repeatPick &&
     thread?.session?.providerInstanceId != null &&
@@ -1111,10 +1144,11 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     ...(excluded ? { excluded } : {}),
   });
   if (selected.kind === "manual") {
-    return manual(
+    const route = manual(
       !!thread &&
         snapshot.accounts.some(({ instanceId }) => instanceId === thread.modelSelection.instanceId),
     );
+    return yield* checkedManual(route);
   }
   // A draft can still name A after this conversation moved to B. Staying on
   // the currently bound account is not a switch and must not hit the busy gate.

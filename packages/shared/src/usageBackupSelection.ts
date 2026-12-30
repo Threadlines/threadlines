@@ -11,6 +11,7 @@ import {
 import {
   backupModelHasRoom,
   hasConfiguredUsageCaps,
+  onlyProvider,
   sameProviderAccount,
   selectUsageAccount,
   sharesUsageHistory,
@@ -33,15 +34,6 @@ interface UsageBackupInput extends UsageBackupLists {
   readonly runtimeMode: RuntimeMode;
   /** The move takes a picture along. */
   readonly withPicture?: boolean;
-}
-
-/** Two logins with one id leave it unclear which a pick means, so neither is used. */
-function onlyProvider(
-  providers: readonly ServerProvider[],
-  instanceId: ProviderInstanceId,
-): ServerProvider | undefined {
-  const matches = providers.filter((provider) => provider.instanceId === instanceId);
-  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function included(

@@ -871,6 +871,16 @@ describe("decider continue at reset", () => {
   } as const;
 
   const { composer: _composer, ...untyped } = send;
+  const duplicateLogin = (listed = alternate, snapshot = routing()): UsageRoutingSnapshot => {
+    return {
+      ...snapshot,
+      accounts: [{ instanceId: listed, capPercent: 40 }],
+      providers: snapshot.providers.map((provider) => ({
+        ...provider,
+        auth: snapshot.providers[0]!.auth,
+      })),
+    };
+  };
   const readyPlan = {
     id: "plan-1",
     turnId: null,
@@ -4360,6 +4370,10 @@ describe("decider continue at reset", () => {
       await expect(run(active, picked, withoutBackups(40))).rejects.toThrow("usage cap");
     });
 
+    it("rejects a typed send on a duplicate login even when a goal keeps the account fixed", async () => {
+      await expect(run(active, send, duplicateLogin())).rejects.toThrow("same login");
+    });
+
     // The pick was recorded but Claude still owns the session until Codex starts.
     const failedPick = makeThread({ sentModels: { primary: pick } });
     const failed = makeReadModel(failedPick);
@@ -4402,6 +4416,24 @@ describe("decider continue at reset", () => {
       const retried = run(failed, again, withoutBackups(40), undelivered);
 
       await expect(retried).rejects.toThrow("usage cap");
+    });
+
+    it("still checks an undelivered handoff if an agent joined before Retry", async () => {
+      const room = makeReadModel({
+        ...failedPick,
+        participants: [
+          {
+            id: ThreadParticipantId.make("11111111-2222-4333-8444-555555555555"),
+            handle: "Other",
+            modelSelection: failedPick.modelSelection,
+            joinedAt: now,
+            leftAt: null,
+          },
+        ],
+      });
+      await expect(run(room, repeats[0], withoutBackups(40), undelivered)).rejects.toThrow(
+        "usage cap",
+      );
     });
 
     it.each(repeats)("keeps the handoff account on $type with switching off", async (again) => {
@@ -4634,6 +4666,7 @@ describe("decider continue at reset", () => {
       },
     } as const;
     await expect(run(before, fork, routing(90))).rejects.toThrow("usage cap");
+    await expect(run(before, fork, duplicateLogin(primary))).rejects.toThrow("same login");
     const accepted = await run(before, fork, routing(90, 5));
     expect(
       accepted.readModel.threads.find((thread) => thread.id === fork.threadId)?.messages[0]
@@ -4711,6 +4744,56 @@ describe("decider continue at reset", () => {
       expect(payload).not.toHaveProperty("usageBinding");
       expect(payload).not.toHaveProperty("requireSharedHistory");
     }
+  });
+
+  it("rejects Retry of a typed message on a known duplicate before requesting a turn", async () => {
+    const failed = makeReadModel({ ...typed(makeThread()), session: failedSession });
+    await expect(run(failed, retryCommand, duplicateLogin())).rejects.toThrow("same login");
+  });
+
+  it.each([
+    { when: "below the cap", snapshot: routing(39) },
+    { when: "after the cap lifts", snapshot: routing(40, 4) },
+  ])("keeps a same-login preset usable $when", async ({ snapshot }) => {
+    const thread = typed(makeThread());
+    const pool = duplicateLogin(alternate, snapshot);
+    const { events } = await run(
+      makeReadModel(thread),
+      { ...send, modelSelection: thread.modelSelection },
+      pool,
+    );
+    expect(
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      modelSelection: thread.modelSelection,
+    });
+  });
+
+  it.each([primary, alternate])("ignores the cached identity while %s is starting", async (id) => {
+    const pool = duplicateLogin();
+    const providers = pool.providers.map((provider) =>
+      provider.instanceId === id
+        ? { ...provider, statusReason: "provider_probe_pending" as const }
+        : provider,
+    );
+    const { events } = await run(makeReadModel(typed(makeThread())), send, { ...pool, providers });
+
+    expect(events.some((event) => event.type === "thread.turn-start-requested")).toBe(true);
+  });
+
+  it("does not postpone an existing reset wait indefinitely for an unlisted duplicate", async () => {
+    const pool = duplicateLogin();
+    const hit = limitHit(true);
+    const waiting = await run(makeReadModel(typed(makeThread())), hit, pool);
+    const reset = await run(
+      waiting.readModel,
+      fire(hit.createdAt, "2026-01-01T05:01:00.000Z"),
+      pool,
+    );
+    expect(reset.events.some((event) => event.type === "thread.turn-start-requested")).toBe(true);
+    expect(
+      reset.readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.modelSelection.instanceId,
+    ).toBe(primary);
   });
 
   it("lets a reply move with the question it answers, keeping unrelated prompts open", async () => {
