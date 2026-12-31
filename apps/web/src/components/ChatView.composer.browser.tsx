@@ -109,6 +109,42 @@ vi.mock("../realtimeAudio", async (importOriginal) => ({
 describe("ChatView (full app): composer", () => {
   registerChatViewSuiteHooks();
 
+  it("keeps pasted Android text editable after Return until the user taps Send", async ({
+    onTestFinished,
+  }) => {
+    const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android Mobile");
+    onTestFinished(() => userAgent.mockRestore());
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: MessageId.make("msg-android-return"),
+        targetText: "Earlier message",
+      }),
+    });
+    try {
+      const sent = () => wsRequests.filter((request) => request.type === "thread.turn.start");
+      const editor = page.getByTestId("composer-editor");
+      await editor.click();
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", "First line");
+      editor
+        .element()
+        .dispatchEvent(
+          new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+        );
+      await waitForComposerText("First line");
+      await userEvent.keyboard("{Enter}");
+      await waitForComposerText("First line\n");
+      expect(sent()).toHaveLength(0);
+
+      await userEvent.keyboard("Second line");
+      await userEvent.click(await waitForSendButton());
+      await expect.poll(sent).toMatchObject([{ message: { text: "First line\nSecond line" } }]);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("supports dead-key composition that resolves to another surround symbol without an extra undo step", async () => {
     useComposerDraftStore.getState().setPrompt(THREAD_REF, "quoted");
 

@@ -6,6 +6,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "../../pendingUserInput";
 import { ChevronsDownUpIcon, ChevronsUpDownIcon, PencilLineIcon, XIcon } from "lucide-react";
+import { enterSends } from "../../composerSendShortcuts";
 import { LinkifiedText } from "~/lib/linkifiedText";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
@@ -338,7 +339,8 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
         })}
         {/* The free-text answer is one more row in the list, styled like an
             option, with the submit action at its end so the panel needs no
-            separate button row. Enter submits; Shift+Enter adds a line. */}
+            separate button row. Enter submits and Shift+Enter adds a line; on
+            Android, Ctrl+Enter submits and Enter adds a line. */}
         <div
           className={cn(
             "flex w-full flex-wrap items-center gap-2.5 rounded-lg border px-2.5 py-1 transition-colors duration-150",
@@ -366,7 +368,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             value={progress.customAnswer}
             onChange={(event) => onCustomAnswerChange(activeQuestion.id, event.target.value)}
             onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) {
+              if (event.key !== "Enter" || !enterSends(event) || event.nativeEvent.isComposing) {
                 return;
               }
               event.preventDefault();

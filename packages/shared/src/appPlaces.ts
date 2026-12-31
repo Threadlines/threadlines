@@ -883,7 +883,7 @@ const SECTIONS = [
     parent: "settings.keybindings",
     title: "In the message box",
     about:
-      "The message box's own keys, which can't be changed: send, new line, and sending the other way while an agent works.",
+      "The message box has fixed shortcuts for a new line, sending, and sending the other way while an agent works. On Android, Enter starts a new line, Ctrl+Enter sends, and no shortcut sends the other way.",
     keywords: ["enter", "steer", "send when done", "newline"],
   },
   // Threads

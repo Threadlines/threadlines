@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { type MouseEvent, type ReactNode, useId, useRef } from "react";
 
+import { enterSends } from "../../composerSendShortcuts";
 import { cn } from "../../lib/utils";
 import { useGitStatus } from "../../lib/gitStatusState";
 import type { Project } from "../../types";
@@ -345,7 +346,7 @@ export function StartWork({
             disabled={isBusy}
             onChange={(event) => onPromptChange(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.shiftKey) return;
+              if (event.key !== "Enter" || !enterSends(event)) return;
               if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               event.preventDefault();
               sendTyped();

@@ -87,6 +87,7 @@ import {
   expandCollapsedComposerCursor,
   replaceTextRange,
 } from "../../composer-logic";
+import { enterSends, plainEnterSends } from "../../composerSendShortcuts";
 import {
   deriveComposerSendState,
   desktopCapturedScreenshotToFile,
@@ -3500,9 +3501,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return true;
     }
     // Cmd/Ctrl+Enter sends this one message the other way from the send
-    // button's menu, without changing the menu.
-    if (key === "Enter" && !event.shiftKey) {
-      submitComposer(undefined, { oppositeDelivery: event.metaKey || event.ctrlKey });
+    // button's menu, without changing the menu. On Android it is the only key
+    // that sends, so it sends as the button does, and Enter adds a line.
+    if (key === "Enter" && enterSends(event)) {
+      submitComposer(undefined, {
+        oppositeDelivery: plainEnterSends() && (event.metaKey || event.ctrlKey),
+      });
       return true;
     }
     return false;

@@ -522,6 +522,21 @@ describe("AgentSetupScreen", () => {
     }
   });
 
+  it("starts a new line in the first message on Android without starting a thread", async ({
+    onTestFinished,
+  }) => {
+    const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android Mobile");
+    onTestFinished(() => userAgent.mockRestore());
+    stubServer();
+    showProjects({ id: "project-site", name: "site", cwd: "/code/site" });
+    setServerConfigSnapshot(serverConfig([provider("codex")]));
+    mounted = await renderSetup().mounted;
+    const box = page.getByRole("textbox", { name: "Your first message" });
+    await box.fill("First line");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(box).toHaveValue("First line\n");
+  });
+
   it("still has the first message typed before the app was closed, until it is sent", async () => {
     stubServer();
     __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {

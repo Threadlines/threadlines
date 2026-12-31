@@ -4467,7 +4467,9 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       .toBeVisible();
   });
 
-  it("sends one message the other way on Ctrl+Enter, and leaves the menu's choice alone", async () => {
+  it("sends one message the other way on Ctrl+Enter, and leaves the menu's choice alone", async ({
+    onTestFinished,
+  }) => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: createSnapshotForTargetUser({
@@ -4529,6 +4531,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       });
       await waitForComposerText("");
       expect(getClientSettings().followUpDelivery).toBe("queue");
+
+      // On Android, where Enter adds a line, Ctrl+Enter sends as the button does.
+      const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android Mobile");
+      onTestFinished(() => userAgent.mockRestore());
+      await sendWith("from an Android keyboard", "{Control>}{Enter}{/Control}");
+      expect(submitted().at(-1)).toMatchObject({ delivery: "steer" });
     } finally {
       updateSettings({ followUpDelivery: "steer" });
       await mounted.cleanup();
