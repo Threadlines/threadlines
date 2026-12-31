@@ -294,6 +294,29 @@ describe("new thread defaults on a draft", () => {
     expect(draft?.modelSelectionByProvider[CODEX]).toEqual(astra);
     expect(useComposerDraftStore.getState().getDraftThread(draftId)?.room).toBeUndefined();
   });
+  it("names the thread's own agent when others start beside it", async () => {
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(scopeProjectRef(desktop, projectId), draftId, {
+      threadId: ThreadId.make("thread-named"),
+    });
+    const roomWith = async (agents: ServerSettings["newThreadRoomAgents"]) => {
+      useSavedEnvironmentRuntimeStore.getState().patch(desktop, {
+        serverConfig: computerConfig(desktop, {
+          newThreadModelSelection: opus,
+          newThreadAgentRole: "Builder",
+          newThreadRoomAgents: agents,
+        }),
+      });
+      await applyNewThreadDefaultsToDraft(draftId, desktop);
+      return useComposerDraftStore.getState().getDraftThread(draftId)?.room;
+    };
+
+    expect(await roomWith([{ modelSelection: astra, role: "Reviewer" }])).toMatchObject({
+      agentRole: "Builder",
+      agents: [{ modelSelection: astra, role: "Reviewer" }],
+    });
+    expect(await roomWith([])).toBeUndefined();
+  });
   it("never lets late settings override a draft the user has started on", async () => {
     const store = useComposerDraftStore.getState();
     store.setProjectDraftThreadId(scopeProjectRef(desktop, projectId), draftId, {
