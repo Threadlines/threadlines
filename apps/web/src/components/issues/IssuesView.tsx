@@ -65,6 +65,7 @@ import {
 } from "./IssueFilters";
 import { IssueTabStrip, issueTabButtonId } from "./IssueTabStrip";
 import { LazyIssueDetailPanel } from "./LazyIssueDetailPanel";
+import { issueFilterChips } from "./issueFilterChips";
 import {
   ISSUE_PROVIDER_LABELS,
   ISSUE_SCOPE_LABELS,
@@ -72,7 +73,6 @@ import {
   formatIssueSelection,
   issueBadgeTone,
   issueCanonicalKey,
-  issueFilterChips,
   issueRefFromSelection,
   matchesIssueSelection,
   parseLabelList,

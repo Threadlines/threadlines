@@ -27,11 +27,11 @@ import {
   MENU_PICK_ITEM_CLASS_NAME,
   MENU_PICK_ITEM_SELECTED_CLASS_NAME,
 } from "../ui/menu";
+import { issueFilterChips } from "./issueFilterChips";
 import {
   ISSUE_PROVIDER_LABELS,
   ISSUE_SORT_LABELS,
   hasIssueLabel,
-  issueFilterChips,
   toggleIssueLabel,
   type IssueEntry,
   type IssueFilters,
