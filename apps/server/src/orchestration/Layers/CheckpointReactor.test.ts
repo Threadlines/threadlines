@@ -2603,6 +2603,7 @@ describe("CheckpointReactor", () => {
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.checkpoint.revert",
+        workspaceRestoreConfirmed: true,
         commandId: CommandId.make("cmd-revert-request"),
         threadId: ThreadId.make("thread-1"),
         turnCount: 1,
@@ -2684,6 +2685,7 @@ describe("CheckpointReactor", () => {
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.checkpoint.revert",
+        workspaceRestoreConfirmed: true,
         commandId: CommandId.make("cmd-revert-request"),
         threadId,
         turnCount: 1,
@@ -2797,6 +2799,7 @@ describe("CheckpointReactor", () => {
 
     await dispatch({
       type: "thread.checkpoint.revert",
+      workspaceRestoreConfirmed: true,
       commandId: CommandId.make("cmd-revert-with-git"),
       threadId,
       turnCount: 0,
@@ -2809,6 +2812,7 @@ describe("CheckpointReactor", () => {
     fs.writeFileSync(path.join(harness.cwd, "README.md"), "written since\n", "utf8");
     await dispatch({
       type: "thread.checkpoint.revert",
+      workspaceRestoreConfirmed: true,
       commandId: CommandId.make("cmd-revert-with-git-again"),
       threadId,
       turnCount: 0,
@@ -2946,6 +2950,7 @@ describe("CheckpointReactor", () => {
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.checkpoint.revert",
+        workspaceRestoreConfirmed: true,
         commandId: CommandId.make("cmd-revert-request-claude"),
         threadId: ThreadId.make("thread-1"),
         turnCount: 1,
@@ -3047,8 +3052,8 @@ describe("CheckpointReactor", () => {
     });
   });
 
-  async function createStagedRevertHarness() {
-    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+  async function createStagedRevertHarness(options?: { readonly projectWorkspaceRoot: string }) {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false, ...options });
     const { cwd } = harness;
     const threadId = ThreadId.make("thread-1");
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -3070,20 +3075,87 @@ describe("CheckpointReactor", () => {
       });
       await waitForThread(harness.readModel, (thread) => thread.checkpoints.length === turnCount);
     };
-    const revert = async () => {
+    const revert = async (workspaceRestoreConfirmed = false) => {
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.checkpoint.revert",
           commandId: CommandId.make("revert-to-start"),
           threadId,
+          workspaceRestoreConfirmed,
           turnCount: 0,
           createdAt,
         }),
       );
       await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
     };
-    return { cwd, turn, revert };
+    return { cwd, turn, revert, harness };
   }
+
+  it.each([
+    { kind: "worktree", removed: false },
+    { kind: "subfolder", removed: false },
+    { kind: "linked subfolder", removed: false },
+    { kind: "worktree", removed: true },
+  ])(
+    "keeps drafts when a $kind is open as a project at preview (removed before confirmation: $removed)",
+    async ({ kind, removed }) => {
+      const { cwd, turn, revert, harness } = await createStagedRevertHarness({
+        projectWorkspaceRoot: path.join(os.tmpdir(), "t3-main-project"),
+      });
+      const readme = path.join(cwd, "README.md");
+      await turn(1, () => fs.writeFileSync(readme, "agent\n"));
+      const preview = () =>
+        harness.getRevertPlan({ threadId: ThreadId.make("thread-1"), turnCount: 0 });
+      const privatePlan = await preview();
+      expect(privatePlan.mode).toBe("workspace");
+
+      // The second project uses the folder even when no agent is running there.
+      const folder = kind === "worktree" ? cwd : path.join(cwd, "package");
+      fs.mkdirSync(folder, { recursive: true });
+      let workspaceRoot = folder;
+      if (kind === "linked subfolder") {
+        const parent = fs.mkdtempSync(path.join(os.tmpdir(), "project-alias-"));
+        tempDirs.push(parent);
+        workspaceRoot = path.join(parent, "alias");
+        fs.symlinkSync(folder, workspaceRoot, "junction");
+      }
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-other-project"),
+          projectId: asProjectId("other"),
+          title: "Other",
+          workspaceRoot,
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:01:00.000Z",
+        }),
+      );
+      const draft = path.join(folder, "draft.txt");
+      fs.writeFileSync(draft, "staged\n");
+      runGit(folder, ["add", "draft.txt"]);
+      fs.writeFileSync(draft, "still editing\n");
+      const plan = await preview();
+      if (removed) {
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "project.delete",
+            commandId: CommandId.make("remove-other-project"),
+            projectId: asProjectId("other"),
+          }),
+        );
+        expect((await preview()).mode).toBe("workspace");
+      }
+      // Even confirmation of the earlier whole-worktree preview must respect
+      // a project that opened in the meantime.
+      const confirmed = removed ? plan : privatePlan;
+      await revert(confirmed.mode === "workspace");
+
+      expect(fs.readFileSync(readme, "utf8")).toBe("v1\n");
+      expect(fs.readFileSync(draft, "utf8")).toBe("still editing\n");
+      expect(runGit(folder, ["show", ":./draft.txt"])).toBe("staged\n");
+      expect(plan).toMatchObject({ mode: "selective", revertPaths: ["README.md"] });
+    },
+  );
 
   it("unstages what the undone turns left staged", async () => {
     const { cwd, turn, revert } = await createStagedRevertHarness();

@@ -7568,6 +7568,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           turnCount: command.turnCount,
+          workspaceRestoreConfirmed: command.workspaceRestoreConfirmed === true,
           createdAt: command.createdAt,
         },
       };

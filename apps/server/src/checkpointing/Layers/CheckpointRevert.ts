@@ -16,6 +16,7 @@ import {
   type ThreadId,
 } from "@threadlines/contracts";
 import { normalizeWorkspacePath } from "@threadlines/shared/path";
+import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -48,6 +49,7 @@ import type {
   RestoreCheckpointPathsInput,
   WorktreePathState,
 } from "../Services/CheckpointStore.ts";
+import { safeRealPath } from "../../vcs/worktreeOwnership.ts";
 import type { VcsUnstageRevertedPathsInput } from "../../vcs/VcsDriver.ts";
 import {
   checkpointPreTurnRefForThreadTurn,
@@ -108,8 +110,8 @@ const make = Effect.gen(function* () {
   const providerService = yield* ProviderService;
 
   // A thread may take the whole-checkout restore path only when it is the sole
-  // owner of its checkout: a dedicated worktree that is not the project
-  // workspace root and is not shared with any other thread or provider
+  // owner of its checkout: a dedicated worktree that contains no project
+  // folder and is not shared with any other thread or provider
   // session. Everything else must use selective revert so other actors' work
   // survives (issue #37). A guest in another thread's worktree
   // (ThreadWorktreeOrigin) never is, even once that thread is archived or
@@ -130,16 +132,22 @@ const make = Effect.gen(function* () {
     if (normalizeWorkspacePath(worktreePath) !== normalizedCwd) {
       return false;
     }
-    if (
-      input.workspaceRoot !== undefined &&
-      normalizeWorkspacePath(input.workspaceRoot) === normalizedCwd
-    ) {
+    if (isWorkspacePathAtOrInside(input.workspaceRoot, input.cwd)) {
       return false;
     }
 
     const shellSnapshot = yield* projectionSnapshotQuery.getShellSnapshot({
       includeRepositoryIdentities: false,
     });
+    // Local chats in another project have no worktreePath and may have no
+    // live session. Restoring the whole checkout would also clear their folder.
+    if (
+      shellSnapshot.projects.some((project) =>
+        isWorkspacePathAtOrInside(project.workspaceRoot, input.cwd),
+      )
+    ) {
+      return false;
+    }
     const sharedWithThread = shellSnapshot.threads.some(
       (shell) =>
         !sameId(shell.id, input.threadId) &&
@@ -159,7 +167,18 @@ const make = Effect.gen(function* () {
         !!session.cwd &&
         normalizeWorkspacePath(session.cwd) === normalizedCwd,
     );
-    return !sharedWithSession;
+    if (sharedWithSession) {
+      return false;
+    }
+
+    // A project and the worktree can reach the same folder through different
+    // links. Check where they point before allowing a whole-checkout restore.
+    const roots = new Set(shellSnapshot.projects.map((project) => project.workspaceRoot));
+    if (input.workspaceRoot) roots.add(input.workspaceRoot);
+    const [checkout, projects] = yield* Effect.promise(() =>
+      Promise.all([safeRealPath(input.cwd), Promise.all([...roots].map(safeRealPath))]),
+    );
+    return !projects.some((root) => isWorkspacePathAtOrInside(root, checkout));
   });
 
   const resolveContext: CheckpointRevertShape["resolveContext"] = Effect.fn("resolveContext")(

@@ -1606,7 +1606,11 @@ const make = Effect.gen(function* () {
         yield* failRevert(contextResult.detail);
         return;
       }
-      const context = contextResult.context;
+      // A project can close while the dialog is open. Never widen a selective
+      // preview to a whole checkout, even if the worktree is now private.
+      const context = event.payload.workspaceRestoreConfirmed
+        ? contextResult.context
+        : { ...contextResult.context, mode: "selective" as const };
 
       const cut = resolveRevertCut({
         turns: yield* projectionTurns.listByThreadId({ threadId: event.payload.threadId }),
