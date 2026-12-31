@@ -3,15 +3,7 @@ import {
   type ProviderDriverKind,
   type ResolvedKeybindingsConfig,
 } from "@threadlines/contracts";
-import {
-  memo,
-  useEffect,
-  useEffectEvent,
-  useMemo,
-  useState,
-  type CSSProperties,
-  type ReactNode,
-} from "react";
+import { memo, useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react";
 import { scopedThreadKey } from "@threadlines/client-runtime";
 import { codexModelRetirementNotice } from "@threadlines/shared/model";
 import type { VariantProps } from "class-variance-authority";
@@ -32,7 +24,7 @@ import {
 } from "./providerIconUtils";
 import { getKeptModelOptionForPick } from "../../modelSelection";
 import { setModelPickerOpen } from "../../modelPickerOpenState";
-import { useOnScreenKeyboardInset } from "~/hooks/useOnScreenKeyboardInset";
+import { useOnScreenKeyboardOpen } from "~/hooks/useOnScreenKeyboardInset";
 import { useIsPhoneViewport } from "~/hooks/useMediaQuery";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { useRoomRecipientStore } from "../../rooms";
@@ -123,13 +115,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     (state) =>
       room !== null && state.addAgentRequested?.threadKey === scopedThreadKey(room.threadRef),
   );
-  // On overlay-keyboard browsers (iOS Safari), focusing the picker's search
-  // input slides the keyboard over the bottom-anchored popup. Lift the popup
-  // by the covered height; ModelPickerContent shrinks its max-height by the
-  // same amount (via --keyboard-inset) so the top stays on screen.
   // Phones get the picker as a sheet from the bottom, with thumb-sized rows.
   const asSheet = useIsPhoneViewport();
-  const keyboardInset = useOnScreenKeyboardInset(isMenuOpen && !asSheet);
+  // On iPhone and iPad, tapping the search slides the keyboard over the message
+  // box and this button. The popup then leaves the button to stay above the keys.
+  const keyboardOpen = useOnScreenKeyboardOpen(isMenuOpen && !asSheet);
   const summary = props.summary ?? null;
   const ultracodeGlintRef = useUltracodeGlint(
     summary?.ultracode === true,
@@ -481,15 +471,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       <PopoverPopup
         align="start"
         side={props.side}
+        sticky={keyboardOpen}
         className="border-0 bg-transparent p-0 shadow-none before:hidden [--viewport-inline-padding:0] *:data-[slot=popover-viewport]:p-0"
-        style={
-          keyboardInset > 0
-            ? ({
-                translate: `0 -${keyboardInset}px`,
-                "--keyboard-inset": `${keyboardInset}px`,
-              } as CSSProperties)
-            : undefined
-        }
       >
         {pickerBody}
       </PopoverPopup>

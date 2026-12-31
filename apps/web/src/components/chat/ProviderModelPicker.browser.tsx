@@ -37,6 +37,8 @@ import {
   DEFAULT_UNIFIED_SETTINGS,
   type UnifiedSettings,
 } from "@threadlines/contracts/settings";
+import { showOnScreenKeyboard } from "../../hooks/useOnScreenKeyboardInset.browser-harness";
+import { installOnScreenKeyboardFlag } from "../../lib/onScreenKeyboard";
 import { __resetLocalApiForTests } from "../../localApi";
 import { CLIENT_SETTINGS_STORAGE_KEY } from "../../clientPersistenceStorage";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
@@ -282,6 +284,9 @@ async function mountPicker(props: {
   providers?: ReadonlyArray<ServerProvider>;
   settings?: UnifiedSettings;
   triggerVariant?: "ghost" | "outline";
+  notice?: ReactNode;
+  settingsRows?: ReactNode;
+  side?: "top" | "bottom";
 }) {
   const host = document.createElement("div");
   document.body.append(host);
@@ -306,6 +311,9 @@ async function mountPicker(props: {
       instanceEntries={instanceEntries}
       modelOptionsByInstance={modelOptionsByInstance}
       triggerVariant={props.triggerVariant}
+      notice={props.notice}
+      settings={props.settingsRows}
+      {...(props.side ? { side: props.side } : {})}
       onInstanceModelChange={onInstanceModelChange}
     />,
     host,
@@ -353,6 +361,34 @@ function getModelPickerTabText(tabId: string) {
   const tab = document.querySelector<HTMLElement>(`[data-model-picker-tab="${tabId}"]`);
   expect(tab).not.toBeNull();
   return tab!.textContent?.replace(/\s+/g, "") ?? "";
+}
+
+/** Safari's page and keyboard on iOS 27, with one tab open. */
+const SIDEWAYS_DEVICES = {
+  iPad: { width: 1180, height: 735, keyboardHeight: 422 },
+  iPhone: { width: 874, height: 338, keyboardHeight: 244 },
+} as const;
+
+/** The picker slides to its new place when the keyboard opens. */
+async function waitForPickerToStop() {
+  const picker = document.querySelector("[data-model-picker-variant]")!;
+  let previousTop: number | null = null;
+  await vi.waitFor(
+    () => {
+      const before = previousTop;
+      previousTop = picker.getBoundingClientRect().top;
+      expect(previousTop).toBe(before);
+    },
+    { interval: 200, timeout: 5_000 },
+  );
+}
+
+/** In the visible part of the page, and not cut off by the picker's own edge. */
+function expectInView(element: Element, visible: { top: number; bottom: number }) {
+  const { left, top, bottom } = element.getBoundingClientRect();
+  expect(top).toBeGreaterThanOrEqual(visible.top);
+  expect(bottom).toBeLessThanOrEqual(visible.bottom);
+  expect(element.contains(document.elementFromPoint(left + 4, bottom - 2))).toBe(true);
 }
 
 async function openModelPicker() {
@@ -777,6 +813,89 @@ describe("ProviderModelPicker", () => {
         expect(getVisibleModelNames()).toEqual(["GPT-5 Codex", "GPT-5.3 Codex"]);
       });
     } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { device: "iPad", scrolledUpBy: 0, side: "top", button: "bottom: 60px; left: 40px" },
+    { device: "iPad", scrolledUpBy: 0, side: "bottom", button: "top: 180px; left: 40px" },
+    { device: "iPhone", scrolledUpBy: 0, side: "top", button: "bottom: 60px; left: 40px" },
+    { device: "iPhone", scrolledUpBy: 244, side: "top", button: "bottom: 60px; left: 357px" },
+  ] as const)(
+    "keeps the search and its first result above the keyboard on an $device held sideways, scrolled $scrolledUpBy px, with its button at $button",
+    async ({ device, scrolledUpBy, side, button }) => {
+      const { width, height, keyboardHeight } = SIDEWAYS_DEVICES[device];
+      await page.viewport(width, height);
+      const uninstallKeyboardFlag = installOnScreenKeyboardFlag();
+      const mounted = await mountPicker({
+        activeInstanceId: CLAUDE_INSTANCE_ID,
+        model: "claude-opus-4-6",
+        lockedProvider: null,
+        side,
+        notice: <div className="h-32 shrink-0">Add agent</div>,
+        settingsRows: <div className="h-32 shrink-0">Effort</div>,
+      });
+      const trigger = document.querySelector<HTMLElement>("[data-chat-provider-model-picker]")!;
+      trigger.style.cssText = `position: fixed; ${button}`;
+
+      try {
+        await openModelPicker();
+        await fillModelPickerSearch("gpt");
+        showOnScreenKeyboard({ height: keyboardHeight, pageScrolledUpBy: scrolledUpBy });
+        await waitForPickerToStop();
+
+        for (const selector of [
+          'input[placeholder="Search models..."]',
+          "[data-model-picker-model-name]",
+        ]) {
+          expectInView(document.querySelector(selector)!, {
+            top: scrolledUpBy,
+            bottom: scrolledUpBy + height - keyboardHeight,
+          });
+        }
+
+        // The rows around the list make room for it only while the keyboard is up.
+        expect(page.getByText("Add agent").query()).not.toBeVisible();
+        expect(page.getByText("Effort").query()).not.toBeVisible();
+        vi.restoreAllMocks();
+        window.visualViewport!.dispatchEvent(new Event("resize"));
+        await expect.element(page.getByText("Add agent")).toBeVisible();
+        await expect.element(page.getByText("Effort")).toBeVisible();
+      } finally {
+        vi.restoreAllMocks();
+        uninstallKeyboardFlag();
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("keeps an agent's name field above the keyboard while you rename it on an iPhone held sideways", async () => {
+    const { width, height, keyboardHeight } = SIDEWAYS_DEVICES.iPhone;
+    await page.viewport(width, height);
+    const uninstallKeyboardFlag = installOnScreenKeyboardFlag();
+    const mounted = await mountPicker({
+      activeInstanceId: CLAUDE_INSTANCE_ID,
+      model: "claude-opus-4-6",
+      lockedProvider: null,
+      side: "top",
+      notice: <input aria-label="Agent name" className="h-9 shrink-0" />,
+    });
+    const trigger = document.querySelector<HTMLElement>("[data-chat-provider-model-picker]")!;
+    trigger.style.cssText = "position: fixed; bottom: 60px; left: 40px";
+
+    try {
+      await openModelPicker();
+      const nameField = page.getByLabelText("Agent name").element() as HTMLElement;
+      nameField.focus();
+      showOnScreenKeyboard({ height: keyboardHeight, pageScrolledUpBy: 0 });
+      await waitForPickerToStop();
+
+      expectInView(nameField, { top: 0, bottom: height - keyboardHeight });
+      expect(document.activeElement).toBe(nameField);
+    } finally {
+      vi.restoreAllMocks();
+      uninstallKeyboardFlag();
       await mounted.cleanup();
     }
   });

@@ -796,26 +796,32 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     );
   };
 
+  // The rows around the list give it their room above the keyboard of an iPad or
+  // phone on its side, unless you are typing in one (an agent's new name).
+  const rowsAroundListClassName = cn(
+    "contents",
+    props.variant !== "sheet" &&
+      "[@media(max-height:800px)]:in-data-on-screen-keyboard:not-focus-within:hidden",
+  );
+
   return (
     <TooltipProvider delay={0}>
       {/* Height hugs the visible rows; the list pane caps low and scrolls
           longer lists (favorites with 2-3 models stays tiny, Claude's 8
           scroll). The card also clamps to the positioner's
-          --available-height so rows can't extend past the window edge,
-          where the inner scroller (with overscroll-contain) would leave
-          them unreachable. --keyboard-inset (set by ProviderModelPicker
-          while an overlay keyboard is up) shrinks the cap so the lifted
-          popup's top edge stays on screen. */}
+          --available-height so rows can't extend past the window edge or
+          under an on-screen keyboard, where the inner scroller (with
+          overscroll-contain) would leave them unreachable. */}
       <div
         data-model-picker-variant={props.variant ?? "popover"}
         className={cn(
           "relative flex flex-col overflow-hidden text-popover-foreground",
           props.variant === "sheet"
             ? "min-h-0 w-full flex-1"
-            : "max-h-[calc(var(--available-height)-var(--keyboard-inset,0px))] w-screen max-w-[26rem] rounded-lg border bg-popover not-dark:bg-clip-padding shadow-lg/5 before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
+            : "max-h-(--available-height) w-screen max-w-[26rem] rounded-lg border bg-popover not-dark:bg-clip-padding shadow-lg/5 before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
         )}
       >
-        {props.notice}
+        <div className={rowsAroundListClassName}>{props.notice}</div>
         <Combobox
           inline
           items={orderedModelKeys}
@@ -1004,7 +1010,14 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       return searchGroups.map((group) => {
                         return (
                           <Fragment key={group.entry.instanceId}>
-                            <div className="flex items-center gap-1.5 px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground">
+                            <div
+                              className={cn(
+                                "flex items-center gap-1.5 px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground",
+                                // A phone on its side has room for one row here: a model.
+                                props.variant !== "sheet" &&
+                                  "[@media(max-height:560px)]:in-data-on-screen-keyboard:hidden",
+                              )}
+                            >
                               <ProviderInstanceIcon
                                 account={group.entry}
                                 className="size-3"
@@ -1044,7 +1057,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             </div>
           </div>
         </Combobox>
-        {props.footer}
+        <div className={rowsAroundListClassName}>{props.footer}</div>
       </div>
     </TooltipProvider>
   );
