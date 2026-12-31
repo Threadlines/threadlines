@@ -23,7 +23,19 @@ export function BrowserSplitHandle({
   const draggingRef = useRef(false);
   const [dragging, setDragging] = useState(false);
 
+  const endDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    draggingRef.current = false;
+    setDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }, []);
+
   const handlePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    // A right press opens a menu, which takes the release with it.
+    if (event.button !== 0) {
+      return;
+    }
     draggingRef.current = true;
     setDragging(true);
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -32,6 +44,11 @@ export function BrowserSplitHandle({
   const handlePointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       if (!draggingRef.current) {
+        return;
+      }
+      // The release never arrived.
+      if (event.buttons === 0) {
+        endDrag(event);
         return;
       }
       const row = event.currentTarget.parentElement;
@@ -47,16 +64,8 @@ export function BrowserSplitHandle({
         orientation === "vertical" ? event.clientX - bounds.left : event.clientY - bounds.top;
       onChange(clampBrowserSplitFraction(offset / extent));
     },
-    [onChange, orientation],
+    [endDrag, onChange, orientation],
   );
-
-  const endDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    draggingRef.current = false;
-    setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-  }, []);
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -105,6 +114,9 @@ export function BrowserSplitHandle({
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        // A release the page never hears still ends capture, and the layer above
+        // must not outlive it: it covers the whole window.
+        onLostPointerCapture={endDrag}
         onKeyDown={handleKeyDown}
       />
     </>
