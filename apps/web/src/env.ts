@@ -31,6 +31,18 @@ export function isIosHomeScreenApp(): boolean {
 }
 
 /**
+ * Whether this is an iPhone or iPad, in any browser: they all use Safari's
+ * engine. An iPad mostly reports itself as a Mac, and no Mac has a touch screen.
+ */
+export function isAppleTouchScreen(): boolean {
+  const { userAgent, maxTouchPoints } = navigator;
+  return (
+    /\b(?:iPhone|iPad|iPod)\b/u.test(userAgent) ||
+    (/\bMacintosh\b/u.test(userAgent) && maxTouchPoints > 1)
+  );
+}
+
+/**
  * Whether this is an iPhone (or iPod touch), in Safari, the home-screen app or
  * another iOS browser. iPads report themselves as Macs, so they never match.
  */

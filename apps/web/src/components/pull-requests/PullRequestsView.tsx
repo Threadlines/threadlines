@@ -101,7 +101,6 @@ import {
   pullRequestEntryHost,
   pullRequestEntryKey,
   pullRequestEntryRepository,
-  pullRequestFilterChips,
   pullRequestProjectFacets,
   reconcilePullRequestFilters,
   requiresHostSignIn,
@@ -114,6 +113,7 @@ import {
   type PullRequestSelection,
   type PullRequestSort,
 } from "./pullRequests.logic";
+import { pullRequestFilterChips } from "./pullRequestFilterChips";
 import {
   buildPullRequestReleaseSections,
   describeEmptyPullRequestReleaseSummaryBucket,
