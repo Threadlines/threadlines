@@ -908,6 +908,7 @@ const make = Effect.gen(function* () {
       // By turn, because the range diff misses a file one turn created and a later
       // one removed, and a turn's snapshot also has files that turn never changed.
       const blocked = new Set(conflicts.map(({ path }) => path));
+      const reverted = new Set(revertedPaths.map(normalizeCheckpointFilePath));
       yield* checkpointStore.unstageRevertedPaths({
         cwd: context.cwd,
         before: targetCommit,
@@ -920,7 +921,9 @@ const make = Effect.gen(function* () {
         created: undone.flatMap(({ files }) =>
           files
             .filter(({ kind, previousPath }) => kind === "add" || previousPath)
-            .map(({ path }) => path),
+            .map(({ path }) => path)
+            // A file that was already gone may still have the user's draft staged.
+            .filter((path) => reverted.has(normalizeCheckpointFilePath(path))),
         ),
       });
       yield* Effect.logInfo("selective revert applied", {
