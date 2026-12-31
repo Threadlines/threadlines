@@ -131,8 +131,12 @@ export const SETTINGS_RESTORE_ENTRIES: ReadonlyArray<SettingsRestoreEntry> = [
   {
     home: "threads.agent",
     label: "New thread agent",
-    changed: ({ settings }) => settings.newThreadModelSelection !== null,
-    patch: { newThreadModelSelection: DEFAULT_UNIFIED_SETTINGS.newThreadModelSelection },
+    changed: ({ settings }) =>
+      settings.newThreadModelSelection !== null || settings.newThreadAgentRole !== null,
+    patch: {
+      newThreadModelSelection: DEFAULT_UNIFIED_SETTINGS.newThreadModelSelection,
+      newThreadAgentRole: DEFAULT_UNIFIED_SETTINGS.newThreadAgentRole,
+    },
   },
   {
     home: "threads.room",

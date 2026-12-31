@@ -1622,6 +1622,13 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   /**
+   * The user's name for that agent in a new thread's room. Ignored while a
+   * new thread starts with no other agents.
+   */
+  newThreadAgentRole: Schema.NullOr(RoomAgentRole).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /**
    * Agents every new thread starts with, beside its own: a room from the
    * first message (rooms have no revert). Ignored while Rooms is off.
    */
@@ -1884,6 +1891,7 @@ export const ServerSettingsPatch = Schema.Struct({
   // Whole values, replaced as sent: a new default never keeps an old one's
   // reasoning, and the list is the whole list.
   newThreadModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  newThreadAgentRole: Schema.optionalKey(Schema.NullOr(RoomAgentRole)),
   newThreadRoomAgents: Schema.optionalKey(Schema.Array(NewThreadRoomAgent)),
   newThreadRuntimeMode: Schema.optionalKey(RuntimeMode),
   newThreadInteractionMode: Schema.optionalKey(ProviderInteractionMode),

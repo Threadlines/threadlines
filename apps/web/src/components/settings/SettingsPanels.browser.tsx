@@ -85,6 +85,7 @@ import {
   __resetEnvironmentApiOverridesForTests,
   __setEnvironmentApiOverrideForTests,
 } from "../../environmentApi";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { __resetLocalApiForTests } from "../../localApi";
 import { useStore } from "../../store";
 import { useTerminalStateStore } from "../../terminalStateStore";
@@ -4489,6 +4490,7 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     skills: [],
   });
   const astra = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" };
+  const sol = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" };
 
   const mountWith = async (
     settings: Partial<ServerConfig["settings"]>,
@@ -4779,6 +4781,73 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     await expect
       .element(page.getByText("No other agents. New threads start with one agent."))
       .toBeInTheDocument();
+  });
+
+  it("makes another agent the main one, each keeping its reasoning and name", async () => {
+    const solHigh = { ...sol, options: [{ id: "reasoningEffort", value: "high" }] };
+    const updateSettings = await mountWith({
+      newThreadModelSelection: solHigh,
+      newThreadAgentRole: "Builder",
+      newThreadRoomAgents: [{ modelSelection: astra, role: "Reviewer" }, { modelSelection: astra }],
+    });
+
+    await page.getByRole("button", { name: "Make main, agent 1" }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({
+        newThreadModelSelection: astra,
+        newThreadAgentRole: "Reviewer",
+        newThreadRoomAgents: [
+          { modelSelection: solHigh, role: "Builder" },
+          { modelSelection: astra },
+        ],
+      });
+    });
+    await expect
+      .element(page.getByRole("textbox", { name: "Name for the main agent" }))
+      .toHaveValue("Reviewer");
+    await expect
+      .element(page.getByRole("textbox", { name: "Name for agent 1" }))
+      .toHaveValue("Builder");
+  });
+
+  it.each([
+    {
+      which: "takes the new main agent's place",
+      lastUsed: sol,
+      role: null,
+      left: [{ modelSelection: sol }],
+    },
+    { which: "isn't listed twice", lastUsed: astra, role: null, left: [] },
+    {
+      which: "keeps its own name on the same model",
+      lastUsed: astra,
+      role: "Builder",
+      left: [{ modelSelection: astra, role: "Builder" }],
+    },
+  ])("makes an agent main over Last used, whose model $which", async ({ lastUsed, role, left }) => {
+    useComposerDraftStore.setState({
+      stickyActiveProvider: lastUsed.instanceId,
+      stickyModelSelectionByProvider: { [lastUsed.instanceId]: lastUsed },
+    });
+    onTestFinished(() => {
+      useComposerDraftStore.setState({
+        stickyActiveProvider: null,
+        stickyModelSelectionByProvider: {},
+      });
+    });
+    const updateSettings = await mountWith({
+      newThreadAgentRole: role,
+      newThreadRoomAgents: [{ modelSelection: astra }],
+    });
+
+    await page.getByRole("button", { name: "Make main, agent 1" }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({
+        newThreadModelSelection: astra,
+        newThreadAgentRole: null,
+        newThreadRoomAgents: left,
+      });
+    });
   });
 
   it("lists the backups in order, moves one up and removes one", async () => {

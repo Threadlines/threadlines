@@ -1971,7 +1971,7 @@ const ROWS = [
     parent: "threads.newThreads",
     title: "Agent",
     about: "The agent and model new threads start with.",
-    keywords: ["default model"],
+    keywords: ["default model", "main agent"],
     ...editableServerModel("newThreadModelSelection", {
       role: "newThreads",
       noneLabel: "Last used",

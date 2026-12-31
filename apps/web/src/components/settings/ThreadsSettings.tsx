@@ -45,7 +45,11 @@ import {
   resolveDefaultTextGenerationBackupModelSelectionState,
   resolveTextGenerationBackupModelSelectionState,
 } from "../../modelSelection";
-import { canRunOnComputer } from "../../newThreadDefaults";
+import {
+  canRunOnComputer,
+  fallbackNewThreadModelSelection,
+  lastUsedSelection,
+} from "../../newThreadDefaults";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
 import { useServerProviders } from "../../rpc/serverState";
 import { runtimeModeConfig } from "../../runtimeModeOptions";
@@ -193,6 +197,33 @@ function unusableDefaultNote(
   return entry ? `${name} is turned off. ${fallback}` : `${name} isn't set up here. ${fallback}`;
 }
 
+/** The user's name for a default agent. An empty one clears it. */
+function AgentNameInput({
+  name,
+  label,
+  onChange,
+}: {
+  name: string | null;
+  label: string;
+  onChange: (name: string | null) => void;
+}) {
+  return (
+    <DraftInput
+      size="sm"
+      className="w-32 text-[13px]"
+      value={name ?? ""}
+      placeholder="Name"
+      maxLength={ROOM_AGENT_ROLE_MAX_LENGTH}
+      spellCheck={false}
+      aria-label={label}
+      onCommit={(typed) => {
+        const next = typed.trim().slice(0, ROOM_AGENT_ROLE_MAX_LENGTH) || null;
+        if (next !== name) onChange(next);
+      }}
+    />
+  );
+}
+
 /** The model and reasoning a new thread starts with, or the device's last used. */
 export function NewThreadAgentRow() {
   const settings = useSettings();
@@ -200,6 +231,9 @@ export function NewThreadAgentRow() {
   const serverProviders = useServerProviders();
   const instanceEntries = deriveDisplayProviderInstanceEntries(serverProviders);
   const selection = settings.newThreadModelSelection;
+  const role = settings.newThreadAgentRole;
+  // A name tells the main agent from the others, so it needs others.
+  const inRoom = roomsEnabledFor(settings) && settings.newThreadRoomAgents.length > 0;
   // Where the picker opens: a provider that is turned on.
   const firstInstanceId = (instanceEntries.find((entry) => entry.enabled) ?? instanceEntries[0])
     ?.instanceId;
@@ -217,35 +251,48 @@ export function NewThreadAgentRow() {
       description={
         selection === null
           ? "New threads start with the model you picked last on this device."
-          : "Every new thread starts with this model and reasoning."
+          : inRoom
+            ? "The main agent in every new thread."
+            : "Every new thread starts with this model and reasoning."
       }
       status={unusable}
       resetAction={
-        selection !== null ? (
+        selection !== null || (inRoom && role !== null) ? (
           <SettingResetButton
             label="new thread agent"
-            onClick={() => updateSettings({ newThreadModelSelection: null })}
+            onClick={() =>
+              updateSettings({ newThreadModelSelection: null, newThreadAgentRole: null })
+            }
           />
         ) : null
       }
       control={
         selection !== null || firstInstanceId !== undefined ? (
-          <ModelSelectionControl
-            selection={
-              selection ??
-              createModelSelection(firstInstanceId ?? ProviderInstanceId.make("codex"), "")
-            }
-            settings={settings}
-            serverProviders={serverProviders}
-            instanceEntries={instanceEntries}
-            onSelectionChange={(next) => updateSettings({ newThreadModelSelection: next })}
-            leadingChoice={{
-              label: "Last used",
-              description: "Whatever you picked last on this device",
-              selected: selection === null,
-              onSelect: () => updateSettings({ newThreadModelSelection: null }),
-            }}
-          />
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:justify-end">
+            <ModelSelectionControl
+              selection={
+                selection ??
+                createModelSelection(firstInstanceId ?? ProviderInstanceId.make("codex"), "")
+              }
+              settings={settings}
+              serverProviders={serverProviders}
+              instanceEntries={instanceEntries}
+              onSelectionChange={(next) => updateSettings({ newThreadModelSelection: next })}
+              leadingChoice={{
+                label: "Last used",
+                description: "Whatever you picked last on this device",
+                selected: selection === null,
+                onSelect: () => updateSettings({ newThreadModelSelection: null }),
+              }}
+            />
+            {inRoom ? (
+              <AgentNameInput
+                name={role}
+                label="Name for the main agent"
+                onChange={(next) => updateSettings({ newThreadAgentRole: next })}
+              />
+            ) : null}
+          </div>
         ) : null
       }
     />
@@ -305,6 +352,34 @@ export function NewThreadRoomRow() {
   const replaceAt = (index: number, agent: NewThreadRoomAgent) =>
     write(agents.map((current, at) => (at === index ? agent : current)));
 
+  /**
+   * Trades an agent's place with the main one's, each keeping its model,
+   * reasoning and name, as Make main agent does on a new thread. "Last used"
+   * stands for the model a new thread here would start with now: that one
+   * joins the list, unless it has no name and is the model being made main.
+   */
+  const makeMain = (index: number, agent: NewThreadRoomAgent) => {
+    const { newThreadModelSelection: chosen, newThreadAgentRole: role } = settings;
+    const lastUsed = lastUsedSelection();
+    const previous =
+      chosen ??
+      (lastUsed !== null && canRunOnComputer(serverProviders, lastUsed.instanceId)
+        ? lastUsed
+        : fallbackNewThreadModelSelection({ settings, providers: serverProviders }));
+    const alreadyListed =
+      chosen === null &&
+      role === null &&
+      previous.instanceId === agent.modelSelection.instanceId &&
+      previous.model === agent.modelSelection.model;
+    updateSettings({
+      newThreadModelSelection: agent.modelSelection,
+      newThreadAgentRole: agent.role ?? null,
+      newThreadRoomAgents: alreadyListed
+        ? agents.toSpliced(index, 1)
+        : agents.with(index, { modelSelection: previous, ...(role !== null ? { role } : {}) }),
+    });
+  };
+
   return (
     <SettingsRow
       place="threads.room"
@@ -357,31 +432,36 @@ export function NewThreadRoomRow() {
                           replaceAt(index, { ...agent, modelSelection })
                         }
                       />
-                      <DraftInput
-                        size="sm"
-                        className="w-32 text-[13px]"
-                        value={agent.role ?? ""}
-                        placeholder="Name"
-                        maxLength={ROOM_AGENT_ROLE_MAX_LENGTH}
-                        spellCheck={false}
-                        aria-label={`Name for agent ${index + 1}`}
-                        onCommit={(typed) => {
-                          const role = typed.trim().slice(0, ROOM_AGENT_ROLE_MAX_LENGTH);
+                      <AgentNameInput
+                        name={agent.role ?? null}
+                        label={`Name for agent ${index + 1}`}
+                        onChange={(role) => {
                           const { role: _previous, ...rest } = agent;
-                          if ((agent.role ?? "") === role) return;
-                          replaceAt(index, role.length > 0 ? { ...rest, role } : rest);
+                          replaceAt(index, role !== null ? { ...rest, role } : rest);
                         }}
                       />
-                      <Button
-                        type="button"
-                        size="icon-xs"
-                        variant="ghost"
-                        className="ms-auto text-muted-foreground hover:text-foreground"
-                        aria-label={`Remove agent ${index + 1}`}
-                        onClick={() => write(agents.filter((_, at) => at !== index))}
-                      >
-                        <XIcon className="size-3.5" />
-                      </Button>
+                      <div className="ms-auto flex shrink-0 items-center gap-0.5">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-foreground"
+                          aria-label={`Make main, agent ${index + 1}`}
+                          onClick={() => makeMain(index, agent)}
+                        >
+                          Make main
+                        </Button>
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-foreground"
+                          aria-label={`Remove agent ${index + 1}`}
+                          onClick={() => write(agents.filter((_, at) => at !== index))}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
                     </div>
                     {unusable ? (
                       <p className="ps-2 text-[11.5px] text-muted-foreground">{unusable}</p>

@@ -85,6 +85,8 @@ export function canRunOnComputer(
 /** The computer's defaults that can run there; Rooms off means no agents. */
 export function resolveNewThreadDefaults(config: ComputerConfig): {
   readonly modelSelection: ModelSelection | null;
+  /** The name of the thread's own agent, when other agents start beside it. */
+  readonly agentRole: string | undefined;
   readonly roomAgents: ReadonlyArray<NewThreadRoomAgent>;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
@@ -102,6 +104,7 @@ export function resolveNewThreadDefaults(config: ComputerConfig): {
     : [];
   return {
     modelSelection,
+    agentRole: roomAgents.length > 0 ? (settings.newThreadAgentRole ?? undefined) : undefined,
     roomAgents,
     runtimeMode: settings.newThreadRuntimeMode,
     interactionMode: settings.newThreadInteractionMode,
@@ -416,6 +419,7 @@ export async function applyNewThreadDefaultsToDraft(
         primaryModelSelection,
         instanceEntries: deriveDisplayProviderInstanceEntries(config.providers),
       }),
+      ...(defaults.agentRole !== undefined ? { agentRole: defaults.agentRole } : {}),
     };
   }
   store.applyNewThreadDefaults(
