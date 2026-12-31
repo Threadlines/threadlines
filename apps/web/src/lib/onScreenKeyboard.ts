@@ -83,7 +83,7 @@ export function readVisualViewportInset(edge: VisualViewportEdge): number {
   }
   return Math.max(
     0,
-    Math.round(window.innerHeight - viewport.height - readReportedOffsetTop(viewport)),
+    Math.round(fullWindowHeight() - viewport.height - readReportedOffsetTop(viewport)),
   );
 }
 

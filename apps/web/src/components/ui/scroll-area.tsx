@@ -5,6 +5,9 @@ import { useEffect, useRef } from "react";
 
 import { cn } from "~/lib/utils";
 
+/** How far each edge of a scrolling area fades (the `--fade-size` below), in px. */
+const FADE_SIZE_PX = 24;
+
 function ScrollArea({
   className,
   children,
@@ -16,6 +19,7 @@ function ScrollArea({
   contentClassName,
   viewportTabIndex,
   horizontalWheelScroll = false,
+  keepFocusInView = false,
   ...props
 }: ScrollAreaPrimitive.Root.Props & {
   /**
@@ -44,6 +48,12 @@ function ScrollArea({
    * only overflow sideways. Use "unmodified" to keep browser gestures such
    * as Shift+wheel and pinch-to-zoom native. */
   horizontalWheelScroll?: boolean | "unmodified";
+  /**
+   * Keep the focused field in view when the area gets shorter: a keyboard
+   * opening for the field just tapped can cut the area off above it. A field
+   * you had already scrolled away from stays out of view.
+   */
+  keepFocusInView?: boolean;
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
 
@@ -77,6 +87,39 @@ function ScrollArea({
       viewport.removeEventListener("wheel", onWheel);
     };
   }, [horizontalWheelScroll]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!keepFocusInView || viewport === null) {
+      return;
+    }
+    let height = viewport.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const heightBefore = height;
+      height = viewport.clientHeight;
+      const focused = document.activeElement;
+      if (height >= heightBefore || focused === null || !viewport.contains(focused)) {
+        return;
+      }
+      const area = viewport.getBoundingClientRect();
+      const field = focused.getBoundingClientRect();
+      const wasInView = field.top < area.top + heightBefore && field.bottom > area.top;
+      if (!wasInView) {
+        return;
+      }
+      // Clear of the faded edges, or centered when there is no room for both.
+      const margin = Math.max(0, Math.min(FADE_SIZE_PX, (height - field.height) / 2));
+      const hiddenBelow = field.bottom + margin - area.bottom;
+      const roomAbove = field.top - margin - area.top;
+      // Not scrollIntoView, which would also scroll the page Safari has just
+      // scrolled for the keyboard.
+      viewport.scrollTop += Math.max(0, Math.min(hiddenBelow, roomAbove));
+    });
+    observer.observe(viewport);
+    return () => {
+      observer.disconnect();
+    };
+  }, [keepFocusInView]);
 
   return (
     <ScrollAreaPrimitive.Root
