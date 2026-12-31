@@ -206,10 +206,12 @@ import {
   useTurnSlide,
 } from "./sidebar/useInboxTurns";
 import {
+  dropLostIdleRows,
   foldIdleRows,
   INBOX_TURNS,
   type InboxTurn,
   keepOpenTurnListed,
+  lostComputersToHide,
   partTurnsByGroup,
   startedWorkSince,
 } from "./sidebar/yourTurn.logic";
@@ -233,6 +235,7 @@ import { useListNewThreadStore } from "./sidebar/listNewThreadStore";
 import { useGeneralChats } from "./chats/useGeneralChats";
 import { useGeneralChatsInThreads } from "./chats/generalChatsPlacement";
 import { lazyWithPreload } from "../lib/lazyWithPreload";
+import { useUnreachableComputers } from "../lib/unreachableComputers";
 import { AttentionCounts } from "./sidebar/AttentionCounts";
 import { ProjectFavicon } from "./ProjectFavicon";
 import { isRoom } from "../rooms";
@@ -1265,17 +1268,27 @@ export default function Sidebar() {
     [environmentScopeOptions, inboxGroupOrder, turnsByComputer],
   );
   const computerOrder = useHeldValue(computerOrderNow, turnHold);
-  const turnRows = useMemo(
+  // A computer that went offline takes its idle threads out of the list until
+  // it is back, though not while the rows are held under the pointer.
+  const unreachableComputers = useUnreachableComputers();
+  const lostComputersNow = useMemo(
     () =>
-      arrangedTurnRows === null || computerOrder === null
-        ? arrangedTurnRows
-        : partTurnsByGroup(
-            arrangedTurnRows,
-            (row) => inboxLiveGroupKey("computer", row),
-            computerOrder,
-          ),
-    [arrangedTurnRows, computerOrder],
+      lostComputersToHide(environmentScopeOptions, unreachableComputers, scopedEnvironmentIdValue),
+    [environmentScopeOptions, scopedEnvironmentIdValue, unreachableComputers],
   );
+  const lostComputers = useHeldValue(lostComputersNow, turnHold);
+  const turnRows = useMemo(() => {
+    if (arrangedTurnRows === null) return null;
+    const rows = dropLostIdleRows(arrangedTurnRows, {
+      lostComputers,
+      staysShown: (row) =>
+        inboxLiveRowHolds(row, openInboxKey) || inboxLiveRowHolds(row, renamingThreadKey),
+    });
+    return computerOrder === null
+      ? rows
+      : partTurnsByGroup(rows, (row) => inboxLiveGroupKey("computer", row), computerOrder);
+  }, [arrangedTurnRows, computerOrder, lostComputers, openInboxKey, renamingThreadKey]);
+  const hidesEveryRow = turnRows?.length === 0 && arrangedTurnRows?.length !== 0;
   const turnRowByKey = useMemo(
     () =>
       turnRows === null
@@ -2910,11 +2923,13 @@ export default function Sidebar() {
                           <span className="text-[11px] text-muted-foreground/60">
                             {!hasWorkspaceProjects
                               ? "No projects yet"
-                              : roomsFilterActive
-                                ? // Wrapped rooms may still list below, so
-                                  // this speaks only for the active ones.
-                                  "No active rooms"
-                                : "No threads yet"}
+                              : hidesEveryRow
+                                ? "Threads on offline computers are hidden"
+                                : roomsFilterActive
+                                  ? // Wrapped rooms may still list below, so
+                                    // this speaks only for the active ones.
+                                    "No active rooms"
+                                  : "No threads yet"}
                           </span>
                           {hasWorkspaceProjects ? null : (
                             <button

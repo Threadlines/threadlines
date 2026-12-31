@@ -5,8 +5,10 @@ import type { SidebarThreadSummary } from "../../types";
 import { COMPLETED_PILL, type InboxLiveRow, type ThreadStatusPill } from "../Sidebar.logic";
 import {
   arrangeByTurn,
+  dropLostIdleRows,
   foldIdleRows,
   keepOpenTurnListed,
+  lostComputersToHide,
   nextOpenTurn,
   NO_OPEN_TURN,
   partTurnsByGroup,
@@ -332,6 +334,42 @@ describe("the thread open in the chat", () => {
     expect(keepOpenTurnListed([filed], open)[0]).toMatchObject({ isDone: false, doneAt: null });
     const wrapped = [{ ...filed, wrappedByUser: true }];
     expect(keepOpenTurnListed(wrapped, open)).toBe(wrapped);
+  });
+});
+
+describe("threads on a computer that went offline", () => {
+  const on = (computer: string, key: string, status: ThreadStatusPill | null = null) =>
+    entry(key, status, { thread: { environmentId: EnvironmentId.make(computer) } });
+
+  it("leave Idle, unless a row holds a thread that is still in reach or has to stay", () => {
+    const rows = arrange([
+      row(on("windows", "win-asks", pill("Awaiting Input"))),
+      row(on("mac", "mac-idle"), [on("windows", "win-child")]),
+      row(on("windows", "win-idle")),
+      row(on("windows", "win-family"), [on("windows", "win-child-2")]),
+      row(on("windows", "win-parent"), [on("mac", "mac-child")]),
+      row(on("windows", "win-open")),
+    ]);
+    const kept = dropLostIdleRows(rows, {
+      lostComputers: new Set(["windows"]),
+      staysShown: (item) => item.entry.threadKey === "win-open",
+    });
+    expect(drawn(kept)).toEqual([
+      "yours win-asks",
+      "idle mac-idle",
+      "idle win-parent",
+      "idle win-open",
+    ]);
+  });
+
+  it("stay when the user picked one computer, or when none is in reach", () => {
+    const computer = (environmentId: string, isPrimary = false) => ({ environmentId, isPrimary });
+    const lost = new Set(["windows", "studio"]);
+    const all = [computer("mac", true), computer("windows"), computer("studio")];
+    expect([...lostComputersToHide(all, lost, null)]).toEqual(["windows", "studio"]);
+    expect(lostComputersToHide(all, lost, "windows").size).toBe(0);
+    // A phone, which is no computer in the list itself.
+    expect(lostComputersToHide(all.slice(1), lost, null).size).toBe(0);
   });
 });
 
