@@ -1,6 +1,7 @@
 import { type CSSProperties, useCallback, useSyncExternalStore } from "react";
 
 import {
+  isOnScreenKeyboardOpen,
   readVisualViewportInset,
   type VisualViewportEdge,
   watchOnScreenKeyboard,
@@ -10,14 +11,12 @@ function getServerSnapshot(): number {
   return 0;
 }
 
+function subscribeToNothing(): () => void {
+  return () => {};
+}
+
 function useVisualViewportInset(edge: VisualViewportEdge, enabled: boolean): number {
-  const subscribe = useCallback(
-    (callback: () => void) => {
-      if (!enabled) return () => {};
-      return watchOnScreenKeyboard(callback);
-    },
-    [enabled],
-  );
+  const subscribe = enabled ? watchOnScreenKeyboard : subscribeToNothing;
 
   const getSnapshot = useCallback(() => {
     if (!enabled || typeof window === "undefined") return 0;
@@ -28,15 +27,18 @@ function useVisualViewportInset(edge: VisualViewportEdge, enabled: boolean): num
 }
 
 /**
- * Height (px) of the layout viewport's bottom edge covered by the on-screen
- * keyboard. Non-zero only on browsers where the keyboard overlays the page
- * instead of resizing it (iOS Safari); with `interactive-widget=
- * resizes-content` honored (Android Chrome) the layout viewport shrinks and
- * this stays 0. Pass `enabled: false` to skip the viewport listeners while
- * the caller's overlay is closed.
+ * Whether an on-screen keyboard is over the page. True only on browsers where
+ * the keyboard overlays the page instead of resizing it (iOS Safari); with
+ * `interactive-widget=resizes-content` honored (Android Chrome) the layout
+ * viewport shrinks and this stays false. Pass `enabled: false` to skip the
+ * viewport listeners while the caller's overlay is closed.
  */
-export function useOnScreenKeyboardInset(enabled: boolean): number {
-  return useVisualViewportInset("bottom", enabled);
+export function useOnScreenKeyboardOpen(enabled: boolean): boolean {
+  return useSyncExternalStore(
+    enabled ? watchOnScreenKeyboard : subscribeToNothing,
+    () => enabled && isOnScreenKeyboardOpen(),
+    () => false,
+  );
 }
 
 /**

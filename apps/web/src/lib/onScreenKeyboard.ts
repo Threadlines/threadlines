@@ -101,6 +101,14 @@ function readOnScreenKeyboardHeight(): number {
 const ON_SCREEN_KEYBOARD_MIN_HEIGHT_PX = 120;
 
 /**
+ * Whether an on-screen keyboard is over the page, wherever Safari has scrolled
+ * it: scrolled all the way up, the page has nothing left behind the keyboard.
+ */
+export function isOnScreenKeyboardOpen(): boolean {
+  return readOnScreenKeyboardHeight() >= ON_SCREEN_KEYBOARD_MIN_HEIGHT_PX;
+}
+
+/**
  * Stops the page jumping while you type on an iPhone or iPad. To show the
  * message box above the keyboard, Safari scrolls the page, and on iOS 27 it
  * reports that scroll as `visualViewport.offsetTop` as well. The box's editor
@@ -157,10 +165,7 @@ export function installOnScreenKeyboardFlag(): () => void {
   }
   const root = document.documentElement;
   const sync = () => {
-    root.toggleAttribute(
-      ON_SCREEN_KEYBOARD_ATTRIBUTE,
-      readOnScreenKeyboardHeight() >= ON_SCREEN_KEYBOARD_MIN_HEIGHT_PX,
-    );
+    root.toggleAttribute(ON_SCREEN_KEYBOARD_ATTRIBUTE, isOnScreenKeyboardOpen());
   };
   sync();
   const stopWatching = watchOnScreenKeyboard(sync);

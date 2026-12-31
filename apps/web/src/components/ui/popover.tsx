@@ -30,6 +30,7 @@ function PopoverPopup({
   anchor,
   collisionAvoidance,
   collisionPadding: requestedCollisionPadding,
+  sticky,
   ...props
 }: PopoverPrimitive.Popup.Props & {
   /**
@@ -50,6 +51,8 @@ function PopoverPopup({
   collisionAvoidance?: PopoverPrimitive.Positioner.Props["collisionAvoidance"];
   /** The closest the popup may come to a screen edge (and to a screen's side strips). */
   collisionPadding?: PopoverPrimitive.Positioner.Props["collisionPadding"];
+  /** Stay on screen when the anchor leaves it, covering the anchor if need be. */
+  sticky?: PopoverPrimitive.Positioner.Props["sticky"];
   positionerClassName?: string;
 }) {
   const collisionPadding = useCollisionPadding(requestedCollisionPadding);
@@ -63,17 +66,23 @@ function PopoverPopup({
         collisionPadding={collisionPadding}
         className={cn(
           "z-50 h-(--positioner-height) w-(--positioner-width) max-w-(--available-width) transition-[top,left,right,bottom,transform] data-instant:transition-none",
+          // --positioner-height is measured once, on opening. Fitting the popup
+          // to what is on screen takes the height it has now.
+          sticky && "h-auto max-h-(--available-height)",
           positionerClassName,
         )}
         data-slot="popover-positioner"
         side={side}
         sideOffset={sideOffset}
+        sticky={sticky}
       >
         <PopoverPrimitive.Popup
           className={cn(
             "relative flex h-(--popup-height,auto) w-(--popup-width,auto) origin-(--transform-origin) rounded-lg border bg-popover not-dark:bg-clip-padding text-popover-foreground elevate-popover outline-none transition-[width,height,scale,opacity] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] has-data-[slot=calendar]:rounded-xl has-data-[slot=calendar]:before:rounded-[calc(var(--radius-xl)-1px)] data-starting-style:scale-98 data-starting-style:opacity-0 dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
             tooltipStyle &&
               "w-fit text-balance rounded-md text-xs shadow-md/5 before:rounded-[calc(var(--radius-md)-1px)]",
+            // In the positioner's flow, so that it has the popup's height.
+            sticky && "relative!",
             className,
           )}
           data-slot="popover-popup"
