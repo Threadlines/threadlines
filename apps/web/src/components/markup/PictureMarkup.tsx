@@ -7,6 +7,7 @@
 import { EraserIcon, PaperclipIcon, PencilIcon, Trash2Icon, Undo2Icon } from "lucide-react";
 import { type PointerEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 
+import { isInputMethodKey } from "~/lib/inputMethod";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -328,7 +329,7 @@ export function PictureMarkup(props: {
           value={note}
           onChange={(event) => setNote(event.currentTarget.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+            if (event.key === "Enter" && !isInputMethodKey(event.nativeEvent)) {
               event.preventDefault();
               void attach();
             }

@@ -420,7 +420,8 @@ export function buildDrawOverlayScript(
     cancelBtn.addEventListener("click", cancel);
     input.addEventListener("keydown", (event) => {
       event.stopPropagation();
-      if (event.key === "Enter") {
+      // An input method's Enter only picks its word.
+      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
         attach();
       } else if (event.key === "Escape") {
