@@ -18,6 +18,15 @@ const VISIBLE_PAGE_MIN_SHARE_OF_WINDOW = 0.1;
 let readReportedOffsetTop = (viewport: VisualViewport): number => viewport.offsetTop;
 
 /**
+ * The window's height with nothing taken off for a keyboard. iOS 27 shrinks
+ * `innerHeight` along with the visual viewport once it scrolls the page above
+ * the keyboard; the page's own height stays full.
+ */
+function fullWindowHeight(): number {
+  return Math.max(window.innerHeight, document.documentElement.clientHeight);
+}
+
+/**
  * The visual viewport, when what it has lost can be an on-screen keyboard's
  * doing. Pinch zoom shrinks it too, so only a 1:1 scale counts, and so does
  * only a viewport that still shows some of the page.
@@ -27,7 +36,7 @@ function keyboardVisualViewport(): VisualViewport | null {
   if (
     !viewport ||
     Math.abs(viewport.scale - 1) > 0.01 ||
-    viewport.height < window.innerHeight * VISIBLE_PAGE_MIN_SHARE_OF_WINDOW
+    viewport.height < fullWindowHeight() * VISIBLE_PAGE_MIN_SHARE_OF_WINDOW
   ) {
     return null;
   }
@@ -81,7 +90,7 @@ export function readVisualViewportInset(edge: VisualViewportEdge): number {
 /** The visual viewport's whole shrink, whichever edge Safari scrolled it from. */
 function readOnScreenKeyboardHeight(): number {
   const viewport = keyboardVisualViewport();
-  return viewport ? Math.max(0, Math.round(window.innerHeight - viewport.height)) : 0;
+  return viewport ? Math.max(0, Math.round(fullWindowHeight() - viewport.height)) : 0;
 }
 
 /**
