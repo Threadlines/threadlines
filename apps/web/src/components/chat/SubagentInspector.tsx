@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import { composerSendShortcutsEnabled } from "../../composerSendShortcuts";
+import { enterSends } from "../../composerSendShortcuts";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { formatContextWindowTokensCompact } from "../../lib/contextWindow";
 import { useServerProviders } from "../../rpc/serverState";
@@ -610,7 +610,7 @@ function SubagentInputComposer({
           disabled={sending}
           onChange={(event) => setSubagentDraft(draftKey, event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && composerSendShortcutsEnabled()) {
+            if (event.key === "Enter" && enterSends(event)) {
               event.preventDefault();
               void submit();
             }

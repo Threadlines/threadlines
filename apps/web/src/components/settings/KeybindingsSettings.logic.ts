@@ -17,7 +17,7 @@ import {
   appCommandTitle,
   type AppCommandGroup,
 } from "@threadlines/shared/appCommands";
-import { composerSendShortcutsEnabled } from "../../composerSendShortcuts";
+import { plainEnterSends } from "../../composerSendShortcuts";
 
 export type KeybindingSource = "Default" | "Custom" | "Project";
 
@@ -343,9 +343,12 @@ const MESSAGE_BOX_SHORTCUTS = [
 
 export function messageBoxShortcuts(query: string) {
   const normalizedQuery = query.trim().toLowerCase();
-  const shortcuts = composerSendShortcutsEnabled()
+  const shortcuts = plainEnterSends()
     ? MESSAGE_BOX_SHORTCUTS
-    : [{ label: "New line", keys: "Enter" }];
+    : [
+        { label: "Send", keys: "mod+Enter" },
+        { label: "New line", keys: "Enter" },
+      ];
   return shortcuts.filter(
     (shortcut) =>
       shortcut.label.toLowerCase().includes(normalizedQuery) ||

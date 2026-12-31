@@ -2,6 +2,7 @@ import { ApprovalRequestId } from "@threadlines/contracts";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
+import { useState } from "react";
 import "../../index.css";
 
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
@@ -149,6 +150,39 @@ describe("ComposerPendingUserInputPanel", () => {
 
   afterEach(async () => {
     await resetTestPage();
+  });
+
+  it("adds a line to a typed answer on Android Return, and submits on Ctrl+Enter", async ({
+    onTestFinished,
+  }) => {
+    const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android Mobile");
+    onTestFinished(() => userAgent.mockRestore());
+    const onAdvance = vi.fn();
+    function TypedAnswer() {
+      const [customAnswer, setCustomAnswer] = useState("");
+      return (
+        <ComposerPendingUserInputPanel
+          pendingUserInputs={[makePendingUserInput()]}
+          respondingRequestIds={[]}
+          answers={{ "question-1": { customAnswer } }}
+          questionIndex={0}
+          isAgentRunning
+          onToggleOption={vi.fn()}
+          onPrevious={vi.fn()}
+          onCustomAnswerChange={(_questionId, value) => setCustomAnswer(value)}
+          onAdvance={onAdvance}
+        />
+      );
+    }
+    await render(<TypedAnswer />);
+    const answer = page.getByRole("textbox", { name: "Custom answer" });
+    await answer.fill("First line");
+    await userEvent.keyboard("{Enter}Second line");
+    await expect.element(answer).toHaveValue("First line\nSecond line");
+    expect(onAdvance).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(onAdvance).toHaveBeenCalledOnce();
   });
 
   it("collapses to a compact summary row and re-expands", async () => {

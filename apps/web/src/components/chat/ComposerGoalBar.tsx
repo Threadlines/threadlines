@@ -10,6 +10,7 @@ import { CheckIcon, PauseIcon, PlayIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { enterSends } from "../../composerSendShortcuts";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
@@ -620,7 +621,7 @@ function ComposerGoalEditor({
           if (isImeComposing(event)) {
             return;
           }
-          if (event.key === "Enter" && !event.shiftKey) {
+          if (event.key === "Enter" && enterSends(event)) {
             event.preventDefault();
             submit();
           }

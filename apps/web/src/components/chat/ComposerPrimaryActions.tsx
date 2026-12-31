@@ -21,7 +21,7 @@ import {
 } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { formatShortcutLabel } from "../../keybindings";
-import { composerSendShortcutsEnabled } from "../../composerSendShortcuts";
+import { plainEnterSends } from "../../composerSendShortcuts";
 import type { RuntimeModeOption } from "../../runtimeModeOptions";
 import { ComposerSendButton } from "./ComposerSendButton";
 
@@ -184,7 +184,7 @@ function FollowUpSplitButton(props: {
   pointerFocusProps: typeof keepComposerFocus | undefined;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const showSendKeys = composerSendShortcutsEnabled();
+  const showSendKeys = plainEnterSends();
   // Return to the draft after a tap, but never bring up a keyboard that was down.
   const focusedEditor = useRef<HTMLElement | null>(null);
   return (
