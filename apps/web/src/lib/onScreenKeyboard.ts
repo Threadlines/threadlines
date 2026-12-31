@@ -1,3 +1,5 @@
+import { isAppleTouchScreen } from "../env";
+
 export type VisualViewportEdge = "top" | "bottom";
 
 /**
@@ -11,6 +13,9 @@ export type VisualViewportEdge = "top" | "bottom";
  * the reading can outlast the fold with no resize event to correct it.
  */
 const VISIBLE_PAGE_MIN_SHARE_OF_WINDOW = 0.1;
+
+/** `offsetTop` as the browser reports it, also while installEditorScrollFix changes it. */
+let readReportedOffsetTop = (viewport: VisualViewport): number => viewport.offsetTop;
 
 /**
  * The visual viewport, when what it has lost can be an on-screen keyboard's
@@ -65,9 +70,12 @@ export function readVisualViewportInset(edge: VisualViewportEdge): number {
     return 0;
   }
   if (edge === "top") {
-    return Math.max(0, Math.round(viewport.offsetTop));
+    return Math.max(0, Math.round(readReportedOffsetTop(viewport)));
   }
-  return Math.max(0, Math.round(window.innerHeight - viewport.height - viewport.offsetTop));
+  return Math.max(
+    0,
+    Math.round(window.innerHeight - viewport.height - readReportedOffsetTop(viewport)),
+  );
 }
 
 /** The visual viewport's whole shrink, whichever edge Safari scrolled it from. */
@@ -82,6 +90,40 @@ function readOnScreenKeyboardHeight(): number {
  * such as a hardware keyboard's shortcut bar, which can keep the padding.
  */
 const ON_SCREEN_KEYBOARD_MIN_HEIGHT_PX = 120;
+
+/**
+ * Stops the page jumping while you type on an iPhone or iPad. To show the
+ * message box above the keyboard, Safari scrolls the page, and on iOS 27 it
+ * reports that scroll as `visualViewport.offsetTop` as well. The box's editor
+ * (Lexical) compares that with element positions, which already count the
+ * scroll, so it takes the cursor to be above the visible part and scrolls the
+ * page back, which puts the Send button behind the keyboard. While an editor
+ * has the focus, this gives it the offset without the scroll. The readings
+ * above keep the offset as reported, because a dialog's layer, fixed to the
+ * window, does start that far above the visible part. Returns the way to undo it.
+ */
+export function installEditorScrollFix(): () => void {
+  const viewport = typeof window === "undefined" ? null : window.visualViewport;
+  const reported = viewport
+    ? Object.getOwnPropertyDescriptor(VisualViewport.prototype, "offsetTop")?.get
+    : undefined;
+  if (!viewport || !reported || !isAppleTouchScreen()) {
+    return () => {};
+  }
+  Object.defineProperty(viewport, "offsetTop", {
+    configurable: true,
+    // The focus check leaves libraries that read it for a drawer alone.
+    get: () =>
+      document.activeElement?.closest("[data-lexical-editor]")
+        ? Math.max(0, viewport.pageTop - window.scrollY)
+        : reported.call(viewport),
+  });
+  readReportedOffsetTop = (target) => reported.call(target);
+  return () => {
+    readReportedOffsetTop = (target) => target.offsetTop;
+    Reflect.deleteProperty(viewport, "offsetTop");
+  };
+}
 
 /** Set on `<html>` while an on-screen keyboard covers the bottom of the screen. */
 export const ON_SCREEN_KEYBOARD_ATTRIBUTE = "data-on-screen-keyboard";

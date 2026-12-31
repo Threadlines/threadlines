@@ -3501,7 +3501,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return true;
     }
     // Cmd/Ctrl+Enter sends this one message the other way from the send
-    // button's menu, without changing the menu. On Android it is the only key
+    // button's menu, without changing the menu. On a phone it is the only key
     // that sends, so it sends as the button does, and Enter adds a line.
     if (key === "Enter" && enterSends(event)) {
       submitComposer(undefined, {

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
+import { installEditorScrollFix, readVisualViewportInset } from "../lib/onScreenKeyboard";
 import { isMacPlatform } from "../lib/utils";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 
@@ -83,6 +84,37 @@ describe("ComposerPromptEditor command token", () => {
       .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
       .toBe("/posthog:signals check the inbox");
     await screen.unmount();
+  });
+});
+
+describe("ComposerPromptEditor above an iPhone keyboard", () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await resetTestPage();
+  });
+
+  it("leaves the page where Safari scrolled it while typing", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("iPhone");
+    // iOS 27 reports the page's scroll as the visual viewport's offset too.
+    vi.spyOn(window, "scrollY", "get").mockReturnValue(330);
+    vi.spyOn(VisualViewport.prototype, "pageTop", "get").mockReturnValue(330);
+    vi.spyOn(VisualViewport.prototype, "offsetTop", "get").mockReturnValue(330);
+    const uninstall = installEditorScrollFix();
+    const scrollBy = vi.spyOn(window, "scrollBy");
+    try {
+      const screen = await render(<EditorHarness recognizedSlashCommands={[]} />);
+      await typeIntoEditor("Fix the login page");
+      await expect
+        .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
+        .toBe("Fix the login page");
+      expect(scrollBy).not.toHaveBeenCalled();
+
+      // A dialog that opens over the box still pads itself by the whole scroll.
+      expect(readVisualViewportInset("top")).toBe(330);
+      await screen.unmount();
+    } finally {
+      uninstall();
+    }
   });
 });
 

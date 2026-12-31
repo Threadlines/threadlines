@@ -1837,7 +1837,7 @@ export function isInPullRequestReleaseBucket(
 }
 
 /** A comma separated field as the list of names it stands for. */
-function parseNameList(value: string): readonly string[] {
+export function parseNameList(value: string): readonly string[] {
   return value
     .split(",")
     .map((name) => name.trim().toLowerCase())
@@ -1988,31 +1988,6 @@ export const PULL_REQUEST_SORT_LABELS: Readonly<Record<PullRequestSort, string>>
   smallest: "Smallest",
 };
 
-/** One narrowing, as a line of text and the filters without it. */
-export interface PullRequestFilterChip {
-  readonly id: string;
-  readonly label: string;
-  readonly next: PullRequestFilters;
-}
-
-const DRAFT_CHIP_WORDS: Readonly<Record<Exclude<PullRequestDraftFilter, "any">, string>> = {
-  only: "Drafts only",
-  hide: "No drafts",
-};
-
-const REVIEW_CHIP_WORDS: Readonly<Record<Exclude<PullRequestReviewFilter, "any">, string>> = {
-  approved: "Approved",
-  "changes-requested": "Changes requested",
-  "review-required": "Review required",
-  none: "No reviews",
-};
-
-const CHECKS_CHIP_WORDS: Readonly<Record<Exclude<PullRequestChecksFilter, "any">, string>> = {
-  passing: "Checks passing",
-  failing: "Checks failing",
-  running: "Checks running",
-};
-
 /** How each involvement reads, as a menu line and as a chip. */
 export const PULL_REQUEST_INVOLVEMENT_WORDS: Readonly<
   Record<PullRequestInvolvementFilter, string>
@@ -2024,67 +1999,6 @@ export const PULL_REQUEST_INVOLVEMENT_WORDS: Readonly<
   contributions: "Contributions",
   elsewhere: "Elsewhere",
 };
-
-/**
- * Every narrowing in force, each carrying the filters it would leave behind.
- * The page can then render one row of removable chips without knowing how any
- * single filter is spelled.
- */
-export function pullRequestFilterChips(
-  filters: PullRequestFilters,
-  /** What the chosen project is called; the key stands in until the rows arrive. */
-  projectLabel?: string,
-): readonly PullRequestFilterChip[] {
-  const chips: PullRequestFilterChip[] = [];
-  if (filters.involvement !== "all") {
-    chips.push({
-      id: "involvement",
-      label: PULL_REQUEST_INVOLVEMENT_WORDS[filters.involvement],
-      next: { ...filters, involvement: "all" },
-    });
-  }
-  const author = filters.author.trim();
-  if (author.length > 0) {
-    chips.push({ id: "author", label: `Author: ${author}`, next: { ...filters, author: "" } });
-  }
-  for (const [index, name] of parseNameList(filters.labels).entries()) {
-    chips.push({
-      id: `label:${name}`,
-      label: `Label: ${name}`,
-      next: { ...filters, labels: withoutNameAt(filters.labels, index) },
-    });
-  }
-  const project = filters.project.trim();
-  if (project.length > 0) {
-    chips.push({
-      id: "project",
-      label: `Project: ${projectLabel ?? project}`,
-      next: { ...filters, project: "" },
-    });
-  }
-  if (filters.draft !== "any") {
-    chips.push({
-      id: "draft",
-      label: DRAFT_CHIP_WORDS[filters.draft],
-      next: { ...filters, draft: "any" },
-    });
-  }
-  if (filters.review !== "any") {
-    chips.push({
-      id: "review",
-      label: REVIEW_CHIP_WORDS[filters.review],
-      next: { ...filters, review: "any" },
-    });
-  }
-  if (filters.checks !== "any") {
-    chips.push({
-      id: "checks",
-      label: CHECKS_CHIP_WORDS[filters.checks],
-      next: { ...filters, checks: "any" },
-    });
-  }
-  return chips;
-}
 
 /**
  * A label's own colour, or nothing when the host did not give one we can
@@ -2283,13 +2197,6 @@ export function pullRequestProjectFacets(
     }
   }
   return [...byKey.values()].toSorted((left, right) => compareNames(left.label, right.label));
-}
-
-/** The field with one of its names lifted out, respelled as a plain list. */
-function withoutNameAt(value: string, index: number): string {
-  return parseNameList(value)
-    .filter((_, position) => position !== index)
-    .join(", ");
 }
 
 /**
