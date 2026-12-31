@@ -69,13 +69,13 @@ overrides:
   css-what@7: ^8.1.0
   effect: "catalog:"
   fast-uri: 3.1.9
-  # glob 14.0.9 fixes absolute ignore patterns for roots containing a backslash (GHSA-c2rc-mfgr-7g6v).
-  glob@14: ^14.0.9
-  js-yaml@4: 4.3.2
+  # Move @electron/asar off glob 14. The ignore fixes require glob 15.0.14 or later.
+  glob@14: ^15.0.20
+  js-yaml@4: 4.3.3
   # Keep remark-math's nested KaTeX on the fixed version used by chat.
   "micromark-extension-math>katex": 0.19.1
-  # Fix slow compile of crafted brace patterns (GHSA-p9q2-3w37-w9wr, fixed in 11.0.25).
-  minimatch@11: 11.0.25
+  # glob 15.0.20 requires minimatch 11.0.31 or later.
+  minimatch@11: 11.0.31
   nanoid@3: 3.3.18
   # Pin node-gyp 12 to the version patched below for tar v8 streaming extraction.
   node-gyp@12: 12.4.0
@@ -97,7 +97,7 @@ overrides:
   undici@8: 8.12.3
   # Fix Zip Slip sibling-prefix bypass (CVE-2026-59972 / GHSA-2756-j7rr-9464; 0.12.5 ships the path.relative check).
   unzipper@0.12: ^0.12.5
-  ws@8: 8.23.1
+  ws@8: 8.23.4
   yaml: "catalog:"
   vite@*: "catalog:"
   vitest@*: "catalog:"
