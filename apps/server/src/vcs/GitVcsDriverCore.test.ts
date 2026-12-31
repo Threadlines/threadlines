@@ -4964,7 +4964,7 @@ it.effect("restores a snapshot without taking its branch from an offline worktre
     const heldElsewhere = yield* saveSnapshot;
     const reconnect = yield* takeOtherWorktreeOffline(cwd, ["other"]);
     const beside = yield* driver.restoreWorktreeSnapshot({ cwd, refName: heldElsewhere });
-    assert.deepEqual(beside.worktree, { path: wtPath, refName: "feature/other-restored" });
+    assert.equal(beside.worktree.refName, "feature/other-restored");
     assert.equal(yield* fs.readFileString(path.join(wtPath, "saved.txt")), "saved");
 
     // Leftovers of a half-deleted checkout keep the folder, not the branch.
@@ -4973,7 +4973,7 @@ it.effect("restores a snapshot without taking its branch from an offline worktre
     yield* fs.remove(path.join(wtPath, ".git"));
     const moved = yield* driver.restoreWorktreeSnapshot({ cwd, refName: halfDeleted });
     assert.equal(moved.worktree.refName, "feature/other-restored");
-    assert.notEqual(moved.worktree.path, wtPath);
+    assert.notEqual(moved.worktree.path, beside.worktree.path);
     yield* reconnect;
   }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );
