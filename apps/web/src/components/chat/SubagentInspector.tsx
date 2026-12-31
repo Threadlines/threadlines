@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import { composerSendShortcutsEnabled } from "../../composerSendShortcuts";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { formatContextWindowTokensCompact } from "../../lib/contextWindow";
 import { useServerProviders } from "../../rpc/serverState";
@@ -556,9 +557,8 @@ function SiblingNav({
 }
 
 /**
- * Direct message input for a live Codex subagent. Enter sends, Shift+Enter
- * breaks a line. Drafts are kept per agent (subagentDrafts.ts) so switching
- * siblings preserves unsent text.
+ * Direct message input for a live Codex subagent. Drafts are kept per
+ * agent (subagentDrafts.ts) so switching siblings preserves unsent text.
  */
 function SubagentInputComposer({
   environmentId,
@@ -610,7 +610,7 @@ function SubagentInputComposer({
           disabled={sending}
           onChange={(event) => setSubagentDraft(draftKey, event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
+            if (event.key === "Enter" && !event.shiftKey && composerSendShortcutsEnabled()) {
               event.preventDefault();
               void submit();
             }

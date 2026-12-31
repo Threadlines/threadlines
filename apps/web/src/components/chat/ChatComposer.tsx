@@ -87,6 +87,7 @@ import {
   expandCollapsedComposerCursor,
   replaceTextRange,
 } from "../../composer-logic";
+import { composerSendShortcutsEnabled } from "../../composerSendShortcuts";
 import {
   deriveComposerSendState,
   desktopCapturedScreenshotToFile,
@@ -3499,9 +3500,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       dismissSuggestionTurn(fallbackSuggestionTurnId ?? activeThread?.latestTurn?.turnId ?? null);
       return true;
     }
-    // Cmd/Ctrl+Enter sends this one message the other way from the send
-    // button's menu, without changing the menu.
-    if (key === "Enter" && !event.shiftKey) {
+    // Let the editor insert a line break on Android. Where send keys are
+    // enabled, Cmd/Ctrl+Enter reverses the menu choice for one message.
+    if (key === "Enter" && !event.shiftKey && composerSendShortcutsEnabled()) {
       submitComposer(undefined, { oppositeDelivery: event.metaKey || event.ctrlKey });
       return true;
     }

@@ -21,6 +21,7 @@ import {
 } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { formatShortcutLabel } from "../../keybindings";
+import { composerSendShortcutsEnabled } from "../../composerSendShortcuts";
 import type { RuntimeModeOption } from "../../runtimeModeOptions";
 import { ComposerSendButton } from "./ComposerSendButton";
 
@@ -183,6 +184,7 @@ function FollowUpSplitButton(props: {
   pointerFocusProps: typeof keepComposerFocus | undefined;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const showSendKeys = composerSendShortcutsEnabled();
   // Return to the draft after a tap, but never bring up a keyboard that was down.
   const focusedEditor = useRef<HTMLElement | null>(null);
   return (
@@ -266,7 +268,7 @@ function FollowUpSplitButton(props: {
                       {option.hint}
                     </span>
                   </span>
-                  {option.value !== props.value && option.disabled !== true ? (
+                  {showSendKeys && option.value !== props.value && option.disabled !== true ? (
                     <MenuShortcut className="ps-1 tracking-normal max-sm:hidden">
                       {formatSendKeyLabel(OPPOSITE_DELIVERY_SHORTCUT)}
                     </MenuShortcut>
@@ -278,9 +280,8 @@ function FollowUpSplitButton(props: {
         </Menu>
       </TooltipTrigger>
       <TooltipPopup align="end" side="top">
-        {/* Both ways it can go, by the keys that send them: what Enter does
-            first, then the way the other key sends this one message. */}
-        <span className="grid grid-cols-[auto_auto] gap-x-3 gap-y-0.5">
+        {/* Show the button's current action first. */}
+        <span className={cn("grid gap-x-3 gap-y-0.5", showSendKeys && "grid-cols-[auto_auto]")}>
           {props.options
             .filter((option) => option.disabled !== true)
             .toSorted((left, right) =>
@@ -293,9 +294,11 @@ function FollowUpSplitButton(props: {
                   <span className={isCurrent ? undefined : "text-muted-foreground"}>
                     {option.label}
                   </span>
-                  <kbd className="text-right font-sans text-muted-foreground">
-                    {formatSendKeyLabel(isCurrent ? SEND_SHORTCUT : OPPOSITE_DELIVERY_SHORTCUT)}
-                  </kbd>
+                  {showSendKeys ? (
+                    <kbd className="text-right font-sans text-muted-foreground">
+                      {formatSendKeyLabel(isCurrent ? SEND_SHORTCUT : OPPOSITE_DELIVERY_SHORTCUT)}
+                    </kbd>
+                  ) : null}
                 </Fragment>
               );
             })}
