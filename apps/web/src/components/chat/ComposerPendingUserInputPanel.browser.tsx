@@ -178,16 +178,14 @@ describe("ComposerPendingUserInputPanel", () => {
     const { onAdvance, answer } = await renderTypedAnswer();
     await answer.fill("にほん");
     // Safari ends the composition first, so only the key code tells.
-    answer
-      .element()
-      .dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "Enter",
-          keyCode: 229,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
+    answer.element().dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        keyCode: 229,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
     expect(onAdvance).not.toHaveBeenCalled();
 
     await userEvent.keyboard("{Enter}");
