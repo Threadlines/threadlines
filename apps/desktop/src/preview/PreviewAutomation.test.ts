@@ -260,6 +260,35 @@ describe("PreviewAutomation", () => {
     }).pipe(Effect.provide(testLayer)),
   );
 
+  it.effect("tells the app when the frame that had the keyboard is gone", () =>
+    Effect.gen(function* () {
+      const { contents } = makeFakeGuest(104);
+      const send = vi.fn();
+      Object.assign(contents, {
+        hostWebContents: { isDestroyed: () => false, send },
+        focusedFrame: {},
+      });
+      fakeWebContentsById.set(104, contents);
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      yield* automation.attach(104);
+      const lost = () =>
+        send.mock.calls.filter(([channel]) => channel === "desktop:preview-keyboard-lost");
+      const removed = ["Page.frameDetached", { frameId: "login", reason: "remove" }] as const;
+      // Another frame went, and the one with the keyboard is still there.
+      contents.debugger.emit("message", {}, ...removed);
+      assert.lengthOf(lost(), 0);
+      assert.isTrue(yield* automation.hasKeyboard(104));
+      Object.assign(contents, { focusedFrame: null });
+      assert.isFalse(yield* automation.hasKeyboard(104));
+      contents.debugger.emit("message", {}, ...removed);
+      contents.emit("did-navigate");
+      assert.deepEqual(
+        lost().map(([, payload]) => payload),
+        [{ webContentsId: 104 }, { webContentsId: 104 }],
+      );
+    }).pipe(Effect.provide(testLayer)),
+  );
+
   it.effect("ends a tab screencast as soon as the user takes control", () =>
     Effect.gen(function* () {
       const { contents, commands } = makeFakeGuest(102);

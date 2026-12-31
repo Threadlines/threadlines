@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type { DesktopBridge, DesktopPreviewUserControl } from "@threadlines/contracts";
+import type {
+  DesktopBridge,
+  DesktopPreviewTarget,
+  DesktopPreviewUserControl,
+} from "@threadlines/contracts";
 
 import {
   holdFocusForAgent,
@@ -30,6 +34,9 @@ describe("browserFocusGuard", () => {
   let release: () => void;
   let releaseAgentHold: () => void;
   let reportGuestInput: (input: DesktopPreviewUserControl["input"]) => void;
+  let reportKeyboardLost: (webContentsId: number) => void;
+  /** What the desktop answers when asked whether the page has the keyboard. */
+  let pageHasKeyboard: boolean;
 
   beforeEach(() => {
     clock += 60_000;
@@ -42,6 +49,9 @@ describe("browserFocusGuard", () => {
     document.body.append(input, webview);
     let listener: ((control: DesktopPreviewUserControl) => void) | null = null;
     reportGuestInput = (kind) => listener?.({ webContentsId: GUEST_ID, input: kind });
+    let lostListener: ((lost: DesktopPreviewTarget) => void) | null = null;
+    reportKeyboardLost = (webContentsId) => lostListener?.({ webContentsId });
+    pageHasKeyboard = false;
     window.desktopBridge = {
       onPreviewUserControl: (next: (control: DesktopPreviewUserControl) => void) => {
         listener = next;
@@ -49,6 +59,13 @@ describe("browserFocusGuard", () => {
           listener = null;
         };
       },
+      onPreviewKeyboardLost: (next: (lost: DesktopPreviewTarget) => void) => {
+        lostListener = next;
+        return () => {
+          lostListener = null;
+        };
+      },
+      previewHasKeyboard: async () => pageHasKeyboard,
     } as unknown as DesktopBridge;
     release = installBrowserFocusGuard();
     releaseAgentHold = () => {};
@@ -154,6 +171,42 @@ describe("browserFocusGuard", () => {
     expect(document.activeElement).toBe(webview);
     vi.advanceTimersByTime(200);
     expect(document.activeElement).toBe(webview);
+  });
+
+  it("focuses a page again when it lost the keyboard, only if the user is in it", async () => {
+    const heard: string[] = [];
+    webview.addEventListener("blur", () => heard.push("blur"));
+    webview.addEventListener("focus", () => heard.push("focus"));
+    const report = async (webContentsId: number) => {
+      reportKeyboardLost(webContentsId);
+      await vi.advanceTimersByTimeAsync(1);
+    };
+    input.focus();
+    await report(GUEST_ID);
+    expect(document.activeElement).toBe(input);
+
+    noteBrowserUserIntent();
+    webview.focus();
+    heard.length = 0;
+    await report(GUEST_ID + 1);
+    // The user reached another frame of the page before the report got here,
+    // and focusing the webview anew would take them out of it.
+    pageHasKeyboard = true;
+    await report(GUEST_ID);
+    expect(heard).toEqual([]);
+    // Chromium sends the page keys again only once its webview takes focus anew.
+    pageHasKeyboard = false;
+    await report(GUEST_ID);
+    expect(heard).toEqual(["blur", "focus"]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(document.activeElement).toBe(webview);
+  });
+
+  it("takes focus back at once from a page that grabbed it and lost the keyboard", () => {
+    input.focus();
+    webview.focus();
+    reportKeyboardLost(GUEST_ID);
+    expect(document.activeElement).toBe(input);
   });
 
   /**

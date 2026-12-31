@@ -104,6 +104,16 @@ export const previewStatus = makeIpcMethod({
   }),
 });
 
+export const previewHasKeyboard = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_HAS_KEYBOARD_CHANNEL,
+  payload: DesktopPreviewTargetSchema,
+  result: Schema.Boolean,
+  handler: Effect.fn("desktop.ipc.preview.hasKeyboard")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    return yield* automation.hasKeyboard(input.webContentsId);
+  }),
+});
+
 export const previewEvaluate = makeIpcMethod({
   channel: IpcChannels.PREVIEW_EVALUATE_CHANNEL,
   payload: DesktopPreviewEvaluateInputSchema,
