@@ -12212,8 +12212,9 @@ export default function ChatView(props: ChatViewProps) {
                 }
               />
             ) : null}
-            {/* Input bar */}
-            <div className="page-gutters pb-[max(var(--safe-area-bottom),0.75rem)] sm:pb-[max(var(--safe-area-bottom),1rem)] [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]">
+            {/* Input bar. On a phone with the keyboard open, a row under the message box
+                sits right on the keyboard. */}
+            <div className="page-gutters max-sm:in-data-on-screen-keyboard:has-[>:nth-child(2)]:pb-0 pb-[max(var(--safe-area-bottom),0.75rem)] sm:pb-[max(var(--safe-area-bottom),1rem)] [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]">
               <div className="relative isolate mx-auto w-full">
                 <div className="relative z-10">
                   {sideBoxShown
