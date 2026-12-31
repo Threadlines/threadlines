@@ -12,7 +12,7 @@ import "./index.css";
 
 import { StatusBarEdge } from "./components/StatusBarEdge";
 import { isElectron } from "./env";
-import { installOnScreenKeyboardFlag } from "./lib/onScreenKeyboard";
+import { installOnScreenKeyboardFlag, installEditorScrollFix } from "./lib/onScreenKeyboard";
 import { installPopupPickGuard } from "./lib/popupPickGuard";
 import { isMacPlatform } from "./lib/utils";
 import { installPushNavigation } from "./pushAlerts/pushNavigation";
@@ -47,6 +47,7 @@ if (isElectron) {
 document.title = APP_DISPLAY_NAME;
 
 installPopupPickGuard();
+installEditorScrollFix();
 installOnScreenKeyboardFlag();
 // Shows loops that never stop (the working dots) 30 poses a second, not on
 // every refresh of the screen. Loaded after startup, which doesn't need it:

@@ -32,7 +32,6 @@ import {
   PULL_REQUEST_INVOLVEMENTS,
   PULL_REQUEST_SORT_LABELS,
   pullRequestAuthorFacets,
-  pullRequestFilterChips,
   pullRequestLabelColor,
   pullRequestLabelFacets,
   pullRequestProjectFacets,
@@ -44,6 +43,7 @@ import {
   type PullRequestReviewFilter,
   type PullRequestSort,
 } from "./pullRequests.logic";
+import { pullRequestFilterChips } from "./pullRequestFilterChips";
 
 /** A menu is not a place to scroll through a hundred logins. */
 const MAX_AUTHOR_CHOICES = 10;
