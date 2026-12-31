@@ -1,6 +1,7 @@
 import { PencilIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { isInputMethodKey } from "~/lib/inputMethod";
 import { cn } from "~/lib/utils";
 import { formatDrawingDescriptor, type DrawingContextDraft } from "~/lib/drawingContext";
 import { formatPickedElementDescriptor } from "~/lib/pickedElementContext";
@@ -201,7 +202,7 @@ function DrawingChip({
           value={noteDraft}
           onChange={(event) => setNoteDraft(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
+            if (event.key === "Enter" && !event.shiftKey && !isInputMethodKey(event.nativeEvent)) {
               event.preventDefault();
               save();
             } else if (event.key === "Escape") {

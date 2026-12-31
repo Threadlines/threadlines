@@ -1,5 +1,6 @@
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 
+import { isInputMethodKey } from "~/lib/inputMethod";
 import type { TranscriptHighlightContextSelection } from "~/lib/transcriptHighlightContext";
 import { formatTranscriptHighlightContextLabel } from "~/lib/transcriptHighlightContext";
 
@@ -12,7 +13,7 @@ export function handleTranscriptHighlightNoteKeyDown(
   event: ReactKeyboardEvent<HTMLTextAreaElement>,
   handlers: { onSubmit: () => void; onCancel: () => void },
 ): void {
-  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+  if (event.key === "Enter" && !event.shiftKey && !isInputMethodKey(event.nativeEvent)) {
     event.preventDefault();
     handlers.onSubmit();
     return;

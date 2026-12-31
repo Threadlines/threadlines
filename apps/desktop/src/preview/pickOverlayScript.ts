@@ -967,7 +967,13 @@ export function buildPickOverlayScript(
     input.addEventListener("keydown", (event) => {
       event.stopPropagation();
       // Enter attaches; shift keeps the newline, as in the composer's editor.
-      if (event.key === "Enter" && !event.shiftKey) {
+      // An input method's Enter only picks its word.
+      if (
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.isComposing &&
+        event.keyCode !== 229
+      ) {
         event.preventDefault();
         attach(input.value.trim(), [...tweaks.values()]);
       } else if (event.key === "Escape") {

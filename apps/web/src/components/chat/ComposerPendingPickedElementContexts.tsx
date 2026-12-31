@@ -1,6 +1,7 @@
 import { CrosshairIcon, MousePointerClickIcon, PaintbrushIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { isInputMethodKey } from "~/lib/inputMethod";
 import { cn } from "~/lib/utils";
 import {
   formatPickedElementDescriptor,
@@ -273,7 +274,11 @@ export function PickedElementContextChip({
             onKeyDown={(event) => {
               // Enter saves: a note is a line, not a paragraph. Shift keeps the
               // newline for anyone who wants one.
-              if (event.key === "Enter" && !event.shiftKey) {
+              if (
+                event.key === "Enter" &&
+                !event.shiftKey &&
+                !isInputMethodKey(event.nativeEvent)
+              ) {
                 event.preventDefault();
                 save();
               } else if (event.key === "Escape") {
@@ -506,7 +511,11 @@ export function PickedElementContextGroupChip({
             value={noteDraft}
             onChange={(event) => setNoteDraft(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey) {
+              if (
+                event.key === "Enter" &&
+                !event.shiftKey &&
+                !isInputMethodKey(event.nativeEvent)
+              ) {
                 event.preventDefault();
                 save();
               } else if (event.key === "Escape") {

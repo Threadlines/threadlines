@@ -16,6 +16,7 @@ import {
 
 import { CheckIcon, PaperclipIcon, XIcon } from "lucide-react";
 
+import { isInputMethodKey } from "~/lib/inputMethod";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -1230,7 +1231,7 @@ function AxInspectCard(props: {
             value={note}
             onChange={(event) => setNote(event.currentTarget.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (event.key === "Enter" && !isInputMethodKey(event.nativeEvent)) {
                 event.preventDefault();
                 attach();
               } else if (event.key === "Escape") {
