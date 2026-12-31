@@ -35,6 +35,12 @@ import { PREVIEW_AGENT_KEYBOARD_HOLD_MS } from "@threadlines/shared/preview";
  * an agent's keys are being sent (withPageKeyboard): Chromium delivers a
  * guest's keystrokes to whatever has focus in the window, so a page that does
  * not hold it has the agent typing into the app instead.
+ *
+ * The guard also hands the keyboard back to a page that lost it. When a frame
+ * the user was typing in goes away, as an embedded sign-in form does once they
+ * are signed in, the webview stays the focused element here but Chromium sends
+ * the keys to this document. Focusing the webview again does nothing while it
+ * already has focus, and neither does a click in the page.
  */
 
 /** How long a sign of user intent keeps the webview's focus legitimate. */
@@ -327,10 +333,18 @@ function listen(doc: Document): () => void {
     noteBrowserUserIntent();
     giveBack(control.webContentsId);
   });
+  const unsubscribeKeyboardLost = window.desktopBridge?.onPreviewKeyboardLost?.((lost) => {
+    const holder = doc.activeElement;
+    if (!isWebview(holder) || webContentsIdOf(holder) !== lost.webContentsId) return;
+    // The page believes it is focused throughout, so it hears neither of these.
+    holder.blur();
+    holder.focus({ preventScroll: true });
+  });
   return () => {
     doc.removeEventListener("keydown", onKeyDown, true);
     doc.removeEventListener("focusout", onFocusOut, true);
     unsubscribeUserControl?.();
+    unsubscribeKeyboardLost?.();
     if (pending !== null) window.clearTimeout(pending);
     robbedFrom = null;
     lastRestore = null;

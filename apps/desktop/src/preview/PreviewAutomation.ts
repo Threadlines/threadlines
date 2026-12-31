@@ -52,6 +52,7 @@ import type {
   DesktopPreviewScreenshot,
   DesktopPreviewScreenshotInput,
   DesktopPreviewStatus,
+  DesktopPreviewTarget,
   DesktopPreviewTypeInput,
   DesktopPreviewUploadInput,
   DesktopPreviewLifecycleState,
@@ -893,18 +894,38 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     }
   };
 
-  const reportUserControl = (contents: WebContents, input: DesktopPreviewUserControl["input"]) => {
-    const payload: DesktopPreviewUserControl = { webContentsId: contents.id, input };
+  /** Sends to the app window showing a page, or to every app window when it is in none. */
+  const sendToApp = (contents: WebContents, channel: string, payload: unknown) => {
     const embedder = contents.hostWebContents;
     if (embedder !== null && !embedder.isDestroyed()) {
-      embedder.send(IpcChannels.PREVIEW_USER_CONTROL_CHANNEL, payload);
+      embedder.send(channel, payload);
       return;
     }
     for (const window of BrowserWindow.getAllWindows()) {
       if (isAppWindow(window)) {
-        window.webContents.send(IpcChannels.PREVIEW_USER_CONTROL_CHANNEL, payload);
+        window.webContents.send(channel, payload);
       }
     }
+  };
+
+  const reportUserControl = (contents: WebContents, input: DesktopPreviewUserControl["input"]) => {
+    const payload: DesktopPreviewUserControl = { webContentsId: contents.id, input };
+    sendToApp(contents, IpcChannels.PREVIEW_USER_CONTROL_CHANNEL, payload);
+  };
+
+  /**
+   * Tells the app when the frame that had a page's keyboard is gone and nothing
+   * in the page has it now, as after signing in through an embedded form.
+   *
+   * Focus emulation (see `attachDebugger`) has the page believe it is focused
+   * throughout, so it never asks for the keyboard back. A field the user clicks
+   * shows a caret, and their keys go to the app's own document. Only the app
+   * can hand the keyboard over again; see `browserFocusGuard`.
+   */
+  const reportKeyboardLost = (contents: WebContents) => {
+    if (contents.focusedFrame !== null) return;
+    const payload: DesktopPreviewTarget = { webContentsId: contents.id };
+    sendToApp(contents, IpcChannels.PREVIEW_KEYBOARD_LOST_CHANNEL, payload);
   };
 
   /**
@@ -2815,6 +2836,10 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         };
         contents.on("before-input-event", onBeforeInput);
         contents.on("before-mouse-event", onBeforeMouse);
+        // Not the debugger's `Page.frameNavigated`: on the way to another site
+        // that arrives while the old page's frame still counts as focused.
+        const onNavigated = () => reportKeyboardLost(contents);
+        contents.on("did-navigate", onNavigated);
 
         // The page's console, its uncaught errors and the browser's own complaints
         // about it, from every frame, as Electron reports them. Never through the
@@ -3132,6 +3157,11 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             });
             return;
           }
+          if (method === "Page.frameDetached") {
+            // A "swap" only moves the frame to another process.
+            if (params.reason === "remove") reportKeyboardLost(contents);
+            return;
+          }
           if (method === "Page.frameNavigated") {
             const frame = params.frame as
               | { id?: string; parentId?: string; loaderId?: string }
@@ -3238,6 +3268,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           pageDebugger.off("detach", onDetach);
           contents.off("before-input-event", onBeforeInput);
           contents.off("before-mouse-event", onBeforeMouse);
+          contents.off("did-navigate", onNavigated);
           contents.off("console-message", onConsole);
         };
         attached.set(webContentsId, tab);

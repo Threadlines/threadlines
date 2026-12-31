@@ -2205,6 +2205,9 @@ export interface DesktopBridge {
   ) => Promise<DesktopPreviewFlowRecordingResult>;
   /** Fires for genuine keyboard, pointer, or wheel input inside a guest page. */
   onPreviewUserControl?: (listener: (event: DesktopPreviewUserControl) => void) => () => void;
+  /** Fires when the frame that had a guest page's keyboard goes away and nothing
+   *  in the page has it now. Only the app can hand it back. */
+  onPreviewKeyboardLost?: (listener: (event: DesktopPreviewTarget) => void) => () => void;
   /** Fires for browser gestures the renderer cannot see itself: the mouse's
    *  back/forward buttons (window-level app commands), and browser shortcuts
    *  pressed inside a guest page, which keeps its own keystrokes. */
