@@ -610,7 +610,7 @@ function SubagentInputComposer({
           disabled={sending}
           onChange={(event) => setSubagentDraft(draftKey, event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && enterSends(event)) {
+            if (event.key === "Enter" && enterSends(event.nativeEvent)) {
               event.preventDefault();
               void submit();
             }

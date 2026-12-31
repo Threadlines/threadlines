@@ -152,11 +152,7 @@ describe("ComposerPendingUserInputPanel", () => {
     await resetTestPage();
   });
 
-  it("adds a line to a typed answer on Android Return, and submits on Ctrl+Enter", async ({
-    onTestFinished,
-  }) => {
-    const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android Mobile");
-    onTestFinished(() => userAgent.mockRestore());
+  const renderTypedAnswer = async () => {
     const onAdvance = vi.fn();
     function TypedAnswer() {
       const [customAnswer, setCustomAnswer] = useState("");
@@ -175,7 +171,35 @@ describe("ComposerPendingUserInputPanel", () => {
       );
     }
     await render(<TypedAnswer />);
-    const answer = page.getByRole("textbox", { name: "Custom answer" });
+    return { onAdvance, answer: page.getByRole("textbox", { name: "Custom answer" }) };
+  };
+
+  it("keeps a typed answer open while Enter picks a word in an input method", async () => {
+    const { onAdvance, answer } = await renderTypedAnswer();
+    await answer.fill("にほん");
+    // Safari ends the composition first, so only the key code tells.
+    answer
+      .element()
+      .dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          keyCode: 229,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    expect(onAdvance).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Enter}");
+    expect(onAdvance).toHaveBeenCalledOnce();
+  });
+
+  it("adds a line to a typed answer on Android Return, and submits on Ctrl+Enter", async ({
+    onTestFinished,
+  }) => {
+    const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android Mobile");
+    onTestFinished(() => userAgent.mockRestore());
+    const { onAdvance, answer } = await renderTypedAnswer();
     await answer.fill("First line");
     await userEvent.keyboard("{Enter}Second line");
     await expect.element(answer).toHaveValue("First line\nSecond line");

@@ -346,8 +346,7 @@ export function StartWork({
             disabled={isBusy}
             onChange={(event) => onPromptChange(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key !== "Enter" || !enterSends(event)) return;
-              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key !== "Enter" || !enterSends(event.nativeEvent)) return;
               event.preventDefault();
               sendTyped();
             }}

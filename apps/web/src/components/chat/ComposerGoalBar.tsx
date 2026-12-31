@@ -621,7 +621,7 @@ function ComposerGoalEditor({
           if (isImeComposing(event)) {
             return;
           }
-          if (event.key === "Enter" && enterSends(event)) {
+          if (event.key === "Enter" && enterSends(event.nativeEvent)) {
             event.preventDefault();
             submit();
           }
