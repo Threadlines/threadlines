@@ -69,8 +69,8 @@ overrides:
   css-what@7: ^8.1.0
   effect: "catalog:"
   fast-uri: 3.1.9
-  # Keep glob 14 on a release that fixes CVE-2026-144291 / GHSA-c6wh-w8c3-cv3g (fixed in 14.0.6).
-  glob@14: ^14.0.8
+  # glob 14.0.9 fixes absolute ignore patterns for roots containing a backslash (GHSA-c2rc-mfgr-7g6v).
+  glob@14: ^14.0.9
   js-yaml@4: 4.3.2
   # Keep remark-math's nested KaTeX on the fixed version used by chat.
   "micromark-extension-math>katex": 0.19.1

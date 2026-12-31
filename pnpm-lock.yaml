@@ -62,7 +62,7 @@ overrides:
   css-what@7: ^8.1.0
   effect: 4.1.2
   fast-uri: 3.1.9
-  glob@14: ^14.0.8
+  glob@14: ^14.0.9
   js-yaml@4: 4.3.2
   micromark-extension-math>katex: 0.19.1
   minimatch@11: 11.0.25
@@ -4712,8 +4712,8 @@ packages:
   github-slugger@2.0.0:
     resolution: {integrity: sha512-IaOQ9puYtjrkq7Y0Ygl9KDZnrf/aiUJYUpVf89y8kyaxbRG7Y1SrX/jaumrv81vc61+kiMempujsM3Yw7w5qcw==}
 
-  glob@14.0.8:
-    resolution: {integrity: sha512-w68coPgTFGTQL94gtdcEn5pStLRCySYfa4ixIAjvGPBt5mAsLGc4idY61sWUiy8SO3EfZ10UPzAgcnSikzYh7g==}
+  glob@14.0.9:
+    resolution: {integrity: sha512-b/6Wnp44YaDWEjgsUduPeOq2X/1/ZvhRpSOwKI5+QpCtLKGpCydMXuQDcmiqFOVosTOoI+g7vXwZrmpz9bU9Lw==}
     engines: {node: 18 || 20 || >=22}
 
   glob@15.0.20:
@@ -7762,7 +7762,7 @@ snapshots:
 
   '@electron/asar@4.3.4':
     dependencies:
-      glob: 14.0.8
+      glob: 14.0.9
       minimatch: 11.0.25
 
   '@electron/fuses@1.8.0':
@@ -10820,7 +10820,7 @@ snapshots:
 
   github-slugger@2.0.0: {}
 
-  glob@14.0.8:
+  glob@14.0.9:
     dependencies:
       minimatch: 11.0.25
       minipass: 7.1.3
