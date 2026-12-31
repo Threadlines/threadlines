@@ -5475,6 +5475,7 @@ const ThreadCheckpointRevertCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   turnCount: NonNegativeInt,
+  workspaceRestoreConfirmed: Schema.optionalKey(Schema.Boolean),
   createdAt: IsoDateTime,
 });
 
@@ -8559,6 +8560,7 @@ export const ThreadUserInputResponseRequestedPayload = Schema.Struct({
 export const ThreadCheckpointRevertRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   turnCount: NonNegativeInt,
+  workspaceRestoreConfirmed: Schema.optionalKey(Schema.Boolean),
   createdAt: IsoDateTime,
 });
 

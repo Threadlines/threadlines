@@ -1022,7 +1022,10 @@ describe("ChatView (full app): right panel and header actions", () => {
           (request as { type?: string }).type === "thread.checkpoint.revert",
       ) as Array<{ threadId?: string }>;
       expect(revertCommands).toHaveLength(1);
-      expect(revertCommands[0]?.threadId).toBe(THREAD_ID);
+      expect(revertCommands[0]).toMatchObject({
+        threadId: THREAD_ID,
+        workspaceRestoreConfirmed: false,
+      });
     } finally {
       await mounted.cleanup();
     }

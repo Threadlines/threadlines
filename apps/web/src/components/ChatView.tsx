@@ -1112,6 +1112,7 @@ interface RevertedMessage {
 interface RevertThreadDialogState {
   readonly threadRef: ScopedThreadRef;
   readonly turnCount: number;
+  readonly workspaceRestoreConfirmed: boolean;
   readonly revertedMessage: RevertedMessage | undefined;
   readonly view: RevertConfirmView;
 }
@@ -6223,6 +6224,7 @@ export default function ChatView(props: ChatViewProps) {
       setRevertDialogState({
         threadRef: targetThreadRef,
         turnCount,
+        workspaceRestoreConfirmed: plan?.mode === "workspace",
         revertedMessage,
         view: buildRevertConfirmView({
           turnCount,
@@ -6271,6 +6273,7 @@ export default function ChatView(props: ChatViewProps) {
         commandId: newCommandId(),
         threadId: targetThreadRef.threadId,
         turnCount: state.turnCount,
+        workspaceRestoreConfirmed: state.workspaceRestoreConfirmed,
         createdAt: new Date().toISOString(),
       });
       // Restore the reverted-away message for editing so rewinding a thread
