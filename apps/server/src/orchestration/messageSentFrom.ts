@@ -120,11 +120,13 @@ export function withMessageSentFrom(
   /** Whether that app may raise a chat's access (mayAllowRequests). */
   mayRaiseAccess: boolean,
 ): OrchestrationCommand {
-  if (sentFrom === undefined || !writesUserMessage(command)) return command;
-  return {
-    ...command,
-    sentFrom: mayRaiseAccess ? sentFrom : { ...sentFrom, mayRaiseAccess: false },
-  };
+  const stamped =
+    sentFrom === undefined || !writesUserMessage(command) ? command : { ...command, sentFrom };
+  // The two that can wait in the queue with an access level of their own.
+  return !mayRaiseAccess &&
+    (stamped.type === "thread.turn.start" || stamped.type === "thread.follow-up.submit")
+    ? { ...stamped, mayRaiseAccess }
+    : stamped;
 }
 
 const USER_MESSAGE_COMMANDS = [

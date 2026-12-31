@@ -1713,10 +1713,9 @@ export default function ChatView(props: ChatViewProps) {
   // The chat may have been lowered from another device since that pick. An app
   // that can't raise it would have every message refused.
   const mayAllowRequests = useMayAllowRequests(environmentId);
+  const accessCeiling = isServerThread && !mayAllowRequests ? serverThread.runtimeMode : null;
   const runtimeMode =
-    isServerThread && !mayAllowRequests
-      ? saferRuntimeMode(pickedRuntimeMode, serverThread.runtimeMode)
-      : pickedRuntimeMode;
+    accessCeiling === null ? pickedRuntimeMode : saferRuntimeMode(pickedRuntimeMode, accessCeiling);
   const interactionMode =
     composerInteractionMode ?? activeThread?.interactionMode ?? DEFAULT_INTERACTION_MODE;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
@@ -11711,6 +11710,7 @@ export default function ChatView(props: ChatViewProps) {
         roomAgents={roomAgentLabels}
         chat={composerFollowUpQueueChat}
         sendNowMode={getQueuedFollowUpSendNowMode}
+        accessCeiling={accessCeiling}
         sendingMessageIds={sendingQueuedFollowUpIds}
         onSendNow={composerHandlers.onSendQueuedFollowUpNow}
         onEdit={composerHandlers.onEditQueuedFollowUp}
@@ -11721,6 +11721,7 @@ export default function ChatView(props: ChatViewProps) {
       composerFollowUpQueueChat,
       composerHandlers,
       getQueuedFollowUpSendNowMode,
+      accessCeiling,
       isWorking,
       visibleQueuedFollowUps,
       queuedReplies,

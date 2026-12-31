@@ -34,6 +34,7 @@ import { sharesUsageHistory } from "@threadlines/shared/usageAccountSelection";
 import {
   isSteerableThreadMessage,
   isUserQueuedFollowUp,
+  mayRaiseAccessWhenSent,
   queuedUserMessagesFor,
 } from "@threadlines/shared/queuedFollowUps";
 import { isEmptiedMessage } from "@threadlines/shared/removedPictures";
@@ -1637,6 +1638,7 @@ function decideFollowUpSubmit(
             ...(command.composer !== undefined ? { composer: command.composer } : {}),
             ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
             ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
+            ...(command.mayRaiseAccess === false ? { mayRaiseAccess: false as const } : {}),
             ...(command.scheduledTaskId !== undefined
               ? { scheduledTaskId: command.scheduledTaskId }
               : {}),
@@ -1691,6 +1693,7 @@ function decideFollowUpSubmit(
           ...(command.composer !== undefined ? { composer: command.composer } : {}),
           ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
           ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
+          ...(command.mayRaiseAccess === false ? { mayRaiseAccess: false as const } : {}),
           createdAt: command.createdAt,
         },
       },
@@ -5241,6 +5244,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ...(command.composer !== undefined ? { composer: command.composer } : {}),
             ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
             ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
+            ...(command.mayRaiseAccess === false ? { mayRaiseAccess: false as const } : {}),
             createdAt: command.createdAt,
           },
           { overtakes: overtaken },
@@ -6467,6 +6471,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               ...(queued.composer !== undefined ? { composer: queued.composer } : {}),
               ...(queued.pastedRanges !== undefined ? { pastedRanges: queued.pastedRanges } : {}),
               ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
+              ...(mayRaiseAccessWhenSent(queued) ? {} : { mayRaiseAccess: false as const }),
               ...(queued.overtakes !== undefined ? { overtakes: queued.overtakes } : {}),
               fromQueue: true as const,
               ...(picked !== undefined ? { modelSelection: picked } : {}),
@@ -6677,6 +6682,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               ...(queued.composer !== undefined ? { composer: queued.composer } : {}),
               ...(queued.pastedRanges !== undefined ? { pastedRanges: queued.pastedRanges } : {}),
               ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
+              ...(mayRaiseAccessWhenSent(queued) ? {} : { mayRaiseAccess: false as const }),
               overtakes: queued.overtakes,
               ...(picked !== undefined ? { modelSelection: picked } : {}),
               ...(queued.automaticSwitchFromModel !== undefined
@@ -6935,11 +6941,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const scheduledQueued = queued.scheduledTaskId !== undefined;
       // A card reply carries no choice of access or interaction mode.
       const useThreadModes = agentQueued || isQuestionAnswerMessageId(queued.messageId);
-      // Nor may one from an app that can't raise access itself (mayAllowRequests).
-      const mayRaiseAccess = !scheduledQueued && queued.sentFrom?.mayRaiseAccess !== false;
       const runtimeMode = useThreadModes
         ? targetThread.runtimeMode
-        : mayRaiseAccess
+        : mayRaiseAccessWhenSent(queued)
           ? queued.runtimeMode
           : saferRuntimeMode(queued.runtimeMode, targetThread.runtimeMode);
       const interactionMode =

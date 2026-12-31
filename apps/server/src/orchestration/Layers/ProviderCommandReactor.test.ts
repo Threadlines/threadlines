@@ -16261,87 +16261,94 @@ describe("ProviderCommandReactor", () => {
     ).toBe(false);
   });
 
-  it("sends a steer that missed its turn as the next turn, on what the message box showed", async () => {
-    const harness = await createHarness();
-    const turnId = asTurnId("turn-stale");
-    const messageId = asMessageId("user-message-stale-follow-up");
-    const pick: ModelSelection = {
-      instanceId: ProviderInstanceId.make("codex"),
-      model: "gpt-5-codex",
-      options: [{ id: "fastMode", value: false }],
-    };
+  it.each([
+    ["on what the message box showed", undefined, "full-access"],
+    ["at the chat's own access when its app can't raise it", false, "approval-required"],
+  ] as const)(
+    "sends a steer that missed its turn as the next turn, %s",
+    async (_, mayRaiseAccess, access) => {
+      const harness = await createHarness();
+      const turnId = asTurnId("turn-stale");
+      const messageId = asMessageId("user-message-stale-follow-up");
+      const pick: ModelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+        options: [{ id: "fastMode", value: false }],
+      };
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.make("cmd-stale-follow-up-session"),
-        threadId: ThreadId.make("thread-1"),
-        session: {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-stale-follow-up-session"),
           threadId: ThreadId.make("thread-1"),
-          status: "running",
-          providerName: "codex",
-          providerInstanceId: ProviderInstanceId.make("codex"),
-          runtimeMode: "approval-required",
-          activeTurnId: turnId,
-          pendingBackgroundTaskCount: 0,
-          lastError: null,
-          updatedAt: "2026-01-01T00:00:01.000Z",
-        },
-        createdAt: "2026-01-01T00:00:01.000Z",
-      }),
-    );
-    harness.steerTurn.mockImplementationOnce(() =>
-      Effect.fail(
-        new ProviderAdapterRequestError({
-          provider: "codex",
-          method: "turn/steer",
-          detail: "no active turn to steer",
+          session: {
+            threadId: ThreadId.make("thread-1"),
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            pendingBackgroundTaskCount: 0,
+            lastError: null,
+            updatedAt: "2026-01-01T00:00:01.000Z",
+          },
+          createdAt: "2026-01-01T00:00:01.000Z",
         }),
-      ),
-    );
+      );
+      harness.steerTurn.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterRequestError({
+            provider: "codex",
+            method: "turn/steer",
+            detail: "no active turn to steer",
+          }),
+        ),
+      );
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.follow-up.submit",
-        commandId: CommandId.make("cmd-stale-follow-up-submit"),
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("cmd-stale-follow-up-submit"),
+          threadId: ThreadId.make("thread-1"),
+          turnId,
+          message: {
+            messageId,
+            role: "user",
+            text: "continue after the stale turn",
+            attachments: [],
+          },
+          modelSelection: pick,
+          ...(mayRaiseAccess === false ? { mayRaiseAccess } : {}),
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          createdAt: "2026-01-01T00:00:02.000Z",
+        }),
+      );
+
+      // The provider's "no active turn" settles the stale session, and the
+      // message becomes the next turn instead of being dropped.
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
         threadId: ThreadId.make("thread-1"),
-        turnId,
-        message: {
-          messageId,
-          role: "user",
-          text: "continue after the stale turn",
-          attachments: [],
-        },
+        messageId,
+        input: "continue after the stale turn",
         modelSelection: pick,
-        runtimeMode: "full-access",
         interactionMode: "plan",
-        createdAt: "2026-01-01T00:00:02.000Z",
-      }),
-    );
+      });
 
-    // The provider's "no active turn" settles the stale session, and the
-    // message becomes the next turn instead of being dropped.
-    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
-    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
-      threadId: ThreadId.make("thread-1"),
-      messageId,
-      input: "continue after the stale turn",
-      modelSelection: pick,
-      interactionMode: "plan",
-    });
-
-    const readModel = await harness.readModel();
-    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
-    expect(thread?.messages.find((entry) => entry.id === messageId)).toMatchObject({
-      role: "user",
-      text: "continue after the stale turn",
-    });
-    expect(thread?.runtimeMode).toBe("full-access");
-    expect(thread?.queuedFollowUps ?? []).toEqual([]);
-    expect(thread?.activities.some((entry) => entry.kind === "provider.follow-up.failed")).toBe(
-      false,
-    );
-  });
+      const readModel = await harness.readModel();
+      const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+      expect(thread?.messages.find((entry) => entry.id === messageId)).toMatchObject({
+        role: "user",
+        text: "continue after the stale turn",
+      });
+      expect(thread?.runtimeMode).toBe(access);
+      expect(thread?.queuedFollowUps ?? []).toEqual([]);
+      expect(thread?.activities.some((entry) => entry.kind === "provider.follow-up.failed")).toBe(
+        false,
+      );
+    },
+  );
 
   describe("queued follow-ups", () => {
     const threadId = ThreadId.make("thread-1");

@@ -25,7 +25,9 @@ import {
   RELAY_DEVICE_SESSION_SUBJECT,
   type RuntimeMode,
   type ServerAuthSessionMethod,
+  type ThreadId,
 } from "@threadlines/contracts";
+import { mayRaiseAccessWhenSent } from "@threadlines/shared/queuedFollowUps";
 import { exceedsRuntimeMode } from "@threadlines/shared/runtimeMode";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -36,6 +38,7 @@ import {
   isPairedDeviceSession,
   thisComputerAddresses,
 } from "../auth/utils.ts";
+import type { ProjectionRepositoryError } from "../persistence/Errors.ts";
 import { toDispatchCommandError } from "./Normalizer.ts";
 import { readThreadState } from "./threadState.ts";
 
@@ -81,13 +84,16 @@ export function mayAllowRequests(
 export const RAISE_ACCESS_FROM_SAME_COMPUTER_DETAIL =
   "You can't raise this chat's access from a browser on the same computer, since an agent could be using it. Pick a lower level, or use the Threadlines desktop app or a paired phone.";
 
+const REVIEW_FROM_SAME_COMPUTER_DETAIL =
+  "You can't start a review in this chat from a browser on the same computer, since that could raise the chat's access. Start it in a new chat, or use the Threadlines desktop app or a paired phone.";
+
 /** The access a waiting message would give the chat, unless it can't raise it anyway. */
 const queuedAccess = (
   thread: Pick<OrchestrationThread, "queuedFollowUps">,
   messageId: MessageId,
 ): RuntimeMode | undefined => {
   const queued = thread.queuedFollowUps?.find((entry) => entry.messageId === messageId);
-  return queued?.sentFrom?.mayRaiseAccess === false ? undefined : queued?.runtimeMode;
+  return queued !== undefined && mayRaiseAccessWhenSent(queued) ? queued.runtimeMode : undefined;
 };
 
 /**
@@ -136,3 +142,17 @@ export const allowRefusal = (
       return Effect.succeed(undefined);
   }
 };
+
+/**
+ * Why such a client can't start a review in a chat, or undefined when it can.
+ * A review runs in the session the chat's agent has and sets the chat to that
+ * session's access, even if the user lowers the chat meanwhile. The app gives
+ * every review a new chat, which has no access to raise.
+ */
+export const reviewRefusal = (
+  threadId: ThreadId,
+  snapshots: Parameters<typeof readThreadState>[0],
+): Effect.Effect<string | undefined, ProjectionRepositoryError> =>
+  readThreadState(snapshots, threadId, { includeArchived: true }).pipe(
+    Effect.map((thread) => (Option.isSome(thread) ? REVIEW_FROM_SAME_COMPUTER_DETAIL : undefined)),
+  );

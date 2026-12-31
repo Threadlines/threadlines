@@ -10,7 +10,6 @@ import {
   ThreadId,
   ThreadParticipantId,
   TurnId,
-  type MessageSentFrom,
   type ModelSelection,
   type OrchestrationCommand,
   type OrchestrationQueuedFollowUp,
@@ -230,10 +229,10 @@ describe("decider follow-up flows", () => {
     ).rejects.toThrow(/not queued/);
   });
 
-  it("keeps a lowered chat lowered when the waiting message's app couldn't raise it", async () => {
+  it("keeps a lowered chat lowered unless the waiting message's app may raise it", async () => {
     const [base] = readModelAfterProviderDelivery.threads;
     const messageId = MessageId.make("message-queued-at-full");
-    const accessAfter = async (sentFrom: MessageSentFrom) => {
+    const accessAfter = async (sent: Partial<OrchestrationQueuedFollowUp>) => {
       const decided = await Effect.runPromise(
         decideOrchestrationCommand({
           command: {
@@ -255,7 +254,7 @@ describe("decider follow-up flows", () => {
                     messageId,
                     text: "carry on",
                     attachments: [],
-                    sentFrom,
+                    ...sent,
                     runtimeMode: "full-access",
                     interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
                     createdAt: "2026-01-01T00:00:02.500Z",
@@ -273,14 +272,15 @@ describe("decider follow-up flows", () => {
       );
     };
 
-    expect(await accessAfter({ kind: "computer", mayRaiseAccess: false })).toEqual([
-      "approval-required",
-    ]);
-    // The desktop app's own keeps the access it was queued with.
-    expect(await accessAfter({ kind: "computer", place: "here" })).toEqual([
-      "full-access",
-      "full-access",
-    ]);
+    const lowered = ["approval-required"];
+    expect(await accessAfter({ mayRaiseAccess: false })).toEqual(lowered);
+    // A move brought it from another computer.
+    expect(await accessAfter({ imported: true })).toEqual(lowered);
+    // The desktop app's own keeps the access it was queued with, and so does an
+    // older app's, which doesn't say what device it is on.
+    const kept = ["full-access", "full-access"];
+    expect(await accessAfter({ sentFrom: { kind: "computer", place: "here" } })).toEqual(kept);
+    expect(await accessAfter({})).toEqual(kept);
   });
 
   describe("a message sent with Fast Mode off in a chat that has it on", () => {

@@ -1554,12 +1554,6 @@ export const MessageSentFrom = Schema.Struct({
    * address may be a proxy's), on phones and tablets, and on older messages.
    */
   place: Schema.optional(Schema.Literals(["here", "elsewhere"])),
-  /**
-   * False when the app it was sent from may not raise a chat's access
-   * (ServerConfig.mayAllowRequests). If the chat was lowered while the message
-   * waited in the queue, it runs with the lower access. Absent when it may.
-   */
-  mayRaiseAccess: Schema.optional(Schema.Literal(false)),
 });
 export type MessageSentFrom = typeof MessageSentFrom.Type;
 
@@ -3083,6 +3077,13 @@ export const OrchestrationQueuedFollowUp = Schema.Struct({
   pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom: kept so the message is written with it when sent. */
   sentFrom: Schema.optional(MessageSentFrom),
+  /**
+   * False when the app it was sent from may not raise a chat's access
+   * (ServerConfig.mayAllowRequests), set by the server like `sentFrom`. If the
+   * chat was lowered while the message waited, it runs with the lower access.
+   * Absent when it may (see mayRaiseAccessWhenSent).
+   */
+  mayRaiseAccess: Schema.optional(Schema.Literal(false)),
   /**
    * Queued by a scheduled task's run. When it
    * starts its turn it may lower the thread's access but never raise it, and
@@ -4994,6 +4995,8 @@ export const ThreadTurnStartCommand = Schema.Struct({
   pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom (server only: set from the connection's sign-in). */
   sentFrom: Schema.optional(MessageSentFrom),
+  /** Server only: see OrchestrationQueuedFollowUp.mayRaiseAccess. */
+  mayRaiseAccess: Schema.optional(Schema.Literal(false)),
   /** See MessageTrigger. A client can only name `accountSwitch`. */
   trigger: Schema.optional(MessageTrigger),
   /** Server only. The turn consumes this watch in the same transaction as its message. */
@@ -5051,6 +5054,8 @@ export const ThreadFollowUpSubmitCommand = Schema.Struct({
   pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom (server only: set from the connection's sign-in). */
   sentFrom: Schema.optional(MessageSentFrom),
+  /** Server only: see OrchestrationQueuedFollowUp. */
+  mayRaiseAccess: Schema.optional(Schema.Literal(false)),
   /** Server only: a scheduled task's run (see OrchestrationQueuedFollowUp). */
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   /**
@@ -8444,6 +8449,8 @@ export const ThreadFollowUpSubmittedPayload = Schema.Struct({
   pastedRanges: Schema.optional(MessagePastedRanges),
   /** See OrchestrationMessage.sentFrom. */
   sentFrom: Schema.optional(MessageSentFrom),
+  /** See OrchestrationQueuedFollowUp: kept in case it misses the turn. */
+  mayRaiseAccess: Schema.optional(Schema.Literal(false)),
   /** See OrchestrationMessage.fromOutside: an outside agent's answer steered into the turn. */
   fromOutside: Schema.optional(OutsideAgentRef),
   /**
