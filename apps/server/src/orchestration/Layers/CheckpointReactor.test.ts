@@ -3094,6 +3094,7 @@ describe("CheckpointReactor", () => {
   it.each([
     { kind: "worktree", removed: false },
     { kind: "subfolder", removed: false },
+    { kind: "linked subfolder", removed: false },
     { kind: "worktree", removed: true },
   ])(
     "keeps drafts when a $kind is open as a project at preview (removed before confirmation: $removed)",
@@ -3109,8 +3110,15 @@ describe("CheckpointReactor", () => {
       expect(privatePlan.mode).toBe("workspace");
 
       // The second project uses the folder even when no agent is running there.
-      const workspaceRoot = kind === "worktree" ? cwd : path.join(cwd, "package");
-      fs.mkdirSync(workspaceRoot, { recursive: true });
+      const folder = kind === "worktree" ? cwd : path.join(cwd, "package");
+      fs.mkdirSync(folder, { recursive: true });
+      let workspaceRoot = folder;
+      if (kind === "linked subfolder") {
+        const parent = fs.mkdtempSync(path.join(os.tmpdir(), "project-alias-"));
+        tempDirs.push(parent);
+        workspaceRoot = path.join(parent, "alias");
+        fs.symlinkSync(folder, workspaceRoot, "junction");
+      }
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "project.create",
@@ -3122,9 +3130,9 @@ describe("CheckpointReactor", () => {
           createdAt: "2026-01-01T00:01:00.000Z",
         }),
       );
-      const draft = path.join(workspaceRoot, "draft.txt");
+      const draft = path.join(folder, "draft.txt");
       fs.writeFileSync(draft, "staged\n");
-      runGit(workspaceRoot, ["add", "draft.txt"]);
+      runGit(folder, ["add", "draft.txt"]);
       fs.writeFileSync(draft, "still editing\n");
       const plan = await preview();
       if (removed) {
@@ -3144,7 +3152,7 @@ describe("CheckpointReactor", () => {
 
       expect(fs.readFileSync(readme, "utf8")).toBe("v1\n");
       expect(fs.readFileSync(draft, "utf8")).toBe("still editing\n");
-      expect(runGit(workspaceRoot, ["show", ":./draft.txt"])).toBe("staged\n");
+      expect(runGit(folder, ["show", ":./draft.txt"])).toBe("staged\n");
       expect(plan).toMatchObject({ mode: "selective", revertPaths: ["README.md"] });
     },
   );

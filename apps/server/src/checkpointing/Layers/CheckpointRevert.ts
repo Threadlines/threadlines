@@ -49,6 +49,7 @@ import type {
   RestoreCheckpointPathsInput,
   WorktreePathState,
 } from "../Services/CheckpointStore.ts";
+import { safeRealPath } from "../../vcs/worktreeOwnership.ts";
 import type { VcsUnstageRevertedPathsInput } from "../../vcs/VcsDriver.ts";
 import {
   checkpointPreTurnRefForThreadTurn,
@@ -166,7 +167,18 @@ const make = Effect.gen(function* () {
         !!session.cwd &&
         normalizeWorkspacePath(session.cwd) === normalizedCwd,
     );
-    return !sharedWithSession;
+    if (sharedWithSession) {
+      return false;
+    }
+
+    // A project and the worktree can reach the same folder through different
+    // links. Check where they point before allowing a whole-checkout restore.
+    const roots = new Set(shellSnapshot.projects.map((project) => project.workspaceRoot));
+    if (input.workspaceRoot) roots.add(input.workspaceRoot);
+    const [checkout, projects] = yield* Effect.promise(() =>
+      Promise.all([safeRealPath(input.cwd), Promise.all([...roots].map(safeRealPath))]),
+    );
+    return !projects.some((root) => isWorkspacePathAtOrInside(root, checkout));
   });
 
   const resolveContext: CheckpointRevertShape["resolveContext"] = Effect.fn("resolveContext")(
