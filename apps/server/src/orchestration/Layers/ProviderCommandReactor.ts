@@ -7008,6 +7008,7 @@ const make = Effect.gen(function* () {
             ? { pastedRanges: event.payload.pastedRanges }
             : {}),
           ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
+          ...(event.payload.mayRaiseAccess === false ? { mayRaiseAccess: false as const } : {}),
           requeued: true,
           createdAt: event.payload.createdAt,
         })

@@ -1,7 +1,9 @@
 import { renderPeerDestinations } from "./PeerDestination";
-import type { OrchestrationQueuedFollowUp } from "@threadlines/contracts";
+import type { OrchestrationQueuedFollowUp, RuntimeMode } from "@threadlines/contracts";
 import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
+import { mayRaiseAccessWhenSent } from "@threadlines/shared/queuedFollowUps";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
+import { exceedsRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { ArrowUpIcon, CornerDownRightIcon, ListEndIcon, PencilIcon, XIcon } from "lucide-react";
 import { memo, type ReactNode } from "react";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -175,6 +177,7 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   modelLabeler,
   chat,
   sendNowMode,
+  accessCeiling = null,
   sendingMessageIds,
   onSendNow,
   onEdit,
@@ -192,6 +195,8 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   readonly sendNowMode?:
     | ((followUp: OrchestrationQueuedFollowUp) => QueuedFollowUpSendNowMode | null)
     | undefined;
+  /** The most access this app may give the chat (useMayAllowRequests). Null: any. */
+  readonly accessCeiling?: RuntimeMode | null;
   readonly sendingMessageIds?: ReadonlySet<string> | undefined;
   readonly onSendNow?:
     | ((followUp: OrchestrationQueuedFollowUp, mode: QueuedFollowUpSendNowMode) => void)
@@ -238,6 +243,11 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
           modelLabeler={modelLabeler}
           chat={chat}
           immediateMode={onSendNow ? (sendNowMode?.(followUp) ?? null) : null}
+          raisesAccess={
+            accessCeiling !== null &&
+            mayRaiseAccessWhenSent(followUp) &&
+            exceedsRuntimeMode(followUp.runtimeMode, accessCeiling)
+          }
           isSending={sendingMessageIds?.has(followUp.messageId) === true}
           anySending={anySending}
           onSendNow={onSendNow}
@@ -267,6 +277,7 @@ function QueuedFollowUpLine({
   modelLabeler,
   chat,
   immediateMode,
+  raisesAccess,
   isSending,
   anySending,
   onSendNow,
@@ -280,6 +291,8 @@ function QueuedFollowUpLine({
   readonly modelLabeler: AgentModelLabeler | undefined;
   readonly chat: QueuedMessageChat;
   readonly immediateMode: QueuedFollowUpSendNowMode | null;
+  /** Sending it now would raise the chat's access, which this app may not do. */
+  readonly raisesAccess: boolean;
   readonly isSending: boolean;
   readonly anySending: boolean;
   readonly onSendNow:
@@ -400,14 +413,22 @@ function QueuedFollowUpLine({
           {canSendNow ? (
             <Tooltip>
               <TooltipTrigger
+                closeOnClick={!raisesAccess}
                 render={
+                  // `aria-disabled` where it may not raise access: a disabled
+                  // button drops the pointer, and so the tooltip saying why.
                   <button
                     type="button"
-                    className={SEND_NOW_ACTION_CLASS}
+                    className={cn(
+                      SEND_NOW_ACTION_CLASS,
+                      raisesAccess &&
+                        "cursor-default opacity-64 hover:bg-transparent hover:text-muted-foreground active:bg-transparent",
+                    )}
                     aria-label={immediateMode === "steer" ? "Steer now" : "Send now"}
+                    aria-disabled={raisesAccess || undefined}
                     data-chat-follow-up-send-now={immediateMode}
                     disabled={isSending || (immediateMode === "send" && anySending)}
-                    onClick={() => onSendNow(followUp, immediateMode)}
+                    onClick={raisesAccess ? undefined : () => onSendNow(followUp, immediateMode)}
                   >
                     {immediateMode === "steer" ? (
                       <CornerDownRightIcon className="size-3 shrink-0" aria-hidden="true" />
@@ -422,9 +443,11 @@ function QueuedFollowUpLine({
                 }
               />
               <TooltipPopup side="top">
-                {immediateMode === "steer"
-                  ? "Add to the reply in progress"
-                  : "Send this message now"}
+                {raisesAccess
+                  ? "This would raise the chat's access. Send it from the desktop app or a paired phone."
+                  : immediateMode === "steer"
+                    ? "Add to the reply in progress"
+                    : "Send this message now"}
               </TooltipPopup>
             </Tooltip>
           ) : null}

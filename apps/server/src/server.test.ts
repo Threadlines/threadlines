@@ -29,8 +29,8 @@ import {
   type OrchestrationThreadShell,
   TerminalNotRunningError,
   type ClientOrchestrationCommand,
-  type MessageSentFrom,
   type OrchestrationCommand,
+  type OrchestrationQueuedFollowUp,
   type OrchestrationEvent,
   ORCHESTRATION_WS_METHODS,
   PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
@@ -244,7 +244,6 @@ import * as SourceControlRepositoryService from "./sourceControl/SourceControlRe
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
 import { ServerAuthLive } from "./auth/Layers/ServerAuth.ts";
 import { SessionCredentialService } from "./auth/Services/SessionCredentialService.ts";
-import { writesUserMessage } from "./orchestration/messageSentFrom.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ThreadCpuUsage from "./diagnostics/ThreadCpuUsage.ts";
@@ -4828,11 +4827,11 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       Effect.gen(function* () {
         const accepted: Array<OrchestrationCommand> = [];
         // Queued while the chat still had full access.
-        const waiting = (id: string, sentFrom: MessageSentFrom) => ({
+        const waiting = (id: string, sent: Partial<OrchestrationQueuedFollowUp> = {}) => ({
           messageId: MessageId.make(`waiting-${id}`),
           text: "carry on",
           attachments: [],
-          sentFrom,
+          ...sent,
           runtimeMode: "full-access" as const,
           interactionMode: "default" as const,
           createdAt: "2026-01-01T00:00:00.000Z",
@@ -4850,15 +4849,15 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               // An archived chat: skipping those would let one be raised and brought back.
               getThreadStateById: (id, options) =>
                 Effect.succeed(
-                  options?.includeArchived === true
+                  options?.includeArchived === true && id === defaultThreadId
                     ? Option.some({
                         ...makeDefaultOrchestrationReadModel().threads[0]!,
                         id,
                         runtimeMode: "auto-accept-edits" as const,
                         archivedAt: "2026-01-01T00:00:00.000Z",
                         queuedFollowUps: [
-                          waiting("app", { kind: "computer", place: "here" }),
-                          waiting("browser", { kind: "computer", mayRaiseAccess: false }),
+                          waiting("app"),
+                          waiting("browser", { mayRaiseAccess: false }),
                         ],
                       })
                     : Option.none(),
@@ -4929,6 +4928,20 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           ...access("approval-required"),
         ];
 
+        // A review sets the chat to the access of the session it runs in.
+        const review = (url: string, threadId: ThreadId) =>
+          Effect.scoped(
+            withWsRpcClient(url, (client) =>
+              client[WS_METHODS.serverStartProviderReview]({
+                threadId,
+                target: { type: "uncommittedChanges" },
+              }),
+            ),
+          ).pipe(
+            Effect.flip,
+            Effect.map((error) => error.message.includes("a browser on the same computer")),
+          );
+
         const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
         const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
           headers: { cookie: ownerCookie },
@@ -4958,12 +4971,41 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               }
               assert.lengthOf(accepted, allowed.length);
               for (const command of accepted) {
-                if (!writesUserMessage(command)) continue;
-                assert.isFalse(command.sentFrom?.mayRaiseAccess);
+                if (
+                  command.type !== "thread.turn.start" &&
+                  command.type !== "thread.follow-up.submit"
+                ) {
+                  continue;
+                }
+                assert.isFalse(command.mayRaiseAccess);
               }
             }),
           ),
         );
+
+        // A command line token is no device, and its message can't raise the chat either.
+        const cliToken = yield* sessions.issue({
+          method: "bearer-session-token",
+          role: "owner",
+          client: { deviceType: "bot" },
+        });
+        const fromCli = yield* HttpClient.post("/api/orchestration/dispatch", {
+          headers: {
+            authorization: `Bearer ${cliToken.token}`,
+            "content-type": "application/json",
+          },
+          body: HttpBody.text(JSON.stringify(access("auto-accept-edits")[2]), "application/json"),
+        });
+        assert.equal(fromCli.status, 200);
+        const queuedByCli = accepted.pop();
+        assertTrue(queuedByCli?.type === "thread.follow-up.submit");
+        assert.isUndefined(queuedByCli.sentFrom);
+        assert.isFalse(queuedByCli.mayRaiseAccess);
+
+        assert.isTrue(yield* review(browser, defaultThreadId));
+        // A new chat has no access to raise, and the app may raise any.
+        assert.isFalse(yield* review(browser, ThreadId.make("thread-new-review")));
+        assert.isFalse(yield* review(yield* getWsServerUrl("/ws"), defaultThreadId));
 
         // A page's scripts can name any address here, so a proxy's word doesn't count.
         const ownerBrowser = yield* sessions.issue({
@@ -7883,13 +7925,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           },
         ]);
 
-        // It connects from this computer, so it may not raise a chat's access.
-        const phone = {
-          kind: "phone",
-          name: "Julius iPhone",
-          os: "iOS",
-          mayRaiseAccess: false,
-        };
+        const phone = { kind: "phone", name: "Julius iPhone", os: "iOS" };
         assert.deepEqual(
           dispatchedCommands.map((command): [string, unknown] => [
             command.type,

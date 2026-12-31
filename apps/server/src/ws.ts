@@ -66,6 +66,7 @@ import {
   ProviderExternalThreadError,
   type ProviderInstanceId,
   ProviderRealtimeError,
+  ProviderStartReviewError,
   ProviderSubagentInputError,
   ProviderSubagentTranscriptError,
   ThreadId,
@@ -124,7 +125,7 @@ import {
 } from "./imageMime.ts";
 import { Keybindings, keybindingsForClients } from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
-import { allowRefusal, mayAllowRequests } from "./orchestration/approvalClient.ts";
+import { allowRefusal, mayAllowRequests, reviewRefusal } from "./orchestration/approvalClient.ts";
 import { normalizeDispatchCommand, toDispatchCommandError } from "./orchestration/Normalizer.ts";
 import {
   type DeviceSession,
@@ -3312,11 +3313,27 @@ const makeCoreRpcLayer = (
         [WS_METHODS.serverStartProviderReview]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverStartProviderReview,
-            startProviderReviewForThread(input, {
-              providerService,
-              projectionSnapshotQuery,
-              orchestrationEngine,
-              prepareWorktree: providerCommandReactor.prepareWorktree,
+            Effect.gen(function* () {
+              const refusal = mayAllow
+                ? undefined
+                : yield* reviewRefusal(input.threadId, projectionSnapshotQuery).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderStartReviewError({
+                          message: "Failed to read the chat's access level.",
+                          cause,
+                        }),
+                    ),
+                  );
+              if (refusal !== undefined) {
+                return yield* new ProviderStartReviewError({ message: refusal });
+              }
+              return yield* startProviderReviewForThread(input, {
+                providerService,
+                projectionSnapshotQuery,
+                orchestrationEngine,
+                prepareWorktree: providerCommandReactor.prepareWorktree,
+              });
             }),
             { "rpc.aggregate": "server" },
           ),

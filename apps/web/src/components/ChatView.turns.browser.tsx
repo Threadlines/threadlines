@@ -1234,6 +1234,63 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("won't send a waiting message that would raise the access where the server says so", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-waiting-here" as MessageId,
+      targetText: "waiting here target",
+      sessionStatus: "running",
+      sessionActiveTurnId: TurnId.make("turn-running"),
+    });
+    // Both queued while the chat still had full access.
+    const waiting = (id: string, text: string) => ({
+      messageId: `msg-waiting-${id}` as MessageId,
+      text,
+      attachments: [],
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      createdAt: NOW_ISO,
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                runtimeMode: "approval-required" as const,
+                queuedFollowUps: [
+                  waiting("app", "then push the branch"),
+                  { ...waiting("browser", "and update the docs"), mayRaiseAccess: false as const },
+                ],
+              }
+            : thread,
+        ),
+      },
+      configureFixture: (next) => {
+        withPrimaryCapabilities(next, { sendQueuedFollowUpNow: true });
+        next.serverConfig = { ...next.serverConfig, mayAllowRequests: false };
+      },
+    });
+    const sent = () =>
+      wsRequests.flatMap((request) =>
+        request.type === "thread.follow-up.send-now" ? [request.messageId] : [],
+      );
+    try {
+      const steerNow = page.getByRole("button", { name: "Steer now" });
+      const fromApp = steerNow.first();
+      await expect.element(fromApp).toHaveAttribute("aria-disabled", "true");
+      await fromApp.click({ force: true });
+      await expect.element(page.getByText("This would raise the chat's access")).toBeVisible();
+
+      // This browser's own can't raise the chat, so it goes.
+      await steerNow.last().click();
+      await vi.waitFor(() => expect(sent()).toEqual(["msg-waiting-browser"]));
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("answers an approval once, however often its button is clicked", async () => {
     const turnId = "turn-approval-twice" as TurnId;
     const snapshot = createSnapshotForTargetUser({

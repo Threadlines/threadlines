@@ -45,6 +45,17 @@ export const isSteerableThreadMessage = (
   return origin !== undefined && origin.peer !== true && origin.ceiling === undefined;
 };
 
+/**
+ * Whether sending a waiting message may give the chat more access than it has
+ * by then. The user may have lowered the chat since, so only a message of
+ * their own from an app that may raise access does, and not one a move brought
+ * along: its access was given to it here, not picked.
+ */
+export const mayRaiseAccessWhenSent = (
+  item: Parameters<typeof isUserQueuedFollowUp>[0] &
+    Pick<OrchestrationQueuedFollowUp, "imported" | "mayRaiseAccess">,
+): boolean => isUserQueuedFollowUp(item) && item.imported !== true && item.mayRaiseAccess !== false;
+
 /** The user's own messages that need a decision when an agent leaves. */
 export function queuedUserMessagesFor(
   queue: ReadonlyArray<OrchestrationQueuedFollowUp> | undefined,
