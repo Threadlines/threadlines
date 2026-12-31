@@ -3047,8 +3047,8 @@ describe("CheckpointReactor", () => {
     });
   });
 
-  async function createStagedRevertHarness() {
-    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+  async function createStagedRevertHarness(options?: { readonly projectWorkspaceRoot: string }) {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false, ...options });
     const { cwd } = harness;
     const threadId = ThreadId.make("thread-1");
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -3082,8 +3082,48 @@ describe("CheckpointReactor", () => {
       );
       await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
     };
-    return { cwd, turn, revert };
+    return { cwd, turn, revert, harness };
   }
+
+  it.each(["worktree", "subfolder"])(
+    "keeps drafts when a %s is also open as a project",
+    async (kind) => {
+      const { cwd, turn, revert, harness } = await createStagedRevertHarness({
+        projectWorkspaceRoot: path.join(os.tmpdir(), "t3-main-project"),
+      });
+      const readme = path.join(cwd, "README.md");
+      await turn(1, () => fs.writeFileSync(readme, "agent\n"));
+      const preview = () =>
+        harness.getRevertPlan({ threadId: ThreadId.make("thread-1"), turnCount: 0 });
+      expect((await preview()).mode).toBe("workspace");
+
+      // The second project uses the folder even when no agent is running there.
+      const workspaceRoot = kind === "worktree" ? cwd : path.join(cwd, "package");
+      fs.mkdirSync(workspaceRoot, { recursive: true });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-other-project"),
+          projectId: asProjectId("other"),
+          title: "Other",
+          workspaceRoot,
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:01:00.000Z",
+        }),
+      );
+      const draft = path.join(workspaceRoot, "draft.txt");
+      fs.writeFileSync(draft, "staged\n");
+      runGit(workspaceRoot, ["add", "draft.txt"]);
+      fs.writeFileSync(draft, "still editing\n");
+      const plan = await preview();
+      await revert();
+
+      expect(fs.readFileSync(readme, "utf8")).toBe("v1\n");
+      expect(fs.readFileSync(draft, "utf8")).toBe("still editing\n");
+      expect(runGit(workspaceRoot, ["show", ":./draft.txt"])).toBe("staged\n");
+      expect(plan).toMatchObject({ mode: "selective", revertPaths: ["README.md"] });
+    },
+  );
 
   it("unstages what the undone turns left staged", async () => {
     const { cwd, turn, revert } = await createStagedRevertHarness();

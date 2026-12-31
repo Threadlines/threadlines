@@ -76,6 +76,7 @@ const resolve = (
   subject: OrchestrationThread,
   turnCount: number,
   takenIn: Record<string, VcsCheckpointCheckout> | "unrecorded" = {},
+  workspaceRoot = "/repo",
 ) =>
   Effect.gen(function* () {
     const revert = yield* CheckpointRevert;
@@ -103,8 +104,14 @@ const resolve = (
             Layer.succeed(ProjectionSnapshotQuery, {
               getThreadDetailById: () => Effect.succeed(Option.some(subject)),
               getProjectShellById: () =>
-                Effect.succeed(Option.some({ id: PROJECT, workspaceRoot: "/repo" })),
-              getShellSnapshot: () => Effect.succeed({ threads: [subject] }),
+                Effect.succeed(Option.some({ id: PROJECT, workspaceRoot })),
+              getShellSnapshot: () =>
+                Effect.succeed({
+                  projects: [
+                    { id: ProjectId.make("other"), workspaceRoot: NodePath.dirname(worktree) },
+                  ],
+                  threads: [subject],
+                }),
             } as unknown as ProjectionSnapshotQueryShape),
             Layer.succeed(ProviderService, {
               listSessions: () => Effect.succeed([]),
@@ -123,9 +130,15 @@ const movedSince = {
 
 describe("CheckpointRevert.resolveContext", () => {
   it("restores the whole folder only for a thread whose worktree is its own", async () => {
+    // A project above the worktree doesn't use the worktree itself.
     expect(await resolve(thread(), 1)).toMatchObject({
       kind: "ready",
       context: { mode: "workspace", targetCheckpointRef: done(1) },
+    });
+    // The thread's own project still counts if it has since left the list.
+    expect(await resolve(thread(), 1, {}, worktree)).toMatchObject({
+      kind: "ready",
+      context: { mode: "selective" },
     });
     // A guest in another thread's worktree never does, even with that thread
     // gone and nothing else pointing at the folder.
