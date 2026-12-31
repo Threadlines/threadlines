@@ -562,6 +562,8 @@ export class PreviewAutomation extends Context.Service<
     readonly status: (
       webContentsId: number,
     ) => Effect.Effect<DesktopPreviewStatus, PreviewAutomationError>;
+    /** Whether any frame of the page has the keyboard. */
+    readonly hasKeyboard: (webContentsId: number) => Effect.Effect<boolean, PreviewAutomationError>;
     readonly evaluate: (
       input: DesktopPreviewEvaluateInput,
     ) => Effect.Effect<unknown, PreviewAutomationError>;
@@ -4343,6 +4345,10 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       // reattachment while DevTools is open or wake a background/frozen tab.
       const contents = yield* resolve(webContentsId);
       return buildStatus(webContentsId, contents);
+    }),
+    hasKeyboard: Effect.fn("PreviewAutomation.hasKeyboard")(function* (webContentsId: number) {
+      const contents = yield* resolve(webContentsId);
+      return contents.focusedFrame !== null;
     }),
     snapshot: Effect.fn("PreviewAutomation.snapshot")(function* (
       input: DesktopPreviewSnapshotInput,

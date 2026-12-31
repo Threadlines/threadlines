@@ -55,6 +55,7 @@ export const PREVIEW_START_FLOW_RECORDING_CHANNEL = "desktop:preview-start-flow-
 export const PREVIEW_STOP_FLOW_RECORDING_CHANNEL = "desktop:preview-stop-flow-recording";
 export const PREVIEW_USER_CONTROL_CHANNEL = "desktop:preview-user-control";
 export const PREVIEW_KEYBOARD_LOST_CHANNEL = "desktop:preview-keyboard-lost";
+export const PREVIEW_HAS_KEYBOARD_CHANNEL = "desktop:preview-has-keyboard";
 export const PREVIEW_BROWSER_COMMAND_CHANNEL = "desktop:preview-browser-command";
 export const PREVIEW_CLEAR_BROWSING_DATA_CHANNEL = "desktop:preview-clear-browsing-data";
 export const PREVIEW_CLEAR_CACHE_CHANNEL = "desktop:preview-clear-cache";

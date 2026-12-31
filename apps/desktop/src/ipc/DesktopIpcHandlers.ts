@@ -67,6 +67,7 @@ import {
   previewDrag,
   previewDetach,
   previewEvaluate,
+  previewHasKeyboard,
   previewMove,
   previewStorageUsage,
   previewClearCaches,
@@ -144,6 +145,7 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
   yield* ipc.handle(previewAttach);
   yield* ipc.handle(previewDetach);
   yield* ipc.handle(previewStatus);
+  yield* ipc.handle(previewHasKeyboard);
   yield* ipc.handle(previewEvaluate);
   yield* ipc.handle(previewSnapshot);
   yield* ipc.handle(previewHistoryInfo);

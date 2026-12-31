@@ -383,6 +383,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.removeListener(IpcChannels.PREVIEW_KEYBOARD_LOST_CHANNEL, wrappedListener);
     };
   },
+  previewHasKeyboard: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_HAS_KEYBOARD_CHANNEL, input),
   onPreviewBrowserCommand: (listener) => {
     const wrappedListener = (_event: Electron.IpcRendererEvent, command: unknown) => {
       if (typeof command !== "string") return;

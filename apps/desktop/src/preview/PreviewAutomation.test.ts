@@ -277,7 +277,9 @@ describe("PreviewAutomation", () => {
       // Another frame went, and the one with the keyboard is still there.
       contents.debugger.emit("message", {}, ...removed);
       assert.lengthOf(lost(), 0);
+      assert.isTrue(yield* automation.hasKeyboard(104));
       Object.assign(contents, { focusedFrame: null });
+      assert.isFalse(yield* automation.hasKeyboard(104));
       contents.debugger.emit("message", {}, ...removed);
       contents.emit("did-navigate");
       assert.deepEqual(

@@ -242,6 +242,8 @@ function webContentsIdOf(webview: WebviewElement): number | null {
 function listen(doc: Document): () => void {
   const restoresAt: number[] = [];
   let pending: number | null = null;
+  /** Judges the focus change `pending` is waiting on, without the wait. */
+  let settlePending = () => {};
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Tab") noteBrowserUserIntent();
@@ -301,6 +303,7 @@ function listen(doc: Document): () => void {
       settled();
     };
     if (pending !== null) window.clearTimeout(pending);
+    settlePending = settle;
     // While an agent acts, look at once -- unless this grab follows the last
     // restore within one wait. That is the page taking focus straight back,
     // and the full wait lets a run of such grabs cost one restore rather than
@@ -333,12 +336,32 @@ function listen(doc: Document): () => void {
     noteBrowserUserIntent();
     giveBack(control.webContentsId);
   });
-  const unsubscribeKeyboardLost = window.desktopBridge?.onPreviewKeyboardLost?.((lost) => {
+  const focusedPage = (webContentsId: number) => {
     const holder = doc.activeElement;
-    if (!isWebview(holder) || webContentsIdOf(holder) !== lost.webContentsId) return;
+    return isWebview(holder) && webContentsIdOf(holder) === webContentsId ? holder : null;
+  };
+  const handKeyboardBack = async (webContentsId: number) => {
+    // A page that took focus uninvited gives it up now, rather than getting the
+    // keyboard as well. The user's own click in the page was reported first.
+    if (pending !== null) {
+      window.clearTimeout(pending);
+      settlePending();
+    }
+    if (focusedPage(webContentsId) === null) return;
+    // Asked again, because the report waits while the app is busy. By now the
+    // user may be in another frame of the page, and focusing the webview anew
+    // would take them out of it.
+    const hasKeyboard = await window.desktopBridge
+      ?.previewHasKeyboard?.({ webContentsId })
+      .catch(() => true);
+    const page = focusedPage(webContentsId);
+    if (hasKeyboard !== false || page === null) return;
     // The page believes it is focused throughout, so it hears neither of these.
-    holder.blur();
-    holder.focus({ preventScroll: true });
+    page.blur();
+    page.focus({ preventScroll: true });
+  };
+  const unsubscribeKeyboardLost = window.desktopBridge?.onPreviewKeyboardLost?.((lost) => {
+    void handKeyboardBack(lost.webContentsId);
   });
   return () => {
     doc.removeEventListener("keydown", onKeyDown, true);
