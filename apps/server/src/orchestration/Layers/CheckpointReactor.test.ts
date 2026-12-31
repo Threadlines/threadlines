@@ -3135,6 +3135,22 @@ describe("CheckpointReactor", () => {
     expect(runGit(cwd, ["show", ":settled.md"])).toBe("settled\n");
   });
 
+  it("keeps a staged draft of a turn's file that is already gone from disk", async () => {
+    const { cwd, turn, revert } = await createStagedRevertHarness();
+    const file = (name: string) => path.join(cwd, name);
+    const created = ["draft.md", "untouched.md"];
+    await turn(1, () => {
+      for (const name of created) fs.writeFileSync(file(name), "agent\n");
+    });
+    fs.writeFileSync(file("draft.md"), "user\n");
+    runGit(cwd, ["add", ...created]);
+    for (const name of created) fs.rmSync(file(name));
+    await revert();
+    // Only the agent's own version is unstaged. The draft exists nowhere else.
+    expect(runGit(cwd, ["diff", "--cached", "--name-only"])).toBe("draft.md\n");
+    expect(runGit(cwd, ["show", ":draft.md"])).toBe("user\n");
+  });
+
   it("reverts only the thread's attributed files in a shared checkout", async () => {
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
