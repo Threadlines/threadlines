@@ -3,17 +3,21 @@ import type { MessageId, OrchestrationReadModel, ThreadId, TurnId } from "@threa
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { useSavedEnvironmentRuntimeStore } from "../environments/runtime/catalog";
 import { updateSettings } from "../hooks/useSettings";
 
 import {
   addThreadToSnapshot,
   createSnapshotForTargetUser,
   DEFAULT_VIEWPORT,
+  FLEET_REMOTE_ENVIRONMENT_ID,
+  injectRemoteEnvironmentThreads,
   LOCAL_ENVIRONMENT_ID,
   mountChatView,
   NOW_ISO,
   PHONE_VIEWPORT,
   registerChatViewSuiteHooks,
+  saveFleetComputers,
   serverThreadPath,
   setSidebarThreadWork,
   THREAD_ID,
@@ -236,6 +240,47 @@ describe("the Your turn thread list", () => {
       await vi.waitFor(() => {
         expect(drawn().indexOf(FINISHED)).toBeGreaterThan(drawn().indexOf("idle"));
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("takes a computer's idle threads out of the list while it is offline", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const quiet = "thread-lost-idle" as ThreadId;
+    const asks = "thread-lost-asks" as ThreadId;
+    const mounted = await mountTurnList(DEFAULT_VIEWPORT, {});
+    try {
+      await saveFleetComputers([
+        { environmentId, label: "Windows PC", os: "windows", state: "connected" },
+      ]);
+      injectRemoteEnvironmentThreads(environmentId, [
+        { id: quiet, title: "Tidy the notes" },
+        { id: asks, title: "Sign the installer" },
+      ]);
+      setSidebarThreadWork(environmentId, asks, "needs-you");
+      const everything = ["yours", asks, "idle", THREAD_ID, quiet].toSorted();
+      await vi.waitFor(() => expect(drawn().toSorted()).toEqual(everything));
+
+      const runtime = useSavedEnvironmentRuntimeStore.getState();
+      runtime.patch(environmentId, { connectionState: "disconnected" });
+      // After the moment's grace a dropped connection gets.
+      await vi.waitFor(() => expect(drawn()).toEqual(["yours", asks, "idle", THREAD_ID]), {
+        timeout: 9_000,
+        interval: 50,
+      });
+      await expect.element(page.getByTestId("inbox-turn-idle")).toHaveTextContent("Idle1");
+
+      // Picking the computer still lists them.
+      await page.getByTestId("inbox-view-trigger").click();
+      await page.getByTestId(`inbox-machine-scope-${environmentId}`).click();
+      await vi.waitFor(() => expect(drawn()).toEqual(["yours", asks, "idle", quiet]));
+      await page.getByTestId("inbox-view-trigger").click();
+      await page.getByTestId("inbox-machine-scope-all").click();
+      await vi.waitFor(() => expect(drawn()).toEqual(["yours", asks, "idle", THREAD_ID]));
+
+      runtime.patch(environmentId, { connectionState: "connected" });
+      await vi.waitFor(() => expect(drawn().toSorted()).toEqual(everything));
     } finally {
       await mounted.cleanup();
     }

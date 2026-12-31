@@ -460,6 +460,48 @@ export function partTurnsByGroup<E extends TurnEntry>(
 
 // ── The short "Idle" ─────────────────────────────────────────────────
 
+const NO_COMPUTERS: ReadonlySet<string> = new Set();
+
+/**
+ * The computers whose idle threads leave the list, being out of reach. None
+ * when the user narrowed the list to one computer, which may be the lost one,
+ * or when all are lost: on a phone that would empty the list.
+ */
+export function lostComputersToHide(
+  computers: readonly { readonly environmentId: string; readonly isPrimary: boolean }[],
+  unreachable: ReadonlySet<string>,
+  scopedComputerId: string | null,
+): ReadonlySet<string> {
+  const lost = computers.filter(
+    ({ environmentId, isPrimary }) => !isPrimary && unreachable.has(environmentId),
+  );
+  return scopedComputerId !== null || lost.length === computers.length
+    ? NO_COMPUTERS
+    : new Set(lost.map(({ environmentId }) => environmentId));
+}
+
+/**
+ * The rows without the idle ones on `lostComputers`. A family with a thread on
+ * any other computer stays, since this row is the only place that thread shows.
+ * So does a row `staysShown` names.
+ */
+export function dropLostIdleRows<E extends TurnEntry>(
+  rows: readonly TurnRow<E>[],
+  input: {
+    readonly lostComputers: ReadonlySet<string>;
+    readonly staysShown: (row: InboxLiveRow<E>) => boolean;
+  },
+): readonly TurnRow<E>[] {
+  const { lostComputers, staysShown } = input;
+  if (lostComputers.size === 0) return rows;
+  return rows.filter(
+    ({ row, turn }) =>
+      turn !== "idle" ||
+      staysShown(row) ||
+      [row.entry, ...row.children].some(({ thread }) => !lostComputers.has(thread.environmentId)),
+  );
+}
+
 /** How many idle rows show at first, besides lead chats and pins. */
 const IDLE_PREVIEW_COUNT = 3;
 

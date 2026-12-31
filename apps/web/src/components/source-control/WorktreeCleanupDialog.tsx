@@ -32,10 +32,8 @@ import {
 import { cn } from "~/lib/utils";
 import { selectProjectByRef, selectThreadsForEnvironment, useStore } from "~/store";
 import {
-  buildWorktreeDisplayLabels,
   classifyWorktreesForCleanup,
   describeWorktreeHolder,
-  describeWorktreeNotes,
   describeWorktreeRemovalError,
   formatWorktreePathForDisplay,
   isWorktreeBranchDeletable,
@@ -45,6 +43,7 @@ import {
   worktreeCleanupScriptFailure,
   type WorktreeCleanupRow,
 } from "~/worktreeCleanup";
+import { buildWorktreeDisplayLabels, describeWorktreeNotes } from "~/worktreeCleanupLabels";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import {
   AlertDialogClose,

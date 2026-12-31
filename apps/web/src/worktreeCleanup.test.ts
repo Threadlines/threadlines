@@ -9,15 +9,14 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { DEFAULT_COMPOSER_RUNTIME_MODE, DEFAULT_INTERACTION_MODE, type Thread } from "./types";
 import {
-  buildWorktreeDisplayLabels,
   classifyWorktreesForCleanup,
-  describeWorktreeNotes,
   getOrphanedWorktreePathForThread,
   isWorktreeBranchDeletable,
   isWorktreeSafeToDelete,
   isWorktreeSnapshotBlockError,
   type WorktreeCleanupRow,
 } from "./worktreeCleanup";
+import { buildWorktreeDisplayLabels, describeWorktreeNotes } from "./worktreeCleanupLabels";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
 
