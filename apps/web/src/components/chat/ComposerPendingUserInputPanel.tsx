@@ -368,9 +368,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             value={progress.customAnswer}
             onChange={(event) => onCustomAnswerChange(activeQuestion.id, event.target.value)}
             onKeyDown={(event) => {
-              if (event.key !== "Enter" || !enterSends(event) || event.nativeEvent.isComposing) {
-                return;
-              }
+              if (event.key !== "Enter" || !enterSends(event.nativeEvent)) return;
               event.preventDefault();
               if (!submitDisabled) onAdvance();
             }}

@@ -2,7 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { enterSends } from "./composerSendShortcuts";
 
-const enter = { shiftKey: false, metaKey: false, ctrlKey: false };
+const enter = {
+  shiftKey: false,
+  metaKey: false,
+  ctrlKey: false,
+  isComposing: false,
+  keyCode: 13,
+};
 
 describe("enterSends", () => {
   afterEach(() => {
