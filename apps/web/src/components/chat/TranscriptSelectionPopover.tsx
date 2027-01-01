@@ -11,6 +11,7 @@ import type { TranscriptHighlightContextSelection } from "~/lib/transcriptHighli
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { NoteDictationControl, NoteDictationError, useNoteDictation } from "./NoteDictation";
 import {
   handleTranscriptHighlightNoteFormSubmit,
   handleTranscriptHighlightNoteKeyDown,
@@ -62,6 +63,8 @@ export function TranscriptSelectionLayer({
   onAddHighlight: (selection: TranscriptHighlightContextSelection) => void;
 }) {
   const [selection, setSelection] = useState<TranscriptSelection | null>(null);
+  // An empty note being dictated into is not empty for long.
+  const dictatingRef = useRef(false);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -74,7 +77,7 @@ export function TranscriptSelectionLayer({
     const refresh = () => {
       frameId = null;
       const selected = readTranscriptSelection(container);
-      setSelection((current) => nextTranscriptSelection(current, selected));
+      setSelection((current) => nextTranscriptSelection(current, selected, dictatingRef.current));
     };
     const scheduleRefresh = () => {
       frameId ??= window.requestAnimationFrame(refresh);
@@ -147,11 +150,13 @@ export function TranscriptSelectionLayer({
           // a click elsewhere, as in the chat: it closes any actions. Focus
           // moving between frames raises no event here to say so.
           if (selected === null) {
-            return fromThisPage || readerInPage ? nextTranscriptSelection(current, null) : current;
+            return fromThisPage || readerInPage
+              ? nextTranscriptSelection(current, null, dictatingRef.current)
+              : current;
           }
           // The same text reported again only moves; new text needs the reader there.
           if (readerInPage || (current !== null && isSameTranscriptSelection(current, selected))) {
-            return nextTranscriptSelection(current, selected);
+            return nextTranscriptSelection(current, selected, dictatingRef.current);
           }
           return current;
         });
@@ -238,6 +243,7 @@ export function TranscriptSelectionLayer({
       onNoteChange={changeNote}
       onSubmitNote={submitNote}
       onCancel={dismiss}
+      dictatingRef={dictatingRef}
     />
   );
 }
@@ -250,6 +256,7 @@ function TranscriptSelectionPopover({
   onNoteChange,
   onSubmitNote,
   onCancel,
+  dictatingRef,
 }: {
   selection: TranscriptSelection;
   containerRef: RefObject<HTMLDivElement | null>;
@@ -258,6 +265,7 @@ function TranscriptSelectionPopover({
   onNoteChange: (note: string) => void;
   onSubmitNote: () => void;
   onCancel: () => void;
+  dictatingRef: RefObject<boolean>;
 }) {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const highlightRef = useRef<HTMLDivElement | null>(null);
@@ -275,6 +283,24 @@ function TranscriptSelectionPopover({
   const pageAnchor = anchor.kind === "page" ? anchor : null;
   const noting = selection.mode === "note";
   const noteIsEmpty = selection.note.trim().length === 0;
+  const noteFormRef = useRef<HTMLFormElement | null>(null);
+  const dictation = useNoteDictation({
+    formRef: noteFormRef,
+    textareaRef: noteInputRef,
+    value: selection.note,
+    onChange: onNoteChange,
+  });
+  useLayoutEffect(() => {
+    dictatingRef.current = dictation.pending;
+    return () => {
+      dictatingRef.current = false;
+    };
+  }, [dictatingRef, dictation.pending]);
+  const submitUnlessDictating = () => {
+    if (!dictation.pending) {
+      onSubmitNote();
+    }
+  };
 
   // Opening the note form cancels the close a copy scheduled, so a quick
   // Copy then Add note does not lose the note.
@@ -546,7 +572,11 @@ function TranscriptSelectionPopover({
         {noting ? (
           <form
             className="min-h-0 overflow-y-auto rounded-lg border border-border/75 bg-popover/96 p-2 text-popover-foreground shadow-lg shadow-black/10 backdrop-blur"
-            onSubmit={(event) => handleTranscriptHighlightNoteFormSubmit(event, onSubmitNote)}
+            ref={noteFormRef}
+            onSubmit={(event) =>
+              handleTranscriptHighlightNoteFormSubmit(event, submitUnlessDictating)
+            }
+            onKeyDownCapture={dictation.onKeyDownCapture}
             // Escape anywhere in the note (its box or its buttons) closes the
             // note and nothing around it, such as a page's full-size view.
             onKeyDown={(event) => {
@@ -572,16 +602,18 @@ function TranscriptSelectionPopover({
               className="text-xs"
               onKeyDown={(event) =>
                 handleTranscriptHighlightNoteKeyDown(event, {
-                  onSubmit: onSubmitNote,
+                  onSubmit: submitUnlessDictating,
                   onCancel,
                 })
               }
             />
-            <div className="mt-2 flex justify-end gap-1.5">
+            <NoteDictationError dictation={dictation} />
+            <div className="mt-2 flex items-center justify-end gap-1.5">
+              <NoteDictationControl dictation={dictation} />
               <Button type="button" variant="ghost" size="xs" onClick={onCancel}>
                 Cancel
               </Button>
-              <Button type="submit" size="xs" disabled={noteIsEmpty}>
+              <Button type="submit" size="xs" disabled={noteIsEmpty || dictation.pending}>
                 Add
               </Button>
             </div>
