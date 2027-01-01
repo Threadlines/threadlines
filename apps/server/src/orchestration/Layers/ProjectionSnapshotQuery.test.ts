@@ -3782,6 +3782,15 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         assert.deepEqual(busyShell.value.cumulativeDiffStat, { additions: 20, deletions: 12 });
       }
 
+      // Ingestion needs the active shell without the sidebar's line totals.
+      const eventShell = yield* snapshotQuery.getThreadShellById(ThreadId.make("thread-busy"), {
+        includeDiffStat: false,
+      });
+      assert.deepEqual(Option.getOrThrow(eventShell), {
+        ...Option.getOrThrow(busyShell),
+        cumulativeDiffStat: null,
+      });
+
       const quietShell = yield* snapshotQuery.getThreadShellById(ThreadId.make("thread-quiet"));
       assert.equal(quietShell._tag, "Some");
       if (quietShell._tag === "Some") {
