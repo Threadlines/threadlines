@@ -725,7 +725,7 @@ const make = Effect.gen(function* () {
 
   const storageError = (what: string) => () => taskError(`Couldn't ${what}.`);
 
-  const refreshWorkingThreads = repo.listWorkingRuns.pipe(
+  const refreshWorkingThreads = repo.listWorkingRunRefs.pipe(
     Effect.map((runs) => {
       workingThreads = new Set(
         runs.flatMap((run) => (run.threadId !== null ? [run.threadId] : [])),
@@ -2508,10 +2508,10 @@ const make = Effect.gen(function* () {
    * the user started ("Run now") doesn't.
    */
   const resumeLaunches = Effect.gen(function* () {
-    const working = yield* repo.listWorkingRuns.pipe(Effect.orElseSucceed(() => []));
-    const stalled = working.filter(
-      (run) =>
-        run.status === "launching" && !launching.has(runKey(run)) && !cutRuns.has(runKey(run)),
+    // Read again after settling old runs and claiming new slots in this pass.
+    const launches = yield* repo.listLaunchingRuns.pipe(Effect.orElseSucceed(() => []));
+    const stalled = launches.filter(
+      (run) => !launching.has(runKey(run)) && !cutRuns.has(runKey(run)),
     );
     if (stalled.length === 0) return;
     const awake = stalled.every((run) => run.trigger === "manual")
@@ -2553,7 +2553,7 @@ const make = Effect.gen(function* () {
       if (!(yield* systemWake.fullyAwake)) return;
       const [workingRuns, liveProviders] = yield* Effect.all(
         [
-          repo.listWorkingRuns.pipe(Effect.orElseSucceed(() => [])),
+          repo.listWorkingRunRefs.pipe(Effect.orElseSucceed(() => [])),
           providers.getProviders.pipe(Effect.orElseSucceed(() => [])),
         ],
         { concurrency: "unbounded" },
@@ -2629,8 +2629,16 @@ const make = Effect.gen(function* () {
    */
   const sweepRuns = Effect.gen(function* () {
     const now = yield* nowMillis;
-    const working = yield* repo.listWorkingRuns.pipe(Effect.orElseSucceed(() => []));
-    for (const run of working) {
+    const working = yield* repo.listWorkingRuns.pipe(Effect.result);
+    // A partial recovery query can succeed even if a queued run broke this read.
+    // Wait for a complete sweep before retrying a possibly delivered launch.
+    if (Result.isFailure(working)) {
+      yield* Effect.logWarning("scheduled tasks deferred recovery after a failed working-run read");
+      return false;
+    }
+    // A failed turn lookup does not tell us whether the message was sent.
+    // Let the launch path check the queue and saved messages as usual.
+    for (const run of working.success) {
       yield* settleRun(run, now).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("scheduled tasks could not check a run", {
@@ -2641,6 +2649,7 @@ const make = Effect.gen(function* () {
         ),
       );
     }
+    return true;
   });
 
   /**
@@ -2663,7 +2672,7 @@ const make = Effect.gen(function* () {
     // Runs whose turns ended (one the previous process never saw end, say)
     // are settled first, so they never count against overlap or the cap of
     // the slots claimed next.
-    yield* sweepRuns;
+    const readWorkingRuns = yield* sweepRuns;
     const now = yield* nowMillis;
     const tasks = yield* repo.listTasks.pipe(Effect.orElseSucceed(() => []));
     yield* checkEventsReachable(tasks, now);
@@ -2696,7 +2705,7 @@ const make = Effect.gen(function* () {
       }
     }
     if (claimedAny) yield* changedRuns;
-    yield* resumeLaunches;
+    if (readWorkingRuns) yield* resumeLaunches;
     yield* expireRequests;
     yield* emitUpcomingWarmUps(tasks, now);
     // Event tasks' queues, after the runs that ended were settled: what
