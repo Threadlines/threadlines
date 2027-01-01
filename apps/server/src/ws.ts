@@ -5300,7 +5300,9 @@ const makeCoreRpcLayer = (
           observeRpcStream(
             WS_METHODS.scheduledTasksSubscribe,
             scheduledTasks.changes.pipe(
-              Stream.map((snapshot) => snapshotForClient(snapshot, input.supports)),
+              Stream.map((snapshot) =>
+                snapshotForClient(snapshot, input.supports, input.deleteRequests),
+              ),
             ),
             { "rpc.aggregate": "scheduledTasks" },
           ),

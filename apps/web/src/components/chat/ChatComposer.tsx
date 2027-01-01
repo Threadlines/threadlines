@@ -180,7 +180,7 @@ import {
 import { ComposerScheduleRequestPanel } from "./ComposerScheduleRequestPanel";
 import { ComposerSecretRequestPanel } from "./ComposerSecretRequestPanel";
 import { dockedSecretRequest } from "./secretRequestCard.logic";
-import { useScheduledTaskRequestsForThread } from "../../lib/scheduledTasksState";
+import { useScheduledTasksStore } from "../../lib/scheduledTasksState";
 import { ComposerRemoteStartPanel } from "./ComposerRemoteStartPanel";
 import { useHasChatReadCard } from "../../environments/chatReads/chatReads";
 import { usePendingLinkRequests } from "../sidebar/linkedComputers";
@@ -1353,12 +1353,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         : null,
     [activeThread, providerInstanceEntries],
   );
-  // A change to the scheduled tasks the agent asked for, waiting for the
-  // user's yes ("Ask me first"): the child-thread card's schedule kind.
-  const pendingScheduleRequest = useScheduledTaskRequestsForThread(
-    routeThreadRef.environmentId,
-    routeThreadRef.threadId,
-  )[0];
+  // Keep the scheduler's queue order. Deletion needs a decision even on Automatic.
+  const pendingScheduleRequest = useScheduledTasksStore((state) =>
+    state.byEnvironment[routeThreadRef.environmentId]?.requests?.find(
+      (request) => request.threadId === routeThreadRef.threadId,
+    ),
+  );
   // Settings the agent asked to change (`settings_change`): on its card until
   // the user answers, and while the change is being made.
   const pendingSettingsChange = useMemo(

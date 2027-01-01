@@ -368,18 +368,32 @@ export const ScheduledTask = Schema.Struct({
 });
 export type ScheduledTask = typeof ScheduledTask.Type;
 
-/**
- * A change an agent asked to make to this computer's scheduled tasks, waiting
- * for the user ("Agents can start threads" set to ask first). Shown as a card
- * in the asking thread, with Allow and Deny.
- */
+/** What the owning scheduler checked when the user asked about deleting a paused task. */
+export const ScheduledTaskDeletionReview = Schema.Struct({
+  id: ScheduledTaskId,
+  projectId: ProjectId,
+  revision: NonNegativeInt,
+  projectName: TrimmedNonEmptyString,
+  computerName: TrimmedNonEmptyString,
+  schedule: TrimmedNonEmptyString,
+  lastRunAt: Schema.NullOr(IsoDateTime),
+  runCount: NonNegativeInt,
+  expiresAt: IsoDateTime,
+});
+export type ScheduledTaskDeletionReview = typeof ScheduledTaskDeletionReview.Type;
+
+/** A proposed change waiting in the asking thread. Deletion always needs a separate answer. */
 export const ScheduledTaskRequest = Schema.Struct({
   requestId: TrimmedNonEmptyString,
   /** The thread whose agent asked. */
   threadId: ThreadId,
-  action: Schema.Literals(["create", "update"]),
-  /** The task an update changes. */
+  action: Schema.Literals(["create", "update", "delete"]),
+  /** The full task id for an update or deletion. */
   taskId: Schema.NullOr(ScheduledTaskId),
+  /** Only present while the reviewed task revision can still supply the instructions. */
+  deletion: Schema.optionalKey(
+    Schema.Struct({ ...ScheduledTaskDeletionReview.fields, prompt: TrimmedNonEmptyString }),
+  ),
   /** The task's name, as the change leaves it. */
   name: TrimmedNonEmptyString,
   /** What it asks for, one plain line each ("Weekdays at 9:00", "Pause it"). */
@@ -436,6 +450,8 @@ export type ScheduledTaskRunNowInput = typeof ScheduledTaskRunNowInput.Type;
 export const ScheduledTaskRespondRequestInput = Schema.Struct({
   requestId: TrimmedNonEmptyString,
   allow: Schema.Boolean,
+  /** Only the final confirmation sends the reviewed task ID. A generic Allow cannot delete anything. */
+  deleteTaskId: Schema.optionalKey(ScheduledTaskId),
 });
 export type ScheduledTaskRespondRequestInput = typeof ScheduledTaskRespondRequestInput.Type;
 
@@ -449,6 +465,8 @@ export type ScheduledTaskClientSupport = typeof ScheduledTaskClientSupport.Type;
 
 export const ScheduledTasksSubscribeInput = Schema.Struct({
   supports: Schema.optionalKey(ScheduledTaskClientSupport),
+  /** Separate from the older closed set of supported cadences for backwards compatibility. */
+  deleteRequests: Schema.optionalKey(Schema.Boolean),
 });
 export type ScheduledTasksSubscribeInput = typeof ScheduledTasksSubscribeInput.Type;
 

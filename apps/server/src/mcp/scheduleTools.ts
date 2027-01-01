@@ -3,9 +3,9 @@
  *
  * They live on the room endpoint beside the thread tools and follow the same
  * house rules (roomTools.ts): every decision is an `outcome`, never an
- * error. `schedule_list`, `schedule_create` and `schedule_update` follow the
- * "Agents can start threads" setting: off refuses them, ask records the
- * change for the user to allow, auto applies it. `scheduled_run_finish` is a
+ * error. "Agents can start threads" must be on to list or change tasks.
+ * Automatic applies creates and updates. Deletion always needs the user's
+ * confirmation in this thread. `scheduled_run_finish` is a
  * scheduled run's own: only its thread's runtime gets it.
  */
 import {
@@ -90,7 +90,7 @@ export const ScheduleChangeResult = Schema.Struct({
   ]),
   detail: Schema.optional(Schema.String),
   task: Schema.optional(AgentScheduledTask),
-  /** `asked_user`: the request the card answers, and the task it makes or changes. */
+  /** `asked_user`: the request the card answers and the task it concerns. */
   requestId: Schema.optional(Schema.String),
   taskId: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
@@ -225,6 +225,24 @@ export const ScheduleUpdateTool = loadedOnDemand(
   ),
 );
 
+/** Only the user can authorize a deletion, including in Automatic mode. */
+export const ScheduleDeleteTool = loadedOnDemand(
+  Tool.make("schedule_delete", {
+    description:
+      "Only on direct user request. One time-based task per turn, already paused when this computer received the first message, even if queued. Clarify ambiguous matches. Never pause to delete. A new card replaces any pending deletion in this chat. `asked_user` means awaiting confirmation.",
+    parameters: Schema.Struct({
+      id: Schema.String.annotate({ description: "One full task id from schedule_list." }),
+    }),
+    success: ScheduleChangeResult,
+  })
+    // Reject extra arguments before the MCP decoder can discard a second id or edit.
+    .annotate(Tool.Strict, true)
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(Tool.OpenWorld, false)
+    .annotate(Tool.Title, "Request scheduled task deletion"),
+);
+
 const ScheduledRunProblemInput = Schema.Struct({
   kind: ScheduledRunProblemKind,
   detail: Schema.String.annotate({ description: "Short, specific description." }),
@@ -272,6 +290,7 @@ export function buildScheduleInstructions(input: {
       : `When the user wants work done later or on a schedule ("every weekday at 9", "each Monday", "tomorrow at 8am"), make it a Threadlines scheduled task with ${tool("schedule_create")}. At each time it starts an agent on your prompt while Threadlines is running on this computer, and the user sees and manages it on the Scheduled page. ${tool("schedule_list")} and ${tool("schedule_update")} find, change, pause and resume the ones that exist.`;
   const lines = [
     firstLine,
+    `Only when the user directly asks, ${input.compactDeferredTools ? "`schedule_delete`" : tool("schedule_delete")} requests confirmation for one already paused task per turn. Clarify ambiguous matches first. Never pause to delete.`,
     ...(input.claude === true
       ? [
           "Don't use CronCreate, ScheduleWakeup or cloud routines (the schedule skill) for that: they live only in this conversation or outside Threadlines, where the user won't find them. They are still the way to check back on your own work later in this conversation.",
@@ -285,5 +304,6 @@ export const ScheduleToolkit = Toolkit.make(
   ScheduleListTool,
   ScheduleCreateTool,
   ScheduleUpdateTool,
+  ScheduleDeleteTool,
   ScheduledRunFinishTool,
 );

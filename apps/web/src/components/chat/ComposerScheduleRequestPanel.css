@@ -1,0 +1,45 @@
+/* Load the deletion card's responsive rules with the chat composer. */
+@reference "../../index.css";
+
+/* On desktop the thumb replaces the arrow, so it must be visible before hover. */
+.schedule-task-details [data-slot="scroll-area-scrollbar"] {
+  opacity: 1;
+}
+
+.schedule-task-name {
+  @apply sm:text-base/5;
+}
+
+.schedule-task-facts dt {
+  @apply text-muted-foreground;
+}
+
+.schedule-task-instructions {
+  @apply pointer-coarse:py-3;
+}
+
+/* Keep the two touch targets separate when large text needs a second line. */
+.schedule-task-card-action {
+  @apply @max-[14rem]:h-auto @max-[14rem]:min-h-8 @max-[14rem]:px-0.5 @max-[14rem]:text-sm @max-[14rem]:leading-tight @max-[14rem]:whitespace-normal;
+}
+
+.schedule-task-confirmation {
+  @apply max-sm:-mt-12 max-sm:max-h-[calc(100%+3rem)] sm:-my-4 sm:max-h-[calc(100%+2rem)] sm:max-w-[min(28rem,100%-2*var(--main-area-offset))];
+}
+
+.schedule-task-title {
+  @apply max-sm:text-base max-sm:leading-tight;
+}
+
+.schedule-task-target {
+  @apply max-sm:text-sm;
+}
+
+.schedule-task-dialog-action {
+  @apply @max-[20rem]:flex-1 @max-[20rem]:px-0 @max-[20rem]:text-sm;
+}
+
+/* Preserve the full accessible name when the footer only has room for “Delete”. */
+.schedule-task-action-suffix {
+  @apply @max-[20rem]:sr-only;
+}

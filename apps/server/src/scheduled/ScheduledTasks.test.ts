@@ -17,8 +17,10 @@ import {
   TurnId,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
@@ -27,7 +29,7 @@ import type { McpInvocationScope } from "../mcp/McpSessionRegistry.ts";
 import { roomToolsFor } from "../mcp/roomToolAccess.ts";
 import { makeScheduleToolHandlers } from "../mcp/scheduleToolHandlers.ts";
 import { scheduledRunMessageId, scheduledRunThreadId } from "./scheduledRunIds.ts";
-import type { ScheduledWarmUpHint } from "./ScheduledTasks.ts";
+import { snapshotForClient, type ScheduledWarmUpHint } from "./ScheduledTasks.ts";
 import {
   AT,
   CODEX,
@@ -1627,6 +1629,729 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
     computer: false,
     roomTools: new Set(roomToolsFor(undefined, { scheduledRun })),
   });
+
+  /** A real user turn in an ordinary chat on the task's computer. */
+  const deletionFixture = (
+    options: {
+      caller?: "child" | "scheduled" | "automatic";
+      earlyCall?: boolean;
+      cadence?: "manual";
+      pause?: "after" | "never" | "fast-phone" | "slow-phone" | "queued" | "before-queue";
+      secondTask?: boolean;
+    } = {},
+  ) =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer;
+      yield* setClock("2026-10-20T08:00:00.000Z");
+      const service = yield* computer.boot({ settings: { agentThreads: "auto" } });
+      const task = yield* service.create(
+        draft(options.cadence ? { cadence: { kind: options.cadence } } : {}),
+      );
+      const pause = service.update({ id: task.id, status: "paused" });
+      if (options.pause === undefined || options.pause === "before-queue") yield* pause;
+      const second = options.secondTask
+        ? yield* service.create(draft({ name: "Old PR check" }))
+        : undefined;
+      if (second) yield* service.update({ id: second.id, status: "paused" });
+      if (options.pause === "slow-phone") {
+        yield* setClock("2026-10-20T09:59:50.000Z");
+        yield* pause;
+      }
+      const threadId = ThreadId.make("user-thread");
+      const turnId = TurnId.make("person-turn");
+      yield* setClock(AT);
+      const create = {
+        type: "thread.create",
+        commandId: CommandId.make("start-thread"),
+        threadId,
+        projectId: PROJECT,
+        title: "Release",
+        modelSelection: { instanceId: CODEX, model: "gpt-6-astra" },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt: AT,
+      } as const;
+      const parentThreadId = ThreadId.make("other-thread");
+      if (options.caller === "child") {
+        yield* computer.engine.dispatch({
+          ...create,
+          commandId: CommandId.make("parent"),
+          threadId: parentThreadId,
+        });
+      }
+      yield* computer.engine.dispatch({
+        ...create,
+        ...(options.caller === "child" ? { parentThreadId } : {}),
+        ...(options.caller === "scheduled"
+          ? { scheduledRun: { taskId: task.id, taskName: task.name, slotUtc: AT } }
+          : {}),
+      });
+      const userRequest = {
+        commandId: CommandId.make("request-deletion"),
+        threadId,
+        message: {
+          messageId: MessageId.make("request"),
+          role: "user",
+          text: "Delete the paused check for this PR.",
+          attachments: [],
+        },
+        ...(options.caller === "automatic" ? {} : { composer: "typed" as const }),
+        runtimeMode: "auto",
+        interactionMode: "default",
+        createdAt: options.pause === "slow-phone" ? "2026-10-20T09:59:30.000Z" : AT,
+      } as const;
+      if (options.pause === "queued" || options.pause === "before-queue") {
+        yield* computer.engine.dispatch({
+          ...userRequest,
+          type: "thread.follow-up.submit",
+          turnId: TurnId.make("prior-turn"),
+          delivery: "queue",
+        });
+        if (options.pause === "queued") {
+          yield* setClock("2026-10-20T10:01:00.000Z");
+          yield* pause;
+        }
+        yield* setClock("2026-10-20T10:05:00.000Z");
+        yield* computer.engine.dispatch({
+          type: "thread.follow-up.send-queued",
+          commandId: CommandId.make("queued-deletion"),
+          threadId,
+          messageId: userRequest.message.messageId,
+          createdAt: "2026-10-20T10:05:00.000Z",
+        });
+      } else {
+        if (options.pause === "fast-phone") yield* setClock("2026-10-20T09:55:00.000Z");
+        yield* computer.engine.dispatch({ ...userRequest, type: "thread.turn.start" });
+      }
+      yield* computer.turnRuns(threadId, turnId);
+      if (options.pause === "fast-phone") {
+        yield* setClock("2026-10-20T09:55:10.000Z");
+        yield* pause;
+      }
+      if (options.pause === "after") yield* pause;
+      let earlyCall = options.earlyCall;
+      const tools = makeScheduleToolHandlers({
+        scheduledTasks: service,
+        readThread: (id) =>
+          computer.thread(id).pipe(
+            Effect.orDie,
+            Effect.map((thread) => {
+              if (!earlyCall || !thread) return thread;
+              earlyCall = false;
+              return { ...thread, session: null };
+            }),
+          ),
+        threadsMode: Effect.succeed("auto"),
+        providers: Effect.succeed([PROVIDER]),
+        userDefaultModel: Effect.succeed(null),
+        localTimeZone: "UTC",
+      });
+      const askFor = (id: ScheduledTaskId) =>
+        tools.schedule_delete(callerScope(threadId, false), { id });
+      const ask = askFor(task.id);
+      const nextTurn = Effect.gen(function* () {
+        yield* computer.turnCompletes(threadId, turnId);
+        const later = "2026-10-20T10:01:00.000Z";
+        yield* setClock(later);
+        yield* computer.engine.dispatch({
+          ...userRequest,
+          type: "thread.turn.start",
+          commandId: CommandId.make("ask-again"),
+          message: {
+            ...userRequest.message,
+            messageId: MessageId.make("new-request"),
+            text: second ? "I meant the Old PR check instead." : userRequest.message.text,
+          },
+          createdAt: later,
+        });
+        yield* computer.turnRuns(threadId, TurnId.make("fresh-turn"));
+      });
+      return { computer, service, task, ask, threadId, turnId, second, askFor, nextTurn };
+    });
+
+  it.effect.each(["slow-phone", "before-queue"] as const)(
+    "allows a task paused before the computer received the request (%s)",
+    (pause) =>
+      Effect.gen(function* () {
+        const { ask } = yield* deletionFixture({ pause });
+
+        const asked = yield* ask;
+
+        assert.equal(asked.outcome, "asked_user", asked.detail);
+      }),
+  );
+
+  it.effect("competing tasks in one turn get one card even on Automatic", () =>
+    Effect.gen(function* () {
+      const { service, ask, askFor, second } = yield* deletionFixture({ secondTask: true });
+
+      const results = yield* Effect.all([ask, askFor(second!.id)], { concurrency: 2 });
+
+      assert.sameMembers(
+        results.map((result) => result.outcome),
+        ["asked_user", "refused"],
+      );
+      const accepted = results.find((result) => result.outcome === "asked_user");
+      const refused = results.find((result) => result.outcome === "refused");
+      assert.match(refused?.detail ?? "", /one task per turn/i);
+      const snapshot = yield* service.snapshot;
+      assert.lengthOf(snapshot.requests, 1);
+      assert.equal(accepted?.taskId, snapshot.requests[0]?.taskId ?? undefined);
+      assert.lengthOf(snapshot.tasks, 2);
+    }),
+  );
+
+  it.effect("after dismissal a different deletion requires a fresh turn", () =>
+    Effect.gen(function* () {
+      const { service, ask, askFor, second, nextTurn } = yield* deletionFixture({
+        secondTask: true,
+      });
+      const first = yield* ask;
+      yield* service.respondRequest({ requestId: first.requestId!, allow: false });
+
+      const next = yield* askFor(second!.id);
+
+      assert.equal(next.outcome, "refused");
+      assert.deepEqual((yield* service.snapshot).requests, []);
+      yield* nextTurn;
+      assert.equal((yield* askFor(second!.id)).outcome, "asked_user");
+      assert.equal((yield* service.snapshot).requests[0]?.taskId, second!.id);
+    }),
+  );
+
+  it.effect("correcting the task in a new turn retires the first card and its approval", () =>
+    Effect.gen(function* () {
+      const { service, task, second, ask, askFor, nextTurn, threadId } = yield* deletionFixture({
+        secondTask: true,
+      });
+      const first = yield* ask;
+      assert.equal(first.outcome, "asked_user", first.detail);
+      yield* nextTurn;
+
+      const correction = yield* askFor(second!.id);
+
+      assert.equal(correction.outcome, "asked_user", correction.detail);
+      const cards = (yield* service.snapshot).requests;
+      assert.lengthOf(cards, 1);
+      assert.equal(cards[0]?.requestId, correction.requestId);
+      assert.equal(cards[0]?.deletion?.id, second!.id);
+      // Another device might still show the old card.
+      const late = yield* service
+        .respondRequest({ requestId: first.requestId!, allow: true, deleteTaskId: task.id })
+        .pipe(Effect.flip);
+      assert.match(late.detail, /replaced/);
+      assert.isDefined(yield* service.getTask(task.id));
+      assert.deepEqual(yield* service.pendingNotes(threadId, null), []);
+      assert.equal((yield* service.snapshot).requests[0]?.requestId, correction.requestId);
+    }),
+  );
+
+  it.effect("a retry for the same task in one turn finds the original card", () =>
+    Effect.gen(function* () {
+      const { service, ask } = yield* deletionFixture();
+      const first = yield* ask;
+      yield* setClock("2026-10-20T10:00:10.000Z");
+
+      const retry = yield* ask;
+
+      assert.equal(retry.outcome, "asked_user");
+      assert.equal(retry.requestId, first.requestId);
+      const cards = (yield* service.snapshot).requests;
+      assert.lengthOf(cards, 1);
+      assert.equal(cards[0]?.deletion?.expiresAt, "2026-10-21T10:00:00.000Z");
+    }),
+  );
+
+  it.effect("waits for the requesting turn when the tool call arrives first", () =>
+    Effect.gen(function* () {
+      const { ask, service } = yield* deletionFixture({ earlyCall: true });
+
+      const asked = yield* ask;
+
+      assert.equal(asked.outcome, "asked_user", asked.detail);
+      assert.lengthOf((yield* service.snapshot).requests, 1);
+    }),
+  );
+
+  /** The answer sent when the person confirms deletion in the dialog. */
+  const reviewed = Effect.gen(function* () {
+    const fixture = yield* deletionFixture();
+    const asked = yield* fixture.ask;
+    assert.equal(asked.outcome, "asked_user", asked.detail);
+    const answer = { requestId: asked.requestId!, allow: true, deleteTaskId: fixture.task.id };
+    return { ...fixture, answer };
+  });
+
+  it.effect("other clients see the deletion if the caller disconnects after commit", () =>
+    Effect.gen(function* () {
+      const { computer, task, answer } = yield* reviewed;
+      const refreshing = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const service = yield* computer.boot({
+        settings: { agentThreads: "auto" },
+        listWorkingRuns: Effect.gen(function* () {
+          yield* Deferred.succeed(refreshing, undefined);
+          yield* Deferred.await(resume);
+          return yield* computer.repo.listWorkingRuns;
+        }),
+      });
+      const seen: Array<[number, number]> = [];
+      yield* Stream.runForEach(service.changes, (snapshot) =>
+        Effect.sync(() => {
+          seen.push([snapshot.tasks.length, snapshot.requests.length]);
+        }),
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("250 millis");
+      yield* eventually(
+        Effect.sync(() => seen.length === 1),
+        "first snapshot",
+      );
+
+      const response = yield* service.respondRequest(answer).pipe(Effect.forkChild);
+      yield* Deferred.await(refreshing);
+      const disconnect = yield* Fiber.interrupt(response).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(disconnect);
+
+      assert.isUndefined(yield* service.getTask(task.id));
+      yield* TestClock.adjust("250 millis");
+      yield* eventually(
+        Effect.sync(() => seen.length === 2),
+        "snapshot after disconnect",
+      );
+      assert.deepEqual(seen, [
+        [1, 1],
+        [0, 0],
+      ]);
+    }),
+  );
+
+  it.effect("asking again after an edit replaces the stale card and retires its answer", () =>
+    Effect.gen(function* () {
+      const { service, task, ask, threadId, nextTurn, answer } = yield* reviewed;
+      yield* service.update({ id: task.id, prompt: "Review the new PR." });
+      yield* nextTurn;
+
+      const fresh = yield* ask;
+
+      assert.equal(fresh.outcome, "asked_user", fresh.detail);
+      const cards = (yield* service.snapshot).requests;
+      assert.deepEqual(
+        cards.map((card) => card.requestId),
+        [fresh.requestId],
+      );
+      assert.equal(cards[0]?.deletion?.prompt, "Review the new PR.");
+      assert.match(
+        (yield* service.respondRequest(answer).pipe(Effect.flip)).detail,
+        /already answered/,
+      );
+      assert.deepEqual(yield* service.pendingNotes(threadId, null), []);
+      assert.isDefined(yield* service.getTask(task.id));
+    }),
+  );
+
+  it.effect("repeated corrections keep the deletion ahead of a waiting edit", () =>
+    Effect.gen(function* () {
+      const { computer, task, ask, nextTurn, answer } = yield* reviewed;
+      const original = Option.getOrThrow(yield* computer.repo.getRequest(answer.requestId));
+      yield* computer.repo.insertRequest({
+        ...original,
+        requestId: "other-deletion",
+        threadId: ThreadId.make("another-chat"),
+      });
+      yield* computer.repo.insertRequest({
+        ...original,
+        requestId: "pending-edit",
+        action: "update",
+        payload: {
+          ...original.payload,
+          change: { kind: "update", input: { id: task.id, name: "Morning check" } },
+        },
+      });
+      // The next correction must inherit the first card's place, even after a restart.
+      yield* computer.repo.insertRequest({
+        ...original,
+        requestId: "intermediate-deletion",
+        createdAt: "2026-10-20T10:00:30.000Z",
+      });
+      yield* nextTurn;
+
+      const replacement = yield* ask;
+
+      assert.equal(replacement.outcome, "asked_user", replacement.detail);
+      const restarted = yield* computer.boot({ settings: { agentThreads: "auto" } });
+      const cards = (yield* restarted.snapshot).requests;
+      // All three original cards arrived in the same millisecond.
+      assert.deepEqual(
+        cards.map((card) => card.requestId),
+        [replacement.requestId, "other-deletion", "pending-edit"],
+      );
+      assert.equal(cards[0]?.createdAt, "2026-10-20T10:01:00.000Z");
+      assert.equal(cards[0]?.deletion?.expiresAt, "2026-10-21T10:01:00.000Z");
+    }),
+  );
+
+  it.effect("a correction replaces multiple stored deletions at the first visible slot", () =>
+    Effect.gen(function* () {
+      const { service, computer, task, ask, nextTurn, answer } = yield* reviewed;
+      const original = Option.getOrThrow(yield* computer.repo.getRequest(answer.requestId));
+      yield* computer.repo.insertRequest({
+        ...original,
+        requestId: "edit",
+        action: "update",
+        createdAt: "2026-10-20T09:59:59.500Z",
+        payload: {
+          ...original.payload,
+          change: { kind: "update", input: { id: task.id, name: "Morning check" } },
+        },
+      });
+      // Seed a second waiting deletion. The oldest timestamp has the newest rowid.
+      yield* computer.sql`
+        INSERT INTO scheduled_task_requests (
+          request_id, thread_id, action, task_id, payload_json, status, created_at
+        )
+        SELECT 'earliest', thread_id, action, task_id, payload_json, status, '2026-10-20T09:59:59.000Z'
+        FROM scheduled_task_requests WHERE request_id = ${answer.requestId}
+      `;
+      yield* nextTurn;
+
+      const replacement = yield* ask;
+
+      assert.deepEqual(
+        (yield* service.snapshot).requests.map((card) => card.requestId),
+        [replacement.requestId, "edit"],
+      );
+    }),
+  );
+
+  it.effect("a corrected deletion stays between an earlier and a later edit", () =>
+    Effect.gen(function* () {
+      const { service, ask, askFor, second, threadId, nextTurn } = yield* deletionFixture({
+        secondTask: true,
+      });
+      const other = yield* service.create(draft({ name: "Release check" }));
+      const edit = (requestId: string) =>
+        service.propose({
+          requestId,
+          threadId,
+          participantId: null,
+          mode: Effect.succeed("ask"),
+          callerRuntimeMode: "full-access",
+          change: { kind: "update", input: { id: other.id, name: "Weekly check" } },
+        });
+      yield* edit("earlier");
+      yield* setClock("2026-10-20T10:00:05.000Z");
+      yield* ask;
+      yield* setClock("2026-10-20T10:00:10.000Z");
+      yield* edit("later");
+      yield* nextTurn;
+
+      const replacement = yield* askFor(second!.id);
+
+      const cards = (yield* service.snapshot).requests;
+      assert.deepEqual(
+        cards.map((card) => card.requestId),
+        ["earlier", replacement.requestId, "later"],
+      );
+      assert.equal(cards[1]?.deletion?.id, second!.id);
+    }),
+  );
+
+  it.effect("a late proposal from a previous turn cannot replace the current card", () =>
+    Effect.gen(function* () {
+      const { service, task, ask, threadId, turnId, nextTurn } = yield* deletionFixture();
+      const late = service.propose({
+        requestId: "delayed-tool-call",
+        threadId,
+        participantId: null,
+        mode: Effect.succeed("auto"),
+        callerRuntimeMode: "auto",
+        change: { kind: "delete", id: task.id, turnId },
+      });
+      yield* nextTurn;
+      const current = yield* ask;
+
+      const error = yield* late.pipe(Effect.flip);
+
+      assert.match(error.detail, /directly/);
+      const cards = (yield* service.snapshot).requests;
+      assert.lengthOf(cards, 1);
+      assert.equal(cards[0]?.requestId, current.requestId);
+    }),
+  );
+
+  it.effect("closing an outdated card does not tell the agent the user refused deletion", () =>
+    Effect.gen(function* () {
+      const { service, task, threadId, answer } = yield* reviewed;
+      yield* service.update({ id: task.id, prompt: "Revised instructions." });
+
+      yield* service.respondRequest({ requestId: answer.requestId, allow: false });
+
+      const [note] = yield* service.pendingNotes(threadId, null);
+      assert.match(note!.text, /closed/);
+      assert.notMatch(note!.text, /declined/);
+    }),
+  );
+
+  it.effect(
+    "Automatic still waits for explicit confirmation and older clients receive no deletion card",
+    () =>
+      Effect.gen(function* () {
+        const { service, task, ask } = yield* deletionFixture();
+        const asked = yield* ask;
+
+        assert.equal(asked.outcome, "asked_user", asked.detail);
+        const snapshot = yield* service.snapshot;
+        assert.equal(snapshot.tasks[0]?.status, "paused");
+        assert.deepEqual(snapshotForClient(snapshot, ["webhook"]).requests, []);
+        const [card] = snapshotForClient(snapshot, ["webhook"], true).requests;
+        assert.equal(card?.action, "delete");
+        assert.deepEqual(card?.deletion, {
+          id: task.id,
+          revision: 1,
+          projectId: PROJECT,
+          projectName: "threadlines",
+          computerName: "Test Mac",
+          schedule: "Daily at 9:00 (UTC)",
+          prompt: draft().prompt,
+          lastRunAt: null,
+          runCount: 0,
+          expiresAt: "2026-10-21T10:00:00.000Z",
+        });
+      }),
+  );
+
+  it.effect("deletes only the confirmed task and its runs after the asking turn ends", () =>
+    Effect.gen(function* () {
+      const { computer, service, task, ask, threadId, turnId } = yield* deletionFixture();
+      const other = yield* service.create(draft());
+      yield* computer.sql`INSERT INTO scheduled_runs (task_id, slot_utc, run_trigger, status, thread_id, created_at, updated_at)
+        VALUES (${task.id}, ${AT}, 'manual', 'finished', ${threadId}, ${AT}, ${AT})`;
+      const asked = yield* ask;
+      assert.equal(asked.outcome, "asked_user", asked.detail);
+      yield* computer.turnCompletes(threadId, turnId);
+      const lookups = computer.repositoryLookups();
+
+      yield* service.respondRequest({
+        requestId: asked.requestId!,
+        allow: true,
+        deleteTaskId: task.id,
+      });
+
+      assert.equal(computer.repositoryLookups(), lookups);
+      assert.deepEqual(
+        (yield* service.snapshot).tasks.map((entry) => entry.id),
+        [other.id],
+      );
+      assert.deepEqual(yield* computer.runs(task.id), []);
+      assert.equal((yield* computer.thread(threadId))?.archivedAt, null);
+      assert.include(
+        (yield* service.pendingNotes(threadId, null))[0]?.text ?? "",
+        "deleted the scheduled task",
+      );
+    }),
+  );
+
+  it.effect.each([
+    { scenario: "a child chat", options: { caller: "child" }, reason: /directly/ },
+    { scenario: "a scheduled chat", options: { caller: "scheduled" }, reason: /directly/ },
+    {
+      scenario: "an automatic follow-up in a user chat",
+      options: { caller: "automatic" },
+      reason: /directly/,
+    },
+    {
+      scenario: "a task paused in the same turn",
+      options: { pause: "after" },
+      reason: /already paused/,
+    },
+    { scenario: "an active task", options: { pause: "never" }, reason: /already paused/ },
+    {
+      scenario: "a pause after a request from a fast phone",
+      options: { pause: "fast-phone" },
+      reason: /already paused/,
+    },
+    {
+      scenario: "a pause while the user's message was queued",
+      options: { pause: "queued" },
+      reason: /already paused.*received.*queued/i,
+    },
+    { scenario: "a manual task", options: { cadence: "manual" }, reason: /time-based/ },
+  ] as const)("refuses $scenario without creating a card", ({ options, reason }) =>
+    Effect.gen(function* () {
+      const { service, ask } = yield* deletionFixture(options);
+
+      const result = yield* ask;
+
+      assert.equal(result.outcome, "refused");
+      assert.match(result.detail ?? "", reason);
+      assert.deepEqual((yield* service.snapshot).requests, []);
+    }),
+  );
+
+  it.effect.each([
+    { scenario: "a generic Allow", extra: {} },
+    {
+      scenario: "an answer for another task",
+      extra: { deleteTaskId: ScheduledTaskId.make("another") },
+    },
+  ])("consumes $scenario without deleting", ({ extra }) =>
+    Effect.gen(function* () {
+      const { service, answer, task } = yield* reviewed;
+
+      const error = yield* service
+        .respondRequest({ requestId: answer.requestId, allow: true, ...extra })
+        .pipe(Effect.flip);
+
+      assert.match(error.detail, /wasn't confirmed/);
+      assert.deepEqual((yield* service.snapshot).requests, []);
+      assert.isDefined(yield* service.getTask(task.id));
+    }),
+  );
+
+  it.effect.each([true, false])(
+    "only the first answer wins even when both clients read waiting (delete first: %s)",
+    (deleteFirst) =>
+      Effect.gen(function* () {
+        const { service, computer, task, answer } = yield* reviewed;
+        const waiting = yield* computer.repo.getRequest(answer.requestId);
+        const second = yield* computer.boot({
+          settings: { agentThreads: "auto" },
+          getRequest: () => Effect.succeed(waiting),
+        });
+        const cancel = { requestId: answer.requestId, allow: false };
+        yield* service.respondRequest(deleteFirst ? answer : cancel);
+
+        const error = yield* second.respondRequest(deleteFirst ? cancel : answer).pipe(Effect.flip);
+
+        assert.match(error.detail, /already answered/);
+        assert.equal((yield* service.getTask(task.id))?.status, deleteFirst ? undefined : "paused");
+      }),
+  );
+
+  it.effect("rejects a stale retry and answer even after a manual run has finished", () =>
+    Effect.gen(function* () {
+      const { service, task, computer, answer, ask } = yield* reviewed;
+      const run = yield* service.runNow({ id: task.id });
+      const threadId = scheduledRunThreadId(task.id, run.slotUtc);
+      yield* eventually(
+        computer.runs(task.id).pipe(Effect.map((rows) => rows[0]?.status === "started")),
+        "run started",
+      );
+      const turnId = TurnId.make("manual");
+      yield* computer.turnRuns(threadId, turnId);
+      yield* computer.turnCompletes(threadId, turnId);
+      yield* service.onTurnEnd({
+        threadId,
+        turnId,
+        pendingMessageId: scheduledRunMessageId(task.id, run.slotUtc),
+        outcome: "completed",
+        error: undefined,
+      });
+      assert.equal((yield* computer.runs(task.id))[0]?.status, "finished");
+      assert.isUndefined((yield* service.snapshot).requests[0]?.deletion);
+      assert.equal((yield* ask).outcome, "refused");
+
+      const error = yield* service.respondRequest(answer).pipe(Effect.flip);
+
+      assert.match(error.detail, /run history/);
+      assert.equal((yield* computer.runs(task.id)).length, 1);
+      assert.deepEqual((yield* service.snapshot).requests, []);
+    }),
+  );
+
+  it.effect.each(["launching", "queued", "started"] as const)(
+    "protects a %s run that began after review",
+    (status) =>
+      Effect.gen(function* () {
+        const { service, task, computer, answer } = yield* reviewed;
+        yield* computer.sql`INSERT INTO scheduled_runs (task_id, slot_utc, run_trigger, status, created_at, updated_at)
+        VALUES (${task.id}, ${AT}, 'manual', ${status}, ${AT}, ${AT})`;
+        assert.isUndefined((yield* service.snapshot).requests[0]?.deletion);
+
+        const error = yield* service.respondRequest(answer).pipe(Effect.flip);
+
+        assert.match(error.detail, /starting, queued or in progress/);
+        assert.equal((yield* computer.runs(task.id))[0]?.status, status);
+        assert.isDefined(yield* service.getTask(task.id));
+      }),
+  );
+
+  it.effect("withdraws the review when an older run changes without a new slot", () =>
+    Effect.gen(function* () {
+      const { service, task, computer, ask } = yield* deletionFixture();
+      for (const slot of ["2026-10-19T10:00:00.000Z", AT]) {
+        yield* computer.sql`INSERT INTO scheduled_runs (task_id, slot_utc, run_trigger, status, created_at, updated_at)
+          VALUES (${task.id}, ${slot}, 'manual', 'finished', ${slot}, ${slot})`;
+      }
+      yield* ask;
+      const [card] = (yield* service.snapshot).requests;
+      assert.equal(card?.deletion?.runCount, 2);
+      assert.equal(card?.deletion?.lastRunAt, AT);
+
+      yield* computer.sql`UPDATE scheduled_runs SET summary = 'Revised' WHERE task_id = ${task.id} AND slot_utc < ${AT}`;
+
+      assert.isUndefined((yield* service.snapshot).requests[0]?.deletion);
+    }),
+  );
+
+  it.effect("withdraws instructions and rejects deletion after an edit", () =>
+    Effect.gen(function* () {
+      const { service, task, answer, threadId } = yield* reviewed;
+      yield* service.update({ id: task.id, prompt: "Check a different PR." });
+      assert.isUndefined((yield* service.snapshot).requests[0]?.deletion);
+
+      const error = yield* service.respondRequest(answer).pipe(Effect.flip);
+
+      assert.match(error.detail, /changed/);
+      assert.equal((yield* service.getTask(task.id))?.prompt, "Check a different PR.");
+      const [note] = yield* service.pendingNotes(threadId, null);
+      assert.match(note!.text, /Nothing was deleted/);
+      assert.notMatch(note!.text, /ask for|choose a task/i);
+    }),
+  );
+
+  it.effect("keeps event history that appeared after the card was shown", () =>
+    Effect.gen(function* () {
+      const { service, task, computer, answer } = yield* reviewed;
+      yield* computer.sql`INSERT INTO webhook_seen (task_id, key_hash, seen_at) VALUES (${task.id}, 'event', ${AT})`;
+      assert.isUndefined((yield* service.snapshot).requests[0]?.deletion);
+
+      const error = yield* service.respondRequest(answer).pipe(Effect.flip);
+
+      assert.match(error.detail, /event data/);
+      assert.isDefined(yield* service.getTask(task.id));
+    }),
+  );
+
+  it.effect("rechecks scheduling permission on the owning computer after a restart", () =>
+    Effect.gen(function* () {
+      const { computer, answer, task } = yield* reviewed;
+      const restarted = yield* computer.boot({ settings: { agentThreads: "off" } });
+
+      const error = yield* restarted.respondRequest(answer).pipe(Effect.flip);
+
+      assert.match(error.detail, /no longer change/);
+      assert.isDefined(yield* restarted.getTask(task.id));
+    }),
+  );
+
+  it.effect("expires at the deadline even before the next sweep", () =>
+    Effect.gen(function* () {
+      const { service, answer, task, ask } = yield* reviewed;
+      yield* setClock("2026-10-21T10:00:00.000Z");
+      assert.equal((yield* ask).outcome, "refused");
+
+      const error = yield* service.respondRequest(answer).pipe(Effect.flip);
+
+      assert.match(error.detail, /expired/);
+      assert.isDefined(yield* service.getTask(task.id));
+    }),
+  );
 
   it.effect("an agent's task runs at the reasoning set for its model, or at a level it names", () =>
     Effect.gen(function* () {

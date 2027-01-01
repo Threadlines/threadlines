@@ -24,7 +24,6 @@ import {
   type ScheduledRunProblem,
   type ScheduledRunProblemKind,
   ScheduledTaskClockCadence,
-  ScheduledTaskId,
   TrimmedNonEmptyString,
 } from "@threadlines/contracts";
 import { describeCadence, formatWallTime } from "@threadlines/shared/scheduledTasks";
@@ -42,7 +41,6 @@ import {
 } from "../orchestration/childThreadAgents.ts";
 import { modelLabel } from "../threads/threadOperations.ts";
 import type { ScheduledTasksShape } from "../scheduled/ScheduledTasks.ts";
-import type { ScheduledTaskChange } from "../scheduled/ScheduledTaskRepository.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
 import { callerModelSelection, reasoningSources } from "./threadToolHandlers.ts";
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
@@ -191,6 +189,15 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
       if (!scope.roomTools.has(tool) || scope.side !== undefined) {
         return { refusal: { outcome: "not_allowed" as const, detail: SIDE_REFUSAL } };
       }
+      // A folder-wide connection cannot identify the chat that asked for deletion.
+      if (tool === "schedule_delete" && scope.toolDirectory !== undefined) {
+        return {
+          refusal: {
+            outcome: "not_allowed" as const,
+            detail: "Task deletion requires a connection for one session.",
+          },
+        };
+      }
       const service = deps.scheduledTasks;
       if (service === undefined) {
         return { refusal: { outcome: "not_allowed" as const, detail: NO_SCHEDULES } };
@@ -253,21 +260,31 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
   const proposeChange = (
     scope: McpInvocationScope,
     gated: Extract<Gate, { readonly mode: "ask" | "auto" }>,
-    tool: "schedule_create" | "schedule_update",
     input: unknown,
-    change: ScheduledTaskChange,
+    change: Parameters<ScheduledTasksShape["propose"]>[0]["change"],
   ): Effect.Effect<ScheduleChangeResult> =>
     Effect.gen(function* () {
       const latched = yield* latchCallerTurn(deps.readThread, scope);
       if ("gone" in latched) return { outcome: "refused" as const, detail: GONE };
       if ("notYours" in latched) return { outcome: "not_allowed" as const, detail: NOT_YOUR_TURN };
-      const requestId = derivedUuid(
-        scope.threadId,
-        scope.participantId ?? "primary",
-        latched.turnId,
-        tool,
-        JSON.stringify(input),
-      );
+      // A task lookup or a late provider call must never carry a deletion into a new turn.
+      if (
+        change.kind === "delete" &&
+        (change.turnId !== latched.turnId || gated.thread.projectId !== latched.thread.projectId)
+      ) {
+        return { outcome: "not_allowed" as const, detail: NOT_YOUR_TURN };
+      }
+      // All deletion calls in this turn compete for the same persisted request.
+      const requestId =
+        change.kind === "delete"
+          ? derivedUuid(scope.threadId, latched.turnId, "schedule_delete")
+          : derivedUuid(
+              scope.threadId,
+              scope.participantId ?? "primary",
+              latched.turnId,
+              `schedule_${change.kind}`,
+              JSON.stringify(input),
+            );
       const proposed = yield* gated.service
         .propose({
           requestId,
@@ -289,14 +306,20 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
       if (proposed.success.outcome === "asked_user") {
         return {
           outcome: "asked_user" as const,
-          detail: ASKED_USER,
+          detail:
+            change.kind === "delete"
+              ? "Deletion awaits the user's confirmation on the card. Don't ask again."
+              : ASKED_USER,
           requestId: proposed.success.requestId,
           taskId: proposed.success.taskId,
           name: proposed.success.name,
         };
       }
+      if (change.kind === "delete") {
+        return { outcome: "refused" as const, detail: "Deletion requires user confirmation." };
+      }
       return {
-        outcome: tool === "schedule_create" ? ("created" as const) : ("updated" as const),
+        outcome: change.kind === "create" ? ("created" as const) : ("updated" as const),
         task: forAgent(proposed.success.task, scope.threadId),
       };
     });
@@ -365,7 +388,7 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
         }
         modelSelection = settled;
       }
-      return yield* proposeChange(scope, gated, "schedule_create", input, {
+      return yield* proposeChange(scope, gated, input, {
         kind: "create",
         draft: {
           name,
@@ -391,6 +414,25 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
       });
     });
 
+  /** Only accept a full id in the caller's project, even if several tasks share a name. */
+  const findProjectTask = (gated: Extract<Gate, { readonly mode: "ask" | "auto" }>, id: string) =>
+    Effect.gen(function* () {
+      const tasks = yield* projectTasks(gated.service, gated.thread);
+      if (Result.isFailure(tasks)) {
+        return { refusal: { outcome: "refused" as const, detail: tasks.failure.detail } };
+      }
+      const task = tasks.success.find((entry) => entry.id === id);
+      if (task === undefined) {
+        return {
+          refusal: {
+            outcome: "refused" as const,
+            detail: "No scheduled task with that id is in this project. schedule_list shows them.",
+          },
+        };
+      }
+      return { task };
+    });
+
   const schedule_update = (
     scope: McpInvocationScope,
     input: {
@@ -406,16 +448,8 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
     Effect.gen(function* () {
       const gated = yield* gate(scope, "schedule_update");
       if ("refusal" in gated) return gated.refusal;
-      const tasks = yield* projectTasks(gated.service, gated.thread);
-      const task = Result.isSuccess(tasks)
-        ? tasks.success.find((entry) => entry.id === input.id)
-        : undefined;
-      if (task === undefined) {
-        return {
-          outcome: "refused" as const,
-          detail: "No scheduled task with that id is in this project. schedule_list shows them.",
-        };
-      }
+      const found = yield* findProjectTask(gated, input.id);
+      if (found.refusal !== undefined) return found.refusal;
       let parsedCadence: ScheduledTask["cadence"] | undefined;
       if (input.schedule !== undefined) {
         const parsedSchedule = parseScheduleCadence(input.schedule);
@@ -427,7 +461,7 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
       const name = input.name?.trim();
       const prompt = input.prompt?.trim();
       const patch: ScheduledTaskUpdateInput = {
-        id: ScheduledTaskId.make(task.id),
+        id: found.task.id,
         ...(name !== undefined && name.length > 0 ? { name } : {}),
         ...(prompt !== undefined && prompt.length > 0 ? { prompt } : {}),
         ...(parsedCadence !== undefined ? { cadence: parsedCadence } : {}),
@@ -435,9 +469,35 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
         ...(input.runs_in !== undefined ? { checkout: input.runs_in } : {}),
         ...(input.paused !== undefined ? { status: input.paused ? "paused" : "active" } : {}),
       };
-      return yield* proposeChange(scope, gated, "schedule_update", input, {
+      return yield* proposeChange(scope, gated, input, {
         kind: "update",
         input: patch,
+      });
+    });
+
+  /** The scheduler checks the requesting turn and the task again before showing a card. */
+  const schedule_delete = (
+    scope: McpInvocationScope,
+    input: { readonly id: string },
+  ): Effect.Effect<ScheduleChangeResult> =>
+    Effect.gen(function* () {
+      const gated = yield* gate(scope, "schedule_delete");
+      if ("refusal" in gated) return gated.refusal;
+      // An early call can arrive before the provider's turn has been recorded.
+      // Wait only when it is missing. Never switch away from a turn already observed.
+      let turnId = gated.thread.session?.activeTurnId;
+      if (!turnId) {
+        const caller = yield* latchCallerTurn(deps.readThread, scope);
+        if ("gone" in caller) return { outcome: "refused" as const, detail: GONE };
+        if ("notYours" in caller) return { outcome: "not_allowed" as const, detail: NOT_YOUR_TURN };
+        turnId = caller.turnId;
+      }
+      const found = yield* findProjectTask(gated, input.id);
+      if (found.refusal !== undefined) return found.refusal;
+      return yield* proposeChange(scope, gated, input, {
+        kind: "delete",
+        id: found.task.id,
+        turnId,
       });
     });
 
@@ -537,5 +597,5 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
       }
     });
 
-  return { schedule_list, schedule_create, schedule_update, scheduled_run_finish };
+  return { schedule_list, schedule_create, schedule_update, schedule_delete, scheduled_run_finish };
 }

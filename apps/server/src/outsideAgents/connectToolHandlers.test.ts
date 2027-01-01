@@ -21,6 +21,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ScheduledTaskId,
   type ServerProvider,
   ThreadId,
   TurnId,
@@ -468,7 +469,9 @@ const makeWorld = (
                 ? undefined
                 : shellOf(thread);
             }),
-          scheduleAnswerWaiting: Effect.succeed(new Set()),
+          scheduleAnswerWaiting: Effect.succeed(
+            new Set(options.scheduleRequests?.map((request) => request.threadId)),
+          ),
           scheduleAnswerChanges: Stream.empty,
         },
         providers: Effect.succeed(PROVIDERS),
@@ -4113,6 +4116,31 @@ describe("what a thread waits on", () => {
       ]);
       yield* world.update(makeThread({}));
       expect((yield* world.handlers.inbox(CALLER, {})).needsYou).toEqual([]);
+    }),
+  );
+
+  it.effect("distinguishes deletion from an ordinary scheduled task edit", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld({
+        threads: [makeThread({})],
+        scheduleRequests: [
+          {
+            requestId: "delete-task",
+            threadId: USER_THREAD,
+            action: "delete",
+            taskId: ScheduledTaskId.make("paused-task"),
+            name: "Check PR",
+            details: [],
+            createdAt: AT,
+          },
+        ],
+      });
+
+      const read = yield* world.handlers.thread_read(CALLER, { threadId: USER_THREAD });
+
+      expect(read.waiting).toMatchObject([
+        { asks: "scheduled-task", summary: "Wants to delete a scheduled task", detail: "Check PR" },
+      ]);
     }),
   );
 

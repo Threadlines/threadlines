@@ -180,6 +180,7 @@ import { ActivityGroup } from "./ActivityGroup";
 import { capitalize } from "./activityWording";
 import {
   activityStepFromWorkLogEntry,
+  isScheduleChangeTool,
   newestThoughtSentence,
   stretchDurationMs,
   threadlinesRoomToolOf,
@@ -6780,11 +6781,9 @@ function feedImages(
   ];
 }
 
-/** A finished `schedule_create` or `schedule_update` call: the steps leave it to its own record. */
+/** A finished schedule change or proposal has its own record outside the steps. */
 function isSettledScheduleChangeEntry(entry: TimelineWorkEntry): boolean {
-  if (entry.executionState === "running") return false;
-  const tool = threadlinesRoomToolOf(entry);
-  return tool === "schedule_create" || tool === "schedule_update";
+  return entry.executionState !== "running" && isScheduleChangeTool(threadlinesRoomToolOf(entry));
 }
 
 /**

@@ -44,8 +44,13 @@ export const THREAD_TOOL_NAMES = [
  */
 export const CHAT_READ_TOOL_NAMES = ["thread_search", "thread_read"] as const;
 
-/** Tools for listing, creating and editing this computer's scheduled tasks. */
-export const SCHEDULE_TOOL_NAMES = ["schedule_list", "schedule_create", "schedule_update"] as const;
+/** Tools for this computer's scheduled tasks, including requests for deletion. */
+export const SCHEDULE_TOOL_NAMES = [
+  "schedule_list",
+  "schedule_create",
+  "schedule_update",
+  "schedule_delete",
+] as const;
 
 /** A scheduled run's own tool: whether its run had anything to report. */
 export const SCHEDULED_RUN_TOOL_NAME = "scheduled_run_finish";
@@ -107,10 +112,13 @@ export type RoomToolName = (typeof ROOM_TOOL_NAMES)[number] | typeof SCHEDULED_R
 /** What a main runtime keeps with rooms, invites and agent-started threads all off. */
 const GUIDE_ONLY_TOOL_NAMES = [...APP_TOOL_NAMES, ...CHAT_READ_TOOL_NAMES] as const;
 
-/** Scheduled runs may report completion but cannot ask for thread actions. */
+/** Scheduled runs may report completion but cannot request thread actions or task deletion. */
 const SCHEDULED_ROOM_TOOL_NAMES = [
   ...ROOM_TOOL_NAMES.filter(
-    (tool) => tool !== "pr_watch" && !THREAD_ACTION_TOOL_NAMES.some((name) => name === tool),
+    (tool) =>
+      tool !== "pr_watch" &&
+      tool !== "schedule_delete" &&
+      !THREAD_ACTION_TOOL_NAMES.some((name) => name === tool),
   ),
   SCHEDULED_RUN_TOOL_NAME,
 ] as const;

@@ -3597,8 +3597,8 @@ const make = Effect.gen(function* () {
   };
 
   /**
-   * Scheduled tasks: what the user answered to this agent's schedule_create
-   * and schedule_update calls since its last turn, carried once.
+   * Scheduled tasks: answers to this agent's create, update and deletion
+   * requests since its last turn, carried once.
    */
   const scheduledTaskContext = Effect.fnUntraced(function* (
     thread: Pick<OrchestrationThread, "id">,
@@ -7010,6 +7010,7 @@ const make = Effect.gen(function* () {
           ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
           ...(event.payload.mayRaiseAccess === false ? { mayRaiseAccess: false as const } : {}),
           requeued: true,
+          requeuedIngestedAt: event.metadata.ingestedAt,
           createdAt: event.payload.createdAt,
         })
         .pipe(

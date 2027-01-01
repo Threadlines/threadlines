@@ -3048,6 +3048,8 @@ export type FollowUpDelivery = typeof FollowUpDelivery.Type;
  */
 export const OrchestrationQueuedFollowUp = Schema.Struct({
   messageId: MessageId,
+  /** When the host first received a person's message, before it waited for a turn. */
+  ingestedAt: Schema.optionalKey(IsoDateTime),
   text: Schema.String,
   attachments: Schema.Array(ChatAttachment),
   skills: Schema.optional(ChatSkillReferenceList),
@@ -5069,6 +5071,8 @@ export const ThreadFollowUpSubmitCommand = Schema.Struct({
    * thread (a question asked since stays open).
    */
   requeued: Schema.optional(Schema.Literal(true)),
+  /** Server only: the original host receipt when a steer goes back into the queue. */
+  requeuedIngestedAt: Schema.optional(IsoDateTime),
   createdAt: IsoDateTime,
 });
 

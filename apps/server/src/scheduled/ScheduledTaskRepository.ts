@@ -1,3 +1,5 @@
+import * as Crypto from "node:crypto";
+
 import {
   ChildThreadWorkspace,
   IsoDateTime,
@@ -14,10 +16,12 @@ import {
   ScheduledRunTrigger,
   ScheduledTaskCadence,
   ScheduledTaskCheckout,
+  ScheduledTaskDeletionReview,
   ScheduledTaskDraft,
   ScheduledTaskId,
   type ScheduledTaskProblemKindSummary,
   type ScheduledTaskProblemSummary,
+  ScheduledTaskRequest,
   ScheduledTaskStatus,
   ScheduledTaskTarget,
   ScheduledTaskUpdateInput,
@@ -227,7 +231,7 @@ export const ScheduledRunRow = Schema.Struct({
 });
 export type ScheduledRunRow = typeof ScheduledRunRow.Type;
 
-/** What an agent asked to change, kept whole until the user answers. */
+/** An agent's create or edit, kept whole until the user answers. */
 export const ScheduledTaskChange = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("create"), draft: ScheduledTaskDraft }),
   Schema.Struct({ kind: Schema.Literal("update"), input: ScheduledTaskUpdateInput }),
@@ -235,7 +239,19 @@ export const ScheduledTaskChange = Schema.Union([
 export type ScheduledTaskChange = typeof ScheduledTaskChange.Type;
 
 const ScheduledTaskRequestPayload = Schema.Struct({
-  change: ScheduledTaskChange,
+  /** The first deletion in a series of corrections owns the card's place in the queue. */
+  queueStartId: Schema.optionalKey(TrimmedNonEmptyString),
+  change: Schema.Union([
+    ScheduledTaskChange,
+    // A deletion request outlives the task. Never copy the prompt into it.
+    Schema.Struct({
+      kind: Schema.Literal("delete"),
+      review: ScheduledTaskDeletionReview,
+      historyKey: Schema.String,
+      turnId: TurnId,
+      mode: Schema.Literals(["ask", "auto"]),
+    }),
+  ]),
   name: TrimmedNonEmptyString,
   details: Schema.Array(Schema.String),
 });
@@ -254,7 +270,7 @@ export const ScheduledTaskRequestRow = Schema.Struct({
   threadId: ThreadId,
   /** The room agent that asked; null for the thread's own. */
   participantId: Schema.NullOr(ThreadParticipantId),
-  action: Schema.Literals(["create", "update"]),
+  action: ScheduledTaskRequest.fields.action,
   taskId: Schema.NullOr(ScheduledTaskId),
   payload: ScheduledTaskRequestPayload,
   status: ScheduledTaskRequestStatus,
@@ -324,6 +340,15 @@ export interface ScheduledRunClaim {
   readonly launch: ScheduledRunLaunch;
 }
 
+/** The history a deletion would erase and any work or event records that prevent it. */
+interface DeletionHistory {
+  readonly historyKey: string;
+  readonly runCount: number;
+  readonly lastRunAt: string | null;
+  readonly busy: boolean;
+  readonly hasEvents: boolean;
+}
+
 /** A recurring task may wait longer than either inactivity timer between runs. */
 export function protectedScheduleThreads(repository: ScheduledTaskRepositoryShape) {
   return Effect.all([repository.listTasks, repository.listWaitingRequests]).pipe(
@@ -367,6 +392,14 @@ export interface ScheduledTaskRepositoryShape {
   readonly deleteTask: (
     id: ScheduledTaskId,
   ) => Effect.Effect<ReadonlyArray<ScheduledRunRow>, ScheduledTaskRepositoryError>;
+  /** Reads all slots, including manual runs that leave the task revision unchanged. */
+  readonly deletionHistory: (
+    id: ScheduledTaskId,
+  ) => Effect.Effect<DeletionHistory, ScheduledTaskRepositoryError>;
+  /** Delete without collecting threads. Recheck the review in the same transaction first. */
+  readonly deleteTaskAndHistory: (
+    id: ScheduledTaskId,
+  ) => Effect.Effect<void, ScheduledTaskRepositoryError>;
   /**
    * Claims a task's due slot: only while the task is still active at
    * `expectedRevision` with its next slot at `expectedNextSlotUtc`, moves it
@@ -525,7 +558,7 @@ export interface ScheduledTaskRepositoryShape {
     "recorded" | "recorded_with_problems" | "already_ended",
     ScheduledTaskRepositoryError
   >;
-  /** Records an agent's change unless its id exists; returns the stored row. */
+  /** Keep the first proposal for each id. Only the latest deletion in a chat can be answered. */
   readonly insertRequest: (
     row: Omit<ScheduledTaskRequestRow, "status" | "detail" | "decidedAt" | "notedAt">,
   ) => Effect.Effect<ScheduledTaskRequestRow, ScheduledTaskRepositoryError>;
@@ -708,11 +741,68 @@ const make = Effect.gen(function* () {
       wrap("allowRequest"),
     );
 
+  const deletionHistory: ScheduledTaskRepositoryShape["deletionHistory"] = (id) =>
+    Effect.gen(function* () {
+      // A task switched away from webhooks can still have deliveries, secrets or cleanup pending.
+      const [related] = yield* sql<{ readonly found: number }>`
+        SELECT EXISTS (
+          SELECT 1 FROM scheduled_task_webhooks WHERE task_id = ${id}
+          UNION ALL SELECT 1 FROM webhook_hooks WHERE task_id = ${id}
+          UNION ALL SELECT 1 FROM webhook_secrets WHERE task_id = ${id}
+          UNION ALL SELECT 1 FROM webhook_events WHERE task_id = ${id}
+          UNION ALL SELECT 1 FROM webhook_seen WHERE task_id = ${id}
+          UNION ALL SELECT 1 FROM scheduled_webhook_subjects WHERE task_id = ${id}
+          UNION ALL SELECT 1 FROM webhook_github_removals WHERE task_id = ${id}
+        ) AS found
+      `;
+      let hasEvents = related?.found !== 0;
+      let busy = false;
+      let runCount = 0;
+      let lastRunAt: string | null = null;
+
+      // Hash every column in slot order. A changed older run can have the same timestamp.
+      // Read a page at a time so only a bounded number of launch prompts are in memory.
+      const hash = Crypto.createHash("sha256");
+      const pageSize = 32;
+      // The query also returns every persisted field for the fingerprint.
+      type HistoryRow = {
+        readonly slot_utc: string;
+        readonly status: ScheduledRunStatus;
+        readonly eventRun: number;
+      };
+      while (true) {
+        const after = lastRunAt === null ? sql`` : sql`AND slot_utc > ${lastRunAt}`;
+        const rows: ReadonlyArray<HistoryRow> = yield* sql<HistoryRow>`
+          SELECT *, (run_trigger = 'webhook' OR event_id IS NOT NULL
+            OR json_type(launch_json, '$.event') IS NOT NULL) AS "eventRun"
+          FROM scheduled_runs WHERE task_id = ${id} ${after}
+          ORDER BY slot_utc LIMIT ${pageSize}
+        `;
+        for (const row of rows) {
+          hash.update(JSON.stringify(row));
+          busy ||= isWorkingRun(row);
+          hasEvents ||= row.eventRun !== 0;
+          lastRunAt = row.slot_utc;
+        }
+        runCount += rows.length;
+        if (rows.length < pageSize) break;
+      }
+      return { historyKey: hash.digest("hex"), runCount, lastRunAt, busy, hasEvents };
+    }).pipe(sql.withTransaction, wrap("deletionHistory"));
+
+  const deleteRows = (id: ScheduledTaskId) =>
+    Effect.gen(function* () {
+      yield* sql`DELETE FROM scheduled_runs WHERE task_id = ${id}`;
+      yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`;
+    });
+
+  const deleteTaskAndHistory: ScheduledTaskRepositoryShape["deleteTaskAndHistory"] = (id) =>
+    deleteRows(id).pipe(sql.withTransaction, wrap("deleteTaskAndHistory"));
+
   const deleteTask: ScheduledTaskRepositoryShape["deleteTask"] = (id) =>
     Effect.gen(function* () {
       const runs = yield* findRuns("WHERE task_id = ?", [id]);
-      yield* sql`DELETE FROM scheduled_runs WHERE task_id = ${id}`;
-      yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`;
+      yield* deleteRows(id);
       return runs;
     }).pipe(sql.withTransaction, wrap("deleteTask"));
 
@@ -1159,23 +1249,57 @@ const make = Effect.gen(function* () {
       wrap("getRequest"),
     );
 
+  // The composer shows the first request in each chat. A correction must keep
+  // a waiting edit's Allow button from taking the place of Delete task.
+  const waitingRequests = `
+    LEFT JOIN (
+      SELECT request_id AS first_id, created_at AS first_at, rowid AS first_position
+      FROM scheduled_task_requests
+    ) ON first_id = json_extract(payload_json, '$.queueStartId')
+    WHERE status = 'waiting'`;
+  // Use insertion order for ties without changing the timestamp used for expiry.
+  const queueOrder = `
+    ORDER BY COALESCE(first_at, created_at), COALESCE(first_position, scheduled_task_requests.rowid)`;
+
   const insertRequest: ScheduledTaskRepositoryShape["insertRequest"] = (row) =>
     Effect.gen(function* () {
-      yield* sql`
+      const [previous] =
+        row.action === "delete"
+          ? yield* findRequests(
+              `${waitingRequests} AND thread_id = ? AND action = 'delete' ${queueOrder} LIMIT 1`,
+              [row.threadId],
+            )
+          : [];
+      const payload = previous
+        ? { ...row.payload, queueStartId: previous.payload.queueStartId ?? previous.requestId }
+        : row.payload;
+      const inserted = yield* sql`
         INSERT INTO scheduled_task_requests (
           request_id, thread_id, participant_id, action, task_id, payload_json, status, created_at
         ) VALUES (
           ${row.requestId}, ${row.threadId}, ${row.participantId}, ${row.action}, ${row.taskId},
-          ${encodeRequestPayload(row.payload)}, 'waiting', ${row.createdAt}
+          ${encodeRequestPayload(payload)}, 'waiting', ${row.createdAt}
         )
         ON CONFLICT(request_id) DO NOTHING
+        RETURNING request_id
       `;
+      // A correction can name a different task. Retire every earlier deletion in
+      // this chat, but never let a retry of an old card replace a newer one.
+      if (inserted.length > 0 && previous) {
+        yield* sql`
+          UPDATE scheduled_task_requests
+          SET status = 'failed', detail = 'Replaced by a newer request.',
+              decided_at = ${row.createdAt}, noted_at = ${row.createdAt}
+          WHERE thread_id = ${row.threadId}
+            AND action = 'delete' AND status = 'waiting' AND request_id != ${row.requestId}
+        `;
+      }
       const stored = yield* findRequests("WHERE request_id = ?", [row.requestId]);
       return stored[0]!;
-    }).pipe(wrap("insertRequest"));
+    }).pipe(sql.withTransaction, wrap("insertRequest"));
 
   const listWaitingRequests: ScheduledTaskRepositoryShape["listWaitingRequests"] = findRequests(
-    "WHERE status = 'waiting' ORDER BY created_at",
+    `${waitingRequests} ${queueOrder}`,
     [],
   ).pipe(wrap("listWaitingRequests"));
 
@@ -1217,6 +1341,8 @@ const make = Effect.gen(function* () {
     insertTask,
     saveTask,
     deleteTask,
+    deletionHistory,
+    deleteTaskAndHistory,
     claimSlot,
     claimManualRun,
     setTaskSchedule,

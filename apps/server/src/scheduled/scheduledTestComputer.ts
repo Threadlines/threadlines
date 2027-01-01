@@ -49,6 +49,7 @@ import {
 } from "../orchestration/Services/ThreadBootstrap.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
+import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
 import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTurns.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { SystemWake } from "../power/Services/SystemWake.ts";
@@ -278,17 +279,23 @@ export const makeComputer = Effect.gen(function* () {
       remoteUrl: "git@github.com:acme/app.git",
     },
   };
+  let repositoryLookups = 0;
   const base = Layer.mergeAll(
     bootstrapLayer,
     ScheduledTaskRepositoryLive,
     WebhookTaskRepositoryLive,
+    ProjectionProjectRepositoryLive,
     ProjectionTurnRepositoryLive,
   ).pipe(
     Layer.provideMerge(orchestration),
     Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
     Layer.provideMerge(
       Layer.mock(RepositoryIdentityResolver)({
-        resolve: () => Effect.sync(() => repositoryIdentity),
+        resolve: () =>
+          Effect.sync(() => {
+            repositoryLookups++;
+            return repositoryIdentity;
+          }),
       }),
     ),
     Layer.provideMerge(SqlitePersistenceMemory),
@@ -320,6 +327,10 @@ export const makeComputer = Effect.gen(function* () {
   const boot = (
     patch: {
       readonly bootstrap?: Partial<ThreadBootstrapShape>;
+      /** A second client can have read a waiting request before the first one answers. */
+      readonly getRequest?: typeof repo.getRequest;
+      /** Hold the refresh after a commit while the responding client disconnects. */
+      readonly listWorkingRuns?: typeof repo.listWorkingRuns;
       readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
       /** The agents the server reports; Codex, signed in, otherwise. */
       readonly providers?: ReadonlyArray<ServerProvider>;
@@ -332,6 +343,11 @@ export const makeComputer = Effect.gen(function* () {
         Layer.provide(
           Layer.mergeAll(
             Layer.succeed(ThreadBootstrap, { ...realBootstrap, ...patch.bootstrap }),
+            Layer.succeed(ScheduledTaskRepository, {
+              ...repo,
+              getRequest: patch.getRequest ?? repo.getRequest,
+              listWorkingRuns: patch.listWorkingRuns ?? repo.listWorkingRuns,
+            }),
             Layer.mock(ProviderRegistry)({
               getProviders: Effect.succeed(patch.providers ?? [PROVIDER]),
             }),
@@ -401,6 +417,7 @@ export const makeComputer = Effect.gen(function* () {
     engine,
     repo,
     sql,
+    repositoryLookups: () => repositoryLookups,
     webhooks,
     workspaceRoot,
     boot,
