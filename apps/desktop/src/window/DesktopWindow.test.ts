@@ -68,6 +68,7 @@ function makeFakeBrowserWindow(input?: {
     focus: vi.fn(),
     getURL: vi.fn(() => input?.currentUrl ?? ""),
     isDestroyed: vi.fn(() => false),
+    isCrashed: vi.fn(() => false),
     isLoadingMainFrame: vi.fn(() => false),
     on: vi.fn((eventName: string, listener: (...args: unknown[]) => void) => {
       webContentsHandlers.set(eventName, [...(webContentsHandlers.get(eventName) ?? []), listener]);
@@ -551,6 +552,244 @@ describe("shouldRepointMainWindow", () => {
 });
 
 describe("DesktopWindow", () => {
+  /** A focused release window with two independently controlled native dialog replies. */
+  const recoveryFixture = Effect.gen(function* () {
+    const fake = makeFakeBrowserWindow({ currentUrl: "https://example.invalid/private" });
+    vi.mocked(fake.window.isFocused).mockReturnValue(true);
+    const crashed = vi.mocked(fake.window.webContents.isCrashed);
+    const createCount = yield* Ref.make(0);
+    const appQuitCalls = yield* Ref.make(0);
+    const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+    const desktopState = yield* Effect.gen(function* () {
+      return yield* DesktopState.DesktopState;
+    }).pipe(Effect.provide(DesktopState.layer));
+    const first = Promise.withResolvers<Electron.MessageBoxReturnValue>();
+    const second = Promise.withResolvers<Electron.MessageBoxReturnValue>();
+    const signals: AbortSignal[] = [];
+    const showMessageBox = vi.fn<ElectronDialog.ElectronDialogShape["showMessageBox"]>(() =>
+      Effect.promise((signal) => {
+        signals.push(signal);
+        return signals.length === 1 ? first.promise : second.promise;
+      }),
+    );
+    const layer = makeTestLayer({
+      window: fake.window,
+      platform: "win32",
+      env: { VITE_DEV_SERVER_URL: undefined },
+      desktopState,
+      appQuitCalls,
+      createCount,
+      mainWindow,
+      showMessageBox,
+    });
+    const open = Effect.gen(function* () {
+      const desktop = yield* DesktopWindow.DesktopWindow;
+      yield* desktop.handleBackendReady;
+      fake.emitWebContents("did-finish-load");
+      fake.loadURL.mockClear();
+      fake.send.mockClear();
+      crashed.mockReturnValue(true);
+      return desktop;
+    });
+    const gone = (reason = "crashed") =>
+      fake.emitWebContents("render-process-gone", {}, { reason, exitCode: 9 });
+    return {
+      fake,
+      crashed,
+      first,
+      second,
+      signals,
+      showMessageBox,
+      layer,
+      open,
+      gone,
+      appQuitCalls,
+      createCount,
+      mainWindow,
+      desktopState,
+    };
+  });
+  const settle = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+  // Each row describes a native reply and what changed before it arrived.
+  it.effect.each([
+    { name: "reloads only the main page on request", reply: 1, change: "none", loads: 1 },
+    { name: "leaves the window alone on Cancel", reply: 0, change: "none", loads: 0 },
+    { name: "drops the reply after navigation", reply: 1, change: "navigated", loads: 0 },
+    { name: "drops the reply after closing", reply: 1, change: "closed", loads: 0 },
+    { name: "drops the reply during shutdown", reply: 1, change: "stopping", loads: 0 },
+    { name: "drops the reply for a replaced window", reply: 1, change: "replaced", loads: 0 },
+    { name: "drops the reply after the renderer returns", reply: 1, change: "healthy", loads: 0 },
+  ] as const)("after a Windows renderer exit, $name", (scenario) =>
+    Effect.gen(function* () {
+      const {
+        fake,
+        crashed,
+        first,
+        showMessageBox,
+        layer,
+        open,
+        gone,
+        appQuitCalls,
+        createCount,
+        mainWindow,
+      } = yield* recoveryFixture;
+      yield* Effect.gen(function* () {
+        const desktop = yield* open;
+        gone();
+        // A second notice and the dialog taking focus must not open another box.
+        gone();
+        fake.emitWindow("blur");
+        yield* waitForMockCalls(showMessageBox);
+        const changes = {
+          none: () => {},
+          closed: () => fake.emitWindow("closed"),
+          stopping: () => Effect.runSync(desktop.allowMainWindowClose),
+          replaced: () => Effect.runSync(Ref.set(mainWindow, Option.none())),
+          healthy: () => crashed.mockReturnValue(false),
+          navigated: () =>
+            fake.emitWebContents("did-start-navigation", {
+              isMainFrame: true,
+              isSameDocument: false,
+            }),
+        };
+        changes[scenario.change]();
+
+        first.resolve({ response: scenario.reply, checkboxChecked: false });
+        yield* settle;
+
+        assert.equal(showMessageBox.mock.calls.length, 1);
+        const [options, owner] = showMessageBox.mock.calls[0]!;
+        assert.equal(owner, fake.window);
+        assert.equal(options.cancelId, 0);
+        assert.equal(options.defaultId, 0);
+        assert.deepEqual(options.buttons, ["Cancel", "Reload Window"]);
+        assert.include(options.detail ?? "", "crashed");
+        assert.include(options.detail ?? "", "9");
+        assert.notInclude(JSON.stringify(options), "private");
+        assert.deepEqual(
+          fake.loadURL.mock.calls,
+          [["http://127.0.0.1:3773/"]].slice(0, scenario.loads),
+        );
+        assert.equal(yield* Ref.get(appQuitCalls), 0);
+        assert.equal(yield* Ref.get(createCount), 1);
+        assert.equal(fake.send.mock.calls.length, 0);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each(["clean-exit", "launch-failed", "integrity-failure"])(
+    "does not offer renderer recovery for %s",
+    (reason) =>
+      Effect.gen(function* () {
+        const { fake, showMessageBox, layer, open, gone } = yield* recoveryFixture;
+        yield* Effect.gen(function* () {
+          yield* open;
+
+          gone(reason);
+          yield* settle;
+
+          assert.equal(showMessageBox.mock.calls.length, 0);
+          assert.equal(fake.loadURL.mock.calls.length, 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.each([
+    { pause: "hide", resume: "show" },
+    { pause: "minimize", resume: "restore" },
+  ])("reoffers recovery once after $pause interrupts the question", ({ pause, resume }) =>
+    Effect.gen(function* () {
+      const { fake, first, second, signals, showMessageBox, layer, open, gone } =
+        yield* recoveryFixture;
+      yield* Effect.gen(function* () {
+        yield* open;
+        gone();
+        yield* waitForMockCalls(showMessageBox);
+
+        fake.emitWindow(pause);
+        yield* settle;
+        assert.equal(signals[0]?.aborted, true);
+        assert.equal(showMessageBox.mock.calls.length, 1);
+        fake.emitWindow(resume);
+        fake.emitWindow("focus");
+        first.resolve({ response: 1, checkboxChecked: false });
+        yield* waitForMockCallCount(showMessageBox, 2);
+        assert.equal(fake.loadURL.mock.calls.length, 0);
+        second.resolve({ response: 0, checkboxChecked: false });
+        yield* settle;
+        fake.emitWindow("focus");
+
+        assert.equal(showMessageBox.mock.calls.length, 2);
+        assert.equal(fake.loadURL.mock.calls.length, 0);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each([
+    { name: "waits for Retry before loading again", reply: 1, loads: 2 },
+    { name: "stops on Cancel", reply: 0, loads: 1 },
+  ])("after a failed recovery, $name", ({ reply, loads }) =>
+    Effect.gen(function* () {
+      const { fake, crashed, first, second, showMessageBox, layer, open, gone } =
+        yield* recoveryFixture;
+      yield* Effect.gen(function* () {
+        yield* open;
+        // Chromium can finish loading its own error page before rejecting the reload.
+        fake.loadURL.mockImplementationOnce(() => {
+          crashed.mockReturnValue(false);
+          fake.emitWebContents("did-start-navigation", {
+            isMainFrame: true,
+            isSameDocument: false,
+            url: "http://127.0.0.1:3773/",
+          });
+          fake.emitWebContents("did-finish-load");
+          return Promise.reject(new Error("private failure"));
+        });
+        gone();
+        first.resolve({ response: 1, checkboxChecked: false });
+        yield* waitForMockCallCount(showMessageBox, 2);
+        assert.equal(showMessageBox.mock.calls.length, 2);
+        const [options, owner] = showMessageBox.mock.calls[1]!;
+        assert.equal(owner, fake.window);
+        assert.equal(options.defaultId, 0);
+        assert.equal(options.cancelId, 0);
+        assert.include(options.message, "couldn't reload");
+        assert.notInclude(JSON.stringify(options), "private");
+        assert.deepEqual(options.buttons, ["Cancel", "Retry"]);
+        assert.equal(fake.loadURL.mock.calls.length, 1);
+
+        second.resolve({ response: reply, checkboxChecked: false });
+        yield* settle;
+
+        assert.equal(fake.loadURL.mock.calls.length, loads);
+        assert.equal(showMessageBox.mock.calls.length, 2);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("waits for a new answer if the backend went away before the reload", () =>
+    Effect.gen(function* () {
+      const { fake, first, second, showMessageBox, layer, open, gone, desktopState } =
+        yield* recoveryFixture;
+      yield* Effect.gen(function* () {
+        yield* open;
+        gone();
+        yield* Ref.set(desktopState.backendReady, false);
+        first.resolve({ response: 1, checkboxChecked: false });
+        yield* waitForMockCallCount(showMessageBox, 2);
+        assert.equal(showMessageBox.mock.calls.length, 2);
+        assert.equal(fake.loadURL.mock.calls.length, 0);
+        yield* Ref.set(desktopState.backendReady, true);
+
+        second.resolve({ response: 1, checkboxChecked: false });
+        yield* settle;
+
+        assert.deepEqual(fake.loadURL.mock.calls, [["http://127.0.0.1:3773/"]]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("does not open a development window until the backend is ready", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();
