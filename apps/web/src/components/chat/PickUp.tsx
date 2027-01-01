@@ -22,6 +22,7 @@ import { useLocalDayStartMs } from "../../hooks/useLocalDayStartMs";
 import { useGitStatus } from "../../lib/gitStatusState";
 import { formatLocalCalendarDay } from "../../lib/githubStarPrompt.logic";
 import { useScheduledTaskGroups } from "../../lib/scheduledTasksState";
+import { threadUserMessageAt } from "../../lib/threadSort";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import type { Project } from "../../types";
 import { prefillNewTask } from "../scheduled/newTaskPrefill";
@@ -267,7 +268,7 @@ export function WhatChangedPrompt({
           (thread) =>
             thread.environmentId === project?.environmentId && thread.projectId === project.id,
         )
-        .flatMap((thread) => thread.latestUserMessageAt ?? [])
+        .flatMap((thread) => threadUserMessageAt(thread) ?? [])
         .filter((at) => Date.parse(at) < dayStartMs)
         .toSorted()
         .at(-1)

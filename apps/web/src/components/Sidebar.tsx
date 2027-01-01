@@ -241,7 +241,6 @@ import { ProjectFavicon } from "./ProjectFavicon";
 import { isRoom } from "../rooms";
 import { type ThreadPullRequest } from "./pull-requests/pullRequests.logic";
 import { SidebarUpdatePill } from "./sidebar/SidebarUpdatePill";
-import { SidebarVersionTag } from "./sidebar/SidebarVersionTag";
 import { readEnvironmentApi } from "../environmentApi";
 import { useRoomsEnabled } from "~/hooks/useRoomsEnabled";
 import { NO_REMOTE_CHILDREN, useRemoteFamilyChildren } from "../hooks/useRemoteFamilyChildren";
@@ -518,6 +517,13 @@ function InboxWrappedShelf({
 
 const LazyChatReadInboxRow = lazy(() => import("./chatReads/ChatReadInboxRow"));
 
+// Keep the phone drawer's update controls out of the startup inbox bundle.
+const LazySidebarVersionTag = lazy(() =>
+  import("./sidebar/SidebarVersionTag").then(({ SidebarVersionTag }) => ({
+    default: SidebarVersionTag,
+  })),
+);
+
 /**
  * The General chats section, a chunk of its own: only a device that lists
  * the chats in Threads fetches it.
@@ -734,7 +740,9 @@ const SidebarChromeFooter = memo(function SidebarChromeFooter({
             )}
             {isChat ? "New chat" : "New thread"}
           </Button>
-          <SidebarVersionTag />
+          <Suspense fallback={<span className="w-18" aria-hidden="true" />}>
+            <LazySidebarVersionTag />
+          </Suspense>
         </div>
       ) : null}
     </SidebarFooter>

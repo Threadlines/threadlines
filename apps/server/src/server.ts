@@ -535,7 +535,14 @@ const ReactorLayerLive = Layer.empty.pipe(
     ),
   ),
   Layer.provideMerge(ProviderCommandReactorLive),
-  Layer.provideMerge(ProviderRuntimeIngestionLive),
+  // Both subscribers need the scheduler below. Capture may need to wait
+  // until ingestion has flushed the last words of a scheduled follow-up.
+  Layer.provideMerge(
+    Layer.mergeAll(
+      ProviderRuntimeIngestionLive,
+      CheckpointReactorLive.pipe(Layer.provide(ProjectionTurnRepositoryLive)),
+    ),
+  ),
   // Both reactors above take the remote request layers (optionally), so they
   // come after them. The goal wait reactor (started by the orchestration
   // reactor) and auto-archive sweeper read the scheduler's waiting cards, so
@@ -557,7 +564,6 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ChildThreadReactorLive),
   Layer.provideMerge(
     Layer.mergeAll(
-      CheckpointReactorLive.pipe(Layer.provide(ProjectionTurnRepositoryLive)),
       ThreadStorageEstimatorLive,
       VerificationReactorLive.pipe(
         Layer.provide(VerificationRunnerLive),

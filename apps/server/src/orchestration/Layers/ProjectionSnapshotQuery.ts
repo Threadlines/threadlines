@@ -78,6 +78,7 @@ import {
   ThreadAdoptedFromLink,
   ThreadRemoteOrigin,
   ThreadScheduledRun,
+  ScheduledAttention,
   ThreadWorktreeOrigin,
   OrchestrationOutsideWork,
   OutsideAgentRef,
@@ -218,6 +219,7 @@ type ThreadLineageRow = Pick<
   | "childRequests"
   | "remoteOrigin"
   | "scheduledRun"
+  | "scheduledAttention"
   | "worktreeOrigin"
   | "outsideOrigin"
   | "outsideWork"
@@ -255,6 +257,7 @@ const threadLineageFields = (row: ThreadLineageRow) => ({
   ...(row.remoteOrigin ? { remoteOrigin: row.remoteOrigin } : {}),
   ...(row.adoptedFromLink ? { adoptedFromLink: row.adoptedFromLink } : {}),
   ...(row.scheduledRun ? { scheduledRun: row.scheduledRun } : {}),
+  ...(row.scheduledAttention ? { scheduledAttention: row.scheduledAttention } : {}),
   ...(row.worktreeOrigin ? { worktreeOrigin: row.worktreeOrigin } : {}),
   ...(row.outsideOrigin ? { outsideOrigin: row.outsideOrigin } : {}),
   ...(row.outsideWork && row.outsideWork.length > 0 ? { outsideWork: row.outsideWork } : {}),
@@ -300,6 +303,7 @@ const shellLineageFields = (row: ThreadLineageRow) => {
     ...(row.remoteOrigin ? { remoteOrigin: row.remoteOrigin } : {}),
     ...(row.adoptedFromLink ? { adoptedFromLink: row.adoptedFromLink } : {}),
     ...(row.scheduledRun ? { scheduledRun: row.scheduledRun } : {}),
+    ...(row.scheduledAttention ? { scheduledAttention: row.scheduledAttention } : {}),
     ...(row.worktreeOrigin ? { worktreeOrigin: row.worktreeOrigin } : {}),
     ...(row.outsideOrigin ? { outsideOrigin: row.outsideOrigin } : {}),
     ...(row.outsideWork && row.outsideWork.length > 0 ? { outsideWork: row.outsideWork } : {}),
@@ -386,6 +390,7 @@ const ProjectionThreadDbRowSchema = ProjectionThread.mapFields(
     childOrder: Schema.optional(Schema.NullOr(Schema.fromJsonString(Schema.Array(ThreadId)))),
     remoteOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadRemoteOrigin))),
     scheduledRun: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadScheduledRun))),
+    scheduledAttention: Schema.optional(Schema.NullOr(Schema.fromJsonString(ScheduledAttention))),
     worktreeOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadWorktreeOrigin))),
     outsideOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(OutsideAgentRef))),
     outsideWork: Schema.optional(
@@ -563,6 +568,7 @@ const ProjectionThreadTurnStartGuardRowSchema = Schema.Struct({
   ),
   goal: Schema.optional(Schema.NullOr(Schema.fromJsonString(OrchestrationThreadGoal))),
   scheduledRun: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadScheduledRun))),
+  scheduledAttention: Schema.optional(Schema.NullOr(Schema.fromJsonString(ScheduledAttention))),
   remoteOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadRemoteOrigin))),
   outsideOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(OutsideAgentRef))),
   outsideWork: Schema.optional(
@@ -1145,6 +1151,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
+  scheduled_attention_json AS "scheduledAttention",
           worktree_origin_json AS "worktreeOrigin",
           outside_origin_json AS "outsideOrigin",
           outside_work_json AS "outsideWork",
@@ -1231,6 +1238,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
+  scheduled_attention_json AS "scheduledAttention",
           worktree_origin_json AS "worktreeOrigin",
           outside_origin_json AS "outsideOrigin",
           outside_work_json AS "outsideWork",
@@ -1314,6 +1322,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
+  scheduled_attention_json AS "scheduledAttention",
           worktree_origin_json AS "worktreeOrigin",
           outside_origin_json AS "outsideOrigin",
           outside_work_json AS "outsideWork",
@@ -2222,6 +2231,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
+  scheduled_attention_json AS "scheduledAttention",
           worktree_origin_json AS "worktreeOrigin",
           outside_origin_json AS "outsideOrigin",
           outside_work_json AS "outsideWork",
@@ -3577,6 +3587,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
+  scheduled_attention_json AS "scheduledAttention",
           worktree_origin_json AS "worktreeOrigin",
           outside_origin_json AS "outsideOrigin",
           outside_work_json AS "outsideWork",
@@ -5183,6 +5194,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     secret_requests AS "secretRequests",
     remote_origin_json AS "remoteOrigin",
     scheduled_run_json AS "scheduledRun",
+  scheduled_attention_json AS "scheduledAttention",
     worktree_origin_json AS "worktreeOrigin",
     outside_origin_json AS "outsideOrigin",
     outside_work_json AS "outsideWork",
@@ -5380,6 +5392,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           queued_follow_ups AS "queuedFollowUps",
           goal AS "goal",
           scheduled_run_json AS "scheduledRun",
+  scheduled_attention_json AS "scheduledAttention",
           remote_origin_json AS "remoteOrigin",
           outside_origin_json AS "outsideOrigin",
           outside_work_json AS "outsideWork"
@@ -5549,6 +5562,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           queuedFollowUps: row.queuedFollowUps ?? [],
           goal: row.goal ?? null,
           ...(row.scheduledRun ? { scheduledRun: row.scheduledRun } : {}),
+          ...(row.scheduledAttention ? { scheduledAttention: row.scheduledAttention } : {}),
           ...(row.remoteOrigin ? { remoteOrigin: row.remoteOrigin } : {}),
           ...(row.outsideOrigin ? { outsideOrigin: row.outsideOrigin } : {}),
           ...(row.outsideWork && row.outsideWork.length > 0

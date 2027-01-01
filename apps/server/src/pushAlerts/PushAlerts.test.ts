@@ -7,12 +7,14 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  MessageId,
   type OrchestrationEvent,
   type OrchestrationThread,
   ProjectId,
   type RelayDeviceAlertInput,
   type RelayDeviceAlertOutcome,
   ThreadId,
+  TurnId,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
@@ -768,6 +770,94 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
       }),
     ),
   );
+
+  // A later check cannot move an earlier result's delivery time, even if it stalls.
+  const earlier = TurnId.make("turn-earlier");
+  const check = TurnId.make("turn-check");
+  const checkQueue = [{ scheduledTaskId: "task-check" }];
+  const earlierAt = "2026-07-27T10:00:00.400Z";
+  const retained = {
+    messageId: MessageId.make("message-check"),
+    turnId: check,
+    previousTurnId: earlier,
+    previousStartedAt: earlierAt,
+    previousUserMessageAt: earlierAt,
+    previousCompletedAt: earlierAt,
+    previousActivityAt: earlierAt,
+    previousFailedAt: null,
+    quiet: false,
+  };
+  const checking = {
+    latestTurn: { turnId: check, state: "running" } as never,
+    session: { status: "running", activeTurnId: check } as never,
+    scheduledAttention: retained,
+    queuedFollowUps: checkQueue as never,
+  };
+  for (const [label, state, expected] of [
+    [
+      "queued",
+      {
+        latestTurn: { turnId: earlier, state: "completed" } as never,
+        queuedFollowUps: checkQueue as never,
+      },
+      1,
+    ],
+    ["still running", checking, 1],
+    [
+      "finished quietly",
+      {
+        latestTurn: { turnId: check, state: "completed" } as never,
+        scheduledAttention: { ...retained, quiet: true },
+      },
+      1,
+    ],
+    ["read on another device", { ...checking, lastSeenAt: "2026-07-27T10:00:05.000Z" }, 0],
+    ["read before a late capture", { ...checking, lastSeenAt: "2026-07-27T10:00:00.450Z" }, 0],
+    [
+      "also holding a user message",
+      { ...checking, queuedFollowUps: [...checkQueue, {}] as never },
+      0,
+    ],
+    [
+      "also waiting on a child",
+      {
+        ...checking,
+        childRequests: { open: [{ id: "child" }] } as never,
+      },
+      0,
+    ],
+    [
+      "holding a different result",
+      {
+        ...checking,
+        scheduledAttention: { ...retained, previousTurnId: TurnId.make("different") },
+      },
+      0,
+    ],
+  ] as const) {
+    it.effect(`original phone alert at its deadline with a scheduled check ${label}`, () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          // startedWithPhone advances an hour and 500 ms before publishing the capture.
+          yield* TestClock.setTime(Date.parse("2026-07-27T09:00:00.000Z"));
+          const { harness } = yield* startedWithPhone;
+          yield* appended(harness, "thread.turn-completed", {
+            threadId: THREAD,
+            turnId: earlier,
+            state: "completed",
+            completedAt: earlierAt,
+          });
+          yield* settle(FINISHED_HOLD_MS - 2_000);
+          assert.strictEqual(harness.sent.length, 0);
+          harness.state.thread = makeThread(state);
+
+          yield* settle(3_000);
+
+          assert.strictEqual(harness.sent.length, expected);
+        }),
+      ),
+    );
+  }
 
   it.effect("says a goal stopped at its limit, not that the thread finished", () =>
     Effect.scoped(

@@ -198,6 +198,34 @@ describe("pushAlertActionsForEvent", () => {
     ).toEqual([{ type: "suppress", alertId: "turn:turn-4", threadId: THREAD }]);
   });
 
+  it.each([
+    ["thread.turn-completed", { state: "completed" }],
+    ["thread.turn-diff-completed", { status: "ready", completesTurn: true }],
+  ] as const)("skips only the quiet check's own successful %s", (type, outcome) => {
+    const check = event(type, {
+      threadId: THREAD,
+      turnId: "turn-check",
+      quietFollowUp: true,
+      ...outcome,
+    });
+
+    expect(pushAlertActionsForEvent(check)).toEqual([]);
+  });
+
+  it("preserves a failed final capture even with a quiet flag", () => {
+    const failed = event("thread.turn-diff-completed", {
+      threadId: THREAD,
+      turnId: "turn-check",
+      status: "error",
+      completesTurn: true,
+      quietFollowUp: true,
+    });
+
+    expect(pushAlertActionsForEvent(failed)).toMatchObject([
+      { type: "add", intent: { alertId: "turn:turn-check", kind: "failed" } },
+    ]);
+  });
+
   it("alerts a turn in a git checkout when its final capture ends it", () => {
     const captured = (turnId: string, status: string, completesTurn: boolean) =>
       pushAlertActionsForEvent(

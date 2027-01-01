@@ -7,7 +7,7 @@ import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { startNewGeneralChatThread } from "../../lib/chatThreadActions";
 import { resolveGeneralChatsProjectRef } from "../../lib/generalChats";
-import { sortThreads } from "../../lib/threadSort";
+import { sortThreads, threadRowActivityAt } from "../../lib/threadSort";
 import {
   selectGeneralChatsProjectAcrossEnvironments,
   selectProjectsAcrossEnvironments,
@@ -26,10 +26,8 @@ export const CHAT_GROUP_LABELS: Record<ChatGroupId, string> = {
   earlier: "Earlier",
 };
 
-/** When a chat was last active: its last message, else its last change. */
-export function chatActivityAt(thread: SidebarThreadSummary): string {
-  return thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt;
-}
+/** Group chats by the date shown on their rows. */
+export const chatActivityAt = threadRowActivityAt;
 
 /** Recency buckets, read off the same clock as the row's relative time. */
 function resolveChatGroup(activityAt: string, nowMs: number): ChatGroupId {

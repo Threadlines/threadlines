@@ -20,6 +20,8 @@ import {
 import {
   VERIFICATION_UI_OUTPUT_MAX_CHARS,
   applyVerificationEvent,
+  attentionAfterVerification,
+  visibleFailedCheckId,
   existingTestEdits,
   fitCheckOutputs,
   hasTerminalVerificationForTurn,
@@ -129,6 +131,72 @@ describe("threadVerification", () => {
     expect(hasTerminalVerificationForTurn(retryFailed, TURN_1)).toBe(true);
     expect(sidebarVerificationStatusOf(retryFailed, TURN_1)).toBe("failed");
     expect(sidebarVerificationStatusOf(retryFailed, TURN_2)).toBeNull();
+    // A quiet follow-up leaves the prior failed check visible.
+    expect(sidebarVerificationStatusOf(retryFailed, TURN_2, TURN_1)).toBe("failed");
+    const attention = {
+      messageId: RETRY_MSG,
+      turnId: TURN_2,
+      previousTurnId: TURN_1,
+      previousCompletedAt: NOW,
+      previousStartedAt: NOW,
+      previousUserMessageAt: NOW,
+      previousActivityAt: NOW,
+      previousFailedAt: null,
+      quiet: true,
+      retainedFailedCheckId: visibleFailedCheckId(retryFailed, TURN_2, TURN_1),
+    };
+    expect(attentionAfterVerification(attention, retryFailed)?.retainedFailedCheckId).toBe(RUN_1);
+    const newFailure = makeRun({
+      runId: VerificationRunId.make("new"),
+      turnId: TURN_2,
+      status: "failed",
+    });
+    expect(
+      attentionAfterVerification(attention, { ...retryFailed!, runs: [newFailure] }),
+    ).toBeUndefined();
+  });
+
+  const quiet = {
+    messageId: RETRY_MSG,
+    turnId: TURN_2,
+    previousTurnId: TURN_1,
+    previousCompletedAt: NOW,
+    previousStartedAt: NOW,
+    previousUserMessageAt: NOW,
+    previousActivityAt: NOW,
+    previousFailedAt: null,
+    quiet: true,
+  };
+
+  it.each([
+    ["scheduled turn", makeRun({ turnId: TURN_2, status: "failed" })],
+    ["manual", makeRun({ trigger: "manual", turnId: null, status: "failed" })],
+  ] as const)("removes quiet filing on a new %s failure without a prior failed run", (_, run) => {
+    const next = attentionAfterVerification(quiet, { paused: false, runs: [run] });
+
+    expect(next).toBeUndefined();
+  });
+
+  it("keeps the earlier turn and advances its unread time if its checks fail late", () => {
+    const finishedAt = "2026-12-18T10:07:00.000Z";
+    const late = makeRun({ turnId: TURN_1, status: "failed", finishedAt });
+
+    const next = attentionAfterVerification(quiet, { paused: false, runs: [late] });
+
+    expect(next).toMatchObject({
+      previousTurnId: TURN_1,
+      previousCompletedAt: finishedAt,
+      previousActivityAt: finishedAt,
+    });
+    expect(next?.retainedFailedCheckId).toBeUndefined();
+  });
+
+  it.each([
+    ["still running", makeRun({ turnId: TURN_2 })],
+    ["retry pending", makeRun({ turnId: TURN_2, status: "failed", willRetry: true })],
+    ["unrelated failure", makeRun({ turnId: TurnId.make("other"), status: "failed" })],
+  ] as const)("keeps quiet filing for %s", (_, run) => {
+    expect(attentionAfterVerification(quiet, { paused: false, runs: [run] })).toBe(quiet);
   });
 
   it("counts only edits to tests from before the thread", () => {

@@ -15,6 +15,7 @@ import { preserveRightPanelSearchParamsForDraftNavigation } from "../../diffRout
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { useSidebarProjectSnapshots } from "../../hooks/useSidebarProjectSnapshots";
+import { threadRowActivityAt } from "../../lib/threadSort";
 import { cn } from "../../lib/utils";
 import {
   orderSnapshotsByProjectRefs,
@@ -115,7 +116,7 @@ function useWorkspaceRows(): readonly WorkspaceRow[] {
             key,
             title: thread.title,
             createdAt: thread.createdAt,
-            activityAt: thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt,
+            activityAt: threadRowActivityAt(thread),
             statusLabel: statusLabelOf(thread, key),
           },
         ];

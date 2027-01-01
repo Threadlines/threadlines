@@ -18,6 +18,7 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EventId,
   MessageId,
+  ScheduledTaskId,
   type OrchestrationCheckpointFile,
   ProjectId,
   ThreadId,
@@ -48,6 +49,7 @@ import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { RepositoryIdentityResolverLive } from "../../project/Layers/RepositoryIdentityResolver.ts";
+import { ScheduledRunTurnEnds } from "../Services/ScheduledRunTurnEnds.ts";
 import { CheckpointReactorLive } from "./CheckpointReactor.ts";
 import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./ProjectionPipeline.ts";
@@ -384,6 +386,7 @@ describe("CheckpointReactor", () => {
   });
 
   async function createHarness(options?: {
+    readonly flushing?: TurnId[];
     readonly hasSession?: boolean;
     readonly seedFilesystemCheckpoints?: boolean;
     readonly projectWorkspaceRoot?: string;
@@ -393,6 +396,7 @@ describe("CheckpointReactor", () => {
     readonly includeConcurrentSession?: boolean;
     readonly extraProviderSessions?: ReadonlyArray<ProviderSession>;
     readonly gitStatusRefreshCalls?: Array<string>;
+    readonly gitStatusRefreshDefect?: boolean;
     readonly conversationRollback?: "native" | "none" | "new-session";
     readonly capabilitiesFail?: boolean;
   }) {
@@ -446,6 +450,7 @@ describe("CheckpointReactor", () => {
       refreshLocalStatus: (cwd: string) =>
         Effect.sync(() => {
           options?.gitStatusRefreshCalls?.push(cwd);
+          if (options?.gitStatusRefreshDefect) throw new Error("unexpected git refresh failure");
         }).pipe(
           Effect.as({
             isRepo: true,
@@ -464,6 +469,15 @@ describe("CheckpointReactor", () => {
     });
 
     const layer = CheckpointReactorLive.pipe(
+      Layer.provide(
+        Layer.succeed(ScheduledRunTurnEnds, {
+          beforeCaptureEnd: (_, turnId) =>
+            Effect.sync(() => {
+              options?.flushing?.push(turnId);
+            }),
+          onTurnEnd: () => Effect.void,
+        }),
+      ),
       Layer.provideMerge(CheckpointRevertLive),
       Layer.provideMerge(orchestrationLayer),
       Layer.provideMerge(projectionSnapshotLayer),
@@ -1504,6 +1518,33 @@ describe("CheckpointReactor", () => {
     expect(gitStatusRefreshCalls).toEqual([harness.cwd]);
   });
 
+  it("clears the due capture when a git status refresh defect skips capture", async () => {
+    const gitStatusRefreshCalls: string[] = [];
+    const harness = await createHarness({
+      seedFilesystemCheckpoints: false,
+      gitStatusRefreshCalls,
+      gitStatusRefreshDefect: true,
+    });
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-refresh-defect");
+
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.make("evt-turn-completed-refresh-defect"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+      threadId,
+      turnId,
+      payload: { state: "completed" },
+    });
+    await vi.waitFor(() => expect(gitStatusRefreshCalls).toEqual([harness.cwd]));
+    await harness.drain();
+
+    expect(await Effect.runPromise(checkpointHandover.isFinalCaptureDue(threadId, turnId))).toBe(
+      false,
+    );
+  });
+
   it("ignores auxiliary thread turn completion while primary turn is active", async () => {
     const harness = await createHarness({ seedFilesystemCheckpoints: false });
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -1699,6 +1740,108 @@ describe("CheckpointReactor", () => {
     const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
     expect(thread?.checkpoints).toHaveLength(0);
   });
+
+  it.each(["unavailable", "changed", "empty"] as const)(
+    "waits for ingestion only on a verified empty scheduled capture (%s)",
+    async (scenario) => {
+      const flushing: TurnId[] = [];
+      const harness = await createHarness({ seedFilesystemCheckpoints: false, flushing });
+      const threadId = ThreadId.make("thread-1");
+      const turnId = asTurnId(`check-${scenario}`);
+      const messageId = MessageId.make(`scheduled-check-${scenario}`);
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const provider = ProviderDriverKind.make("codex");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make(`queue-${scenario}`),
+          threadId,
+          turnId,
+          createdAt,
+          delivery: "queue",
+          message: { messageId, role: "user", text: "Inspect", attachments: [] },
+          scheduledTaskId: ScheduledTaskId.make(`scheduled-${scenario}`),
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.send-queued",
+          commandId: CommandId.make(`send-${scenario}`),
+          threadId,
+          messageId,
+          createdAt,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`bind-${scenario}`),
+          threadId,
+          createdAt,
+          turnStartedBy: { messageId },
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+        }),
+      );
+      const dispatch = vi.spyOn(harness.engine, "dispatch");
+      harness.provider.emit({
+        type: "turn.started",
+        eventId: EventId.make(`start-${scenario}`),
+        provider,
+        threadId,
+        turnId,
+        createdAt,
+      });
+      await waitForGitRefExists(harness.cwd, checkpointPreTurnRefForThreadTurn(threadId, turnId));
+      if (scenario === "changed") {
+        fs.writeFileSync(path.join(harness.cwd, "README.md"), "edited\n", "utf8");
+      }
+      if (scenario === "unavailable") {
+        // Always start with a real baseline, then force this comparison to fail.
+        const diff = harness.liveCheckpointStore.diffCheckpoints;
+        vi.spyOn(harness.liveCheckpointStore, "diffCheckpoints").mockImplementation((input) =>
+          diff({
+            ...input,
+            fromCheckpointRef: asCheckpointRef("refs/threadlines/does-not-exist"),
+            fallbackFromToHead: false,
+          }),
+        );
+      }
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.make(`finish-${scenario}`),
+        provider,
+        threadId,
+        turnId,
+        createdAt,
+        payload: { state: "completed" },
+      });
+      await waitForEvent(harness.engine, (event) => event.type === "thread.turn-diff-completed");
+      const capture = dispatch.mock.calls
+        .map(([command]) => command)
+        .find((command) => command.type === "thread.turn.diff.complete");
+      expect(capture).toBeDefined();
+      expect(capture?.confirmedEmptyDiff === true).toBe(scenario === "empty");
+      expect(flushing).toEqual(scenario === "empty" ? [turnId] : []);
+      if (scenario === "changed") {
+        expect(capture?.files.map((file) => file.path)).toContain("README.md");
+      }
+      if (scenario === "unavailable") {
+        expect(
+          (await harness.readModel()).threads[0]?.activities.some(
+            (activity) => activity.kind === "checkpoint.capture.failed",
+          ),
+        ).toBe(true);
+      }
+    },
+  );
 
   it("appends capture failure activity when turn diff summary cannot be derived", async () => {
     const harness = await createHarness({ seedFilesystemCheckpoints: false });

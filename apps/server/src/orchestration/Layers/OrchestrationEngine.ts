@@ -7,6 +7,7 @@ import type {
   ThreadId,
 } from "@threadlines/contracts";
 import { OrchestrationCommand } from "@threadlines/contracts";
+import { hasWaitingCommandCard } from "@threadlines/shared/goalWaitPause";
 import { unansweredThreadActionRequest } from "@threadlines/shared/threadActionRequest";
 import { performance, type EventLoopUtilization } from "node:perf_hooks";
 import * as Cause from "effect/Cause";
@@ -50,6 +51,7 @@ import {
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
+import { confirmQuietFollowUp } from "../quietFollowUp.ts";
 import { cancelWatchesForEvent, claimPullRequestWatch } from "../pullRequestWatchStore.ts";
 import { isSingleUseCommandId } from "../singleUseCommandId.ts";
 import { decideOrchestrationCommand, findRetryTargetMessage } from "../decider.ts";
@@ -950,7 +952,69 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 );
               }
               for (const nextEvent of eventBases) {
-                const savedEvent = yield* eventStore.append(nextEvent);
+                let event = nextEvent;
+                // Match the inbox before the first check. The newest message
+                // by time can be trimmed or followed by one with an older clock.
+                if (
+                  nextEvent.type === "thread.message-sent" &&
+                  nextEvent.payload.scheduledAttention &&
+                  !nextCommandReadModel.threads.find((t) => t.id === nextEvent.payload.threadId)
+                    ?.scheduledAttention
+                ) {
+                  const [prior] = yield* sql<{ lastAt: string | null }>`
+                    SELECT latest_user_message_at AS lastAt FROM projection_threads
+                    WHERE thread_id = ${nextEvent.payload.threadId}
+                  `;
+                  if (
+                    prior?.lastAt &&
+                    prior.lastAt !== nextEvent.payload.scheduledAttention.previousUserMessageAt
+                  ) {
+                    const held = nextEvent.payload.scheduledAttention;
+                    event = {
+                      ...nextEvent,
+                      payload: {
+                        ...nextEvent.payload,
+                        scheduledAttention: {
+                          ...held,
+                          previousUserMessageAt: prior.lastAt,
+                          previousActivityAt:
+                            Date.parse(prior.lastAt) > Date.parse(held.previousActivityAt)
+                              ? prior.lastAt
+                              : held.previousActivityAt,
+                        },
+                      },
+                    };
+                  }
+                }
+                if (
+                  ((nextEvent.type === "thread.turn-completed" &&
+                    nextEvent.payload.state === "completed" &&
+                    command.type === "thread.turn.complete" &&
+                    !command.checkpointFallback) ||
+                    (nextEvent.type === "thread.turn-diff-completed" &&
+                      nextEvent.payload.completesTurn &&
+                      nextEvent.payload.status === "ready" &&
+                      command.type === "thread.turn.diff.complete" &&
+                      command.confirmedEmptyDiff === true &&
+                      nextEvent.payload.files.length === 0)) &&
+                  nextCommandReadModel.threads.some(
+                    (thread) =>
+                      thread.id === nextEvent.payload.threadId &&
+                      thread.scheduledAttention?.turnId === nextEvent.payload.turnId &&
+                      // Completion commands hydrate Run cards here. The shell omits them.
+                      !hasWaitingCommandCard(thread),
+                  ) &&
+                  (yield* confirmQuietFollowUp(
+                    sql,
+                    projectionSnapshotQuery,
+                    nextEvent.payload.threadId,
+                    nextEvent.payload.turnId,
+                    nextEvent.type === "thread.turn-diff-completed",
+                  ))
+                ) {
+                  event = { ...nextEvent, payload: { ...nextEvent.payload, quietFollowUp: true } };
+                }
+                const savedEvent = yield* eventStore.append(event);
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 yield* projectionPipeline.projectEvent(savedEvent);
                 const cancellation = cancelWatchesForEvent(sql, savedEvent, command);

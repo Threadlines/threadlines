@@ -8,6 +8,7 @@ import type {
   OrchestrationVerificationStanding,
   ProjectChecksTryResult,
   SidebarVerificationStatus,
+  ScheduledAttention,
   TurnId,
   VerificationCode,
   VerificationFailureCause,
@@ -123,6 +124,7 @@ export interface SidebarVerificationRunLike {
 export function sidebarVerificationStatusOf(
   state: { readonly runs: ReadonlyArray<SidebarVerificationRunLike> } | null | undefined,
   latestTurnId: string | null,
+  retainedTurnId?: string | null,
 ): SidebarVerificationStatus | null {
   if (!state || state.runs.length === 0) return null;
   if (state.runs.some((run) => run.status === "running")) {
@@ -131,11 +133,54 @@ export function sidebarVerificationStatusOf(
   const latest = state.runs.findLast((run) => run.status !== "skipped");
   if (!latest) return null;
   const appliesToLatestTurn =
-    latest.turnId === latestTurnId || (latest.trigger === "manual" && latest.turnId === null);
+    latest.turnId === latestTurnId ||
+    (retainedTurnId != null && latest.turnId === retainedTurnId) ||
+    (latest.trigger === "manual" && latest.turnId === null);
   if (!appliesToLatestTurn) return null;
   if (latest.status === "passed") return "passed";
   if (latest.status === "failed" && latest.willRetry !== true) return "failed";
   return null;
+}
+
+/** Only suppress replay of the specific failed result already visible at dispatch. */
+export function visibleFailedCheckId(
+  state: OrchestrationThreadVerificationState | null | undefined,
+  latest: string | null,
+  retained?: string | null,
+) {
+  return sidebarVerificationStatusOf(state, latest, retained) === "failed"
+    ? latestVisibleVerificationRun(state)?.runId
+    : undefined;
+}
+
+/** Keep a check quiet only while verification has no fresh failure to show. */
+export function attentionAfterVerification(
+  attention: ScheduledAttention | null | undefined,
+  state: OrchestrationThreadVerificationState | null | undefined,
+): ScheduledAttention | undefined {
+  if (!attention) return undefined;
+  const latest = latestVisibleVerificationRun(state);
+  if (latest?.runId === attention.retainedFailedCheckId) return attention;
+  if (latest && visibleFailedCheckId(state, attention.turnId, attention.previousTurnId)) {
+    // A failure on this turn or a manual check restores normal filing and sounds.
+    if (latest.turnId === null || latest.turnId !== attention.previousTurnId) return undefined;
+
+    // A check on the earlier turn can fail late. Keep that turn in the sidebar
+    // and date its unread result from the failure, even if its reply was read.
+    const failedAt = latest.finishedAt ?? latest.startedAt;
+    return {
+      ...attention,
+      retainedFailedCheckId: undefined,
+      previousCompletedAt: failedAt,
+      previousActivityAt:
+        Date.parse(failedAt) > Date.parse(attention.previousActivityAt)
+          ? failedAt
+          : attention.previousActivityAt,
+    };
+  }
+  return attention.retainedFailedCheckId
+    ? { ...attention, retainedFailedCheckId: undefined }
+    : attention;
 }
 
 export function appendVerificationRun(

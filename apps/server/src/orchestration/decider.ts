@@ -29,6 +29,7 @@ import {
   PROVIDER_SEND_TURN_MAX_SKILLS,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import { threadLastActivityAt } from "@threadlines/shared/threadFiling";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import { sharesUsageHistory } from "@threadlines/shared/usageAccountSelection";
 import {
@@ -113,6 +114,7 @@ import {
 } from "@threadlines/shared/projectScripts";
 import {
   activeVerificationRun,
+  visibleFailedCheckId,
   everyCheckPassed,
   isVerificationLive,
   pendingVerificationRetryRun,
@@ -120,7 +122,7 @@ import {
   verificationRunForRetryMessage,
 } from "@threadlines/shared/threadVerification";
 import { canStartWatchTurn } from "./pullRequestWatchGuard.ts";
-import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
+import { isAgentOrigin, isUserWrittenMessage } from "@threadlines/shared/roomAgentRequests";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { nextEventIdSync } from "../eventIds.ts";
@@ -1569,10 +1571,10 @@ function decideFollowUpSubmit(
       command.participantId !== undefined
         ? command.participantId
         : sessionSlotParticipantId(targetThread.session);
-    // Threadlines telling an agent it may read chats is a yes to that and no
-    // more: what the user stopped or paused stays so until they write.
+    // Neither a scheduled check nor permission to read chats means the
+    // person wrote again. Both leave the family's Stop hold in place.
     const lifted = (base: () => ReturnType<typeof withEventBase>) =>
-      isChatReadAnswerMessage(command.message.messageId)
+      command.scheduledTaskId !== undefined || isChatReadAnswerMessage(command.message.messageId)
         ? []
         : [
             ...resetAgentRequestsForUser(targetThread, base, command.createdAt),
@@ -1754,6 +1756,21 @@ function decideOutsideFollowUpQueue(
       },
     };
   });
+}
+
+/** Cancel only checks already waiting at Stop so their slots are free and a restart cannot send them. */
+function cancelScheduledChecksOnStop(
+  thread: OrchestrationThread,
+  base: () => Omit<OrchestrationEvent, "sequence" | "type" | "payload">,
+  createdAt: string,
+): ReadonlyArray<PlannedOrchestrationEvent> {
+  return (thread.queuedFollowUps ?? [])
+    .filter((entry) => entry.scheduledTaskId !== undefined)
+    .map((entry): PlannedOrchestrationEvent => ({
+      ...base(),
+      type: "thread.follow-up-unqueued",
+      payload: { threadId: thread.id, messageId: entry.messageId, reason: "cancelled", createdAt },
+    }));
 }
 
 /**
@@ -5369,6 +5386,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         (participant?.pendingUsageSwitch === lastModel.instanceId
           ? participant.modelSelection
           : lastModel);
+      const previous = targetThread.scheduledAttention;
+      const latestUserMessageAt =
+        drained?.scheduledTaskId !== undefined
+          ? (targetThread.messages.findLast(isUserWrittenMessage)?.createdAt ?? null)
+          : null;
       const userMessageEvent: Omit<OrchestrationEvent, "sequence"> = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -5380,6 +5402,43 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           messageId: command.message.messageId,
+          // If a restart lost the preceding end, send the check visibly.
+          ...(drained?.scheduledTaskId !== undefined && targetThread.latestTurn?.state !== "running"
+            ? {
+                scheduledAttention: {
+                  messageId: command.message.messageId,
+                  turnId: null,
+                  quiet: false,
+                  previousTurnId: previous
+                    ? previous.previousTurnId
+                    : (targetThread.latestTurn?.turnId ?? null),
+                  previousCompletedAt: previous
+                    ? previous.previousCompletedAt
+                    : (targetThread.latestTurn?.completedAt ?? null),
+                  previousStartedAt: previous
+                    ? previous.previousStartedAt
+                    : (targetThread.latestTurn?.startedAt ??
+                      targetThread.latestTurn?.requestedAt ??
+                      null),
+                  previousUserMessageAt: previous
+                    ? previous.previousUserMessageAt
+                    : latestUserMessageAt,
+                  previousActivityAt:
+                    previous?.previousActivityAt ??
+                    threadLastActivityAt({ ...targetThread, latestUserMessageAt }),
+                  retainedFailedCheckId: visibleFailedCheckId(
+                    targetThread.verification,
+                    targetThread.latestTurn?.turnId ?? null,
+                    previous?.previousTurnId,
+                  ),
+                  previousFailedAt: previous
+                    ? previous.previousFailedAt
+                    : targetThread.session?.status === "error"
+                      ? targetThread.session.updatedAt
+                      : null,
+                },
+              }
+            : {}),
           role: "user",
           text: command.message.text,
           attachments: command.message.attachments,
@@ -7216,6 +7275,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       );
       const ownEvents: ReadonlyArray<PlannedOrchestrationEvent> = [
         interruptEvent,
+        ...cancelScheduledChecksOnStop(thread, base, command.createdAt),
         ...chainStop,
         ...waitEnd,
         ...expirePeerMessages(
@@ -7636,7 +7696,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ...holdCommandOutputOnStop(thread, base, command.createdAt),
         ...verificationCancelEvents(thread, base, command.createdAt),
         ...(command.cause !== "cleanup"
-          ? endCheckBacksOnStop(thread, base, command.createdAt)
+          ? [
+              ...cancelScheduledChecksOnStop(thread, base, command.createdAt),
+              ...endCheckBacksOnStop(thread, base, command.createdAt),
+            ]
           : []),
         // Stop is the user's say: a goal paused for a wait stays as Stop
         // leaves it, never resumed when the waits Stop ends are over.

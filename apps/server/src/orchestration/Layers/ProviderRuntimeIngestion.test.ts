@@ -30,6 +30,7 @@ import {
   MessageId,
   ProjectId,
   ProviderItemId,
+  ScheduledTaskId,
   type ServerSettings,
   SideTurnId,
   ThreadId,
@@ -3138,6 +3139,59 @@ describe("ProviderRuntimeIngestion", () => {
       expect(endings).toEqual([[oldTurn, turnState]]);
     },
   );
+
+  it("keeps a provider-only diff visible for a scheduled check without git", async () => {
+    const harness = await createHarness({ git: false });
+    const threadId = asThreadId("thread-1");
+    const turnId = asTurnId("check");
+    const messageId = MessageId.make("scheduled-prompt");
+    const createdAt = "2026-01-01T00:01:00.000Z";
+    const provider = ProviderDriverKind.make("codex");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("queue"),
+        threadId,
+        turnId,
+        message: { messageId, role: "user", text: "Check", attachments: [] },
+        delivery: "queue",
+        scheduledTaskId: ScheduledTaskId.make("task"),
+        createdAt,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("drain"),
+        threadId,
+        messageId,
+        createdAt,
+      }),
+    );
+    const common = { threadId, turnId, createdAt, provider };
+    harness.emit({ ...common, type: "turn.started", eventId: asEventId("start") });
+    await harness.drain();
+
+    harness.emit({
+      ...common,
+      type: "turn.diff.updated",
+      eventId: asEventId("diff"),
+      payload: {
+        unifiedDiff:
+          "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -0,0 +1 @@\n+hello\n",
+      },
+    });
+    await harness.drain();
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.checkpoints).toEqual([]);
+    expect(thread?.activities).toContainEqual(
+      expect.objectContaining({
+        turnId,
+        payload: expect.objectContaining({ itemType: "file_change" }),
+      }),
+    );
+  });
 
   it("ends the turns of a checkout without git, each the way it ended", async () => {
     // No checkpoint ends these turns (a general chat's scratch folder, a

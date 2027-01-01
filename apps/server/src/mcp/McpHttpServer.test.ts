@@ -186,6 +186,7 @@ describe("McpSessionRegistry", () => {
         "pr_watch",
         "thread_search",
         "thread_read",
+        "scheduled_run_finish",
       ],
     );
     const side = await Effect.runPromise(
@@ -1014,15 +1015,12 @@ describe("MCP endpoints", () => {
             [...ROOM_TOOL_NAMES].toSorted(),
           );
           expect("tools" in result.scheduledRunRoom ? result.scheduledRunRoom.tools : []).toEqual(
-            [
-              ...ROOM_TOOL_NAMES.filter(
-                (name) =>
-                  name !== "thread_request_action" &&
-                  name !== "thread_archived" &&
-                  name !== "pr_watch",
-              ),
-              "scheduled_run_finish",
-            ].toSorted(),
+            ROOM_TOOL_NAMES.filter(
+              (name) =>
+                name !== "thread_request_action" &&
+                name !== "thread_archived" &&
+                name !== "pr_watch",
+            ).toSorted(),
           );
           expect("tools" in result.reviewerRoom ? result.reviewerRoom.tools : []).toEqual([
             "room_diff",
@@ -1034,6 +1032,7 @@ describe("MCP endpoints", () => {
             "pr_watch",
             "project_note_read",
             "project_note_write",
+            "scheduled_run_finish",
             "secret_request",
             "settings_change",
             "setup_status",
@@ -1766,6 +1765,7 @@ describe("MCP endpoints", () => {
             helpAll.structuredContent.tools as Array<{ name: string }>
           ).map((item) => item.name);
           expect(listedDeferredNames).toContain("schedule_create");
+          expect(listedDeferredNames).toContain("scheduled_run_finish");
           expect(listedDeferredNames).toContain("settings_change");
           expect(listedDeferredNames).toContain("ask_choice");
           expect(listedDeferredNames).toContain("thread_request_action");

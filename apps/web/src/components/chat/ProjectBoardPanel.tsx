@@ -15,6 +15,7 @@ import { useOpenThreadPullRequest } from "../../hooks/useOpenThreadPullRequest";
 import { useThreadMenu } from "../../hooks/useThreadMenu";
 import { useTouchHoldMenu } from "../../hooks/useTouchHoldMenu";
 import { projectLeadRef } from "../../leadChat";
+import { threadRowActivityAt } from "../../lib/threadSort";
 import { cn } from "../../lib/utils";
 import { selectProjectByRef, useStore } from "../../store";
 import {
@@ -78,7 +79,7 @@ function useProjectBoard(environmentId: EnvironmentId, projectId: ProjectId) {
           statusLabel: entry.status?.label ?? null,
           isDone: entry.isDone,
           doneAt: entry.doneAt,
-          activityAt: thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt,
+          activityAt: threadRowActivityAt(thread),
           pullRequests: pullRequests.map((pullRequest) => {
             // Review and checks live on the open listing's row, not the thread's reading.
             const listed =
@@ -377,10 +378,7 @@ const BoardRow = memo(function BoardRow({
           <span className="shrink-0 font-mono text-[11px] leading-none text-muted-foreground tabular-nums">
             {row.pullRequestWord}
             {" · "}
-            <RelativeTimeLabel
-              at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
-              compact
-            />
+            <RelativeTimeLabel at={row.thread.activityAt} compact />
           </span>
         ) : (
           <ThreadStatusText

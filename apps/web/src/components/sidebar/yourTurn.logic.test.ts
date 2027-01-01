@@ -1,8 +1,13 @@
-import { EnvironmentId, ProjectId, ThreadId, TurnId } from "@threadlines/contracts";
+import { EnvironmentId, MessageId, ProjectId, ThreadId, TurnId } from "@threadlines/contracts";
 import { describe, expect, it } from "vitest";
 
 import type { SidebarThreadSummary } from "../../types";
-import { COMPLETED_PILL, type InboxLiveRow, type ThreadStatusPill } from "../Sidebar.logic";
+import {
+  COMPLETED_PILL,
+  type InboxLiveRow,
+  resolveThreadStatusPill,
+  type ThreadStatusPill,
+} from "../Sidebar.logic";
 import {
   arrangeByTurn,
   dropLostIdleRows,
@@ -293,6 +298,18 @@ describe("partTurnsByGroup", () => {
 describe("the thread open in the chat", () => {
   const finished = entry("open", COMPLETED_PILL, { endedAt: at(4) });
   const read = entry("open", null, { endedAt: at(4) });
+  const watched = nextOpenTurn(NO_OPEN_TURN, "open", entry("open", pill("Working")));
+  const check = {
+    messageId: MessageId.make("message-check"),
+    turnId: TurnId.make("turn-open"),
+    previousTurnId: null,
+    previousStartedAt: null,
+    previousUserMessageAt: null,
+    previousCompletedAt: null,
+    previousActivityAt: at(0),
+    previousFailedAt: null,
+    quiet: false,
+  };
 
   it("stays in Your turn once read, until another thread is opened", () => {
     const opened = nextOpenTurn(NO_OPEN_TURN, "open", finished);
@@ -308,18 +325,130 @@ describe("the thread open in the chat", () => {
     ).toEqual(["yours open"]);
     const left = nextOpenTurn(reading, "other", entry("other", null));
     expect(drawn(arrange([row(read)], { open: left }))).toEqual(["idle open"]);
+    expect(drawn(arrange([row(comesBack)], { open: left }))).toEqual(["working open"]);
+  });
+
+  it("does not move a watched thread to Your turn for a quiet check", () => {
+    const quiet = entry("open", null, {
+      thread: { scheduledAttention: { ...check, quiet: true } },
+    });
+
+    expect(nextOpenTurn(watched, "open", quiet).held).toBeNull();
+  });
+
+  const checkBacks = [
+    {
+      id: "wake",
+      participantId: null,
+      scheduledFor: at(10),
+      exact: true,
+      recurring: false,
+      durable: false,
+    },
+  ];
+  it.each([
+    { kind: "visible result", prior: watched, result: {}, turn: "yours" },
+    { kind: "newly opened check", prior: NO_OPEN_TURN, result: {}, turn: "yours" },
+    { kind: "result with a check-back", prior: watched, result: { checkBacks }, turn: "yours" },
+    {
+      kind: "quiet check",
+      prior: watched,
+      result: { scheduledAttention: { ...check, quiet: true } },
+      turn: "idle",
+    },
+  ])("puts a $kind in $turn after a visit during capture", ({ prior, result, turn }) => {
+    // The session is ready at minute 4, but capture delivers that completion after the visit.
+    const session = {
+      status: "ready",
+      orchestrationStatus: "ready",
+      provider: null,
+      createdAt: at(0),
+      updatedAt: at(4),
+    } as const;
+    const lastVisitedAt = at(5);
+    const visited = (thread: SidebarThreadSummary): TurnEntry => ({
+      ...read,
+      thread,
+      lastVisitedAt,
+      status: resolveThreadStatusPill({ thread, lastVisitedAt }),
+    });
+    const capturing = visited({
+      ...read.thread,
+      session,
+      scheduledAttention: check,
+      latestTurn: { ...read.thread.latestTurn!, state: "running", completedAt: null },
+    });
+    const pending = nextOpenTurn(prior, "open", capturing);
+    const ended = visited({ ...read.thread, session, ...result });
+
+    const open = nextOpenTurn(pending, "open", ended);
+
+    expect(arrange([row(ended)], { open })[0]?.turn).toBe(turn);
+  });
+
+  const scheduledAttention = {
+    ...check,
+    turnId: TurnId.make("turn-check"),
+    previousTurnId: read.thread.latestTurn!.turnId,
+    previousStartedAt: at(0),
+    previousCompletedAt: at(4),
+    previousActivityAt: at(4),
+  };
+  const retained = { ...scheduledAttention, quiet: true };
+  it.each([
+    { kind: "quiet", checkBacks: [], retained, visit: at(5), since: at(4) },
+    { kind: "quiet with a check-back", checkBacks, retained, visit: at(9), since: at(4) },
+    {
+      kind: "visible with a check-back",
+      checkBacks,
+      retained: undefined,
+      visit: at(9),
+      since: at(8),
+    },
+  ])("holds the result from $since when the check is $kind", (result) => {
+    const opened = nextOpenTurn(NO_OPEN_TURN, "open", finished);
+    const reading = nextOpenTurn(opened, "open", read);
+    const running = {
+      turnId: scheduledAttention.turnId,
+      state: "running" as const,
+      requestedAt: at(6),
+      startedAt: at(6),
+      completedAt: null,
+      assistantMessageId: null,
+    };
+    const checking = entry("open", pill("Working"), {
+      thread: { scheduledAttention, latestTurn: running },
+      entry: { lastVisitedAt: at(5) },
+    });
+    const ended = entry("open", null, {
+      endedAt: at(8),
+      thread: {
+        checkBacks: result.checkBacks,
+        scheduledAttention: result.retained,
+        latestTurn: { ...running, state: "completed", completedAt: at(8) },
+      },
+      entry: { lastVisitedAt: result.visit },
+    });
+    const watching = nextOpenTurn(reading, "open", checking);
+    const settled = { ...ended, status: resolveThreadStatusPill(ended) };
+
+    const open = nextOpenTurn(watching, "open", settled);
+
+    expect(arrange([row(settled)], { open })[0]).toMatchObject({
+      turn: "yours",
+      reason: { status: COMPLETED_PILL, since: result.since },
+    });
   });
 
   it("becomes the user's turn when it finishes while they watch, not when they stop it", () => {
-    const watching = nextOpenTurn(NO_OPEN_TURN, "open", entry("open", pill("Working")));
-    expect(drawn(arrange([row(read)], { open: nextOpenTurn(watching, "open", read) }))).toEqual([
+    expect(drawn(arrange([row(read)], { open: nextOpenTurn(watched, "open", read) }))).toEqual([
       "yours open",
     ]);
     const stopped = entry("open", null, {
       thread: { latestTurn: { ...read.thread.latestTurn!, state: "interrupted" } },
     });
     expect(
-      drawn(arrange([row(stopped)], { open: nextOpenTurn(watching, "open", stopped) })),
+      drawn(arrange([row(stopped)], { open: nextOpenTurn(watched, "open", stopped) })),
     ).toEqual(["idle open"]);
   });
 

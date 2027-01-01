@@ -33,9 +33,16 @@ import * as Effect from "effect/Effect";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 
 import type { OutsideToolLimit } from "./outsideToolLimit.ts";
-import { type RoomSideKind, type RoomToolName, roomToolsFor } from "./roomToolAccess.ts";
+import {
+  type RoomSideKind,
+  type RoomToolName,
+  SCHEDULED_RUN_TOOL_NAME,
+  roomToolsFor,
+} from "./roomToolAccess.ts";
 
 export interface McpInvocationScope {
+  /** The original new-chat grant, independent of visibility of the finish tool. */
+  readonly scheduledRun?: true;
   /** The real thread, whatever runtime of it called. */
   readonly threadId: ThreadId;
   /** The runtime's provider session key (main, added agent, or side). */
@@ -99,7 +106,7 @@ export interface McpCredentialRequest {
    * the narrowest.
    */
   readonly sideKind?: RoomSideKind | undefined;
-  /** A scheduled run's thread: its main runtime also gets `scheduled_run_finish`. */
+  /** A new scheduled chat: its original runtime can finish without a follow-up dispatch. */
   readonly scheduledRun?: boolean | undefined;
   /** Its main runtime gets only the app guide (roomToolsFor). */
   readonly guideOnly?: boolean | undefined;
@@ -144,6 +151,10 @@ export interface McpSessionRegistryShape {
   readonly isLive: (sessionKey: ThreadId, generation: number) => Effect.Effect<boolean>;
   /** Opaque runtime ID for session-scoped delivery. Withhold it during overlapping restarts. */
   readonly soleAgentId: (sessionKey: ThreadId) => Effect.Effect<string | undefined>;
+  /** Identity only, for a scheduled follow-up whose finish call can be attributed to one runtime. */
+  readonly soleFollowUpRuntime: (
+    sessionKey: ThreadId,
+  ) => Effect.Effect<Pick<McpInvocationScope, "agentId" | "generation"> | undefined>;
   /** Subscribe to session revocations so desktop grants can be revoked immediately. */
   readonly onRevoke: (listener: (sessionKey: ThreadId, generation: number) => void) => () => void;
   /**
@@ -198,6 +209,12 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
   >();
   let nextGeneration = 1;
 
+  /** Count all live credentials before testing eligibility so a restart never picks a winner. */
+  const soleCredential = (sessionKey: ThreadId) => {
+    const live = [...byToken.values()].filter(({ scope }) => scope.sessionKey === sessionKey);
+    return live.length === 1 ? live[0] : undefined;
+  };
+
   return {
     credentialFor: (request) =>
       Effect.sync(() => {
@@ -221,6 +238,9 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
             sessionKey: request.sessionKey,
             participantId: target.participantId,
             generation,
+            ...(request.scheduledRun === true && !lockedDown
+              ? { scheduledRun: true as const }
+              : {}),
             ...(side !== undefined ? { side } : {}),
             agentId: `agent-${randomBytes(12).toString("base64url")}`,
             browser: request.browser && !lockedDown,
@@ -297,10 +317,16 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
         }
         return false;
       }),
-    soleAgentId: (sessionKey) =>
+    soleAgentId: (sessionKey) => Effect.sync(() => soleCredential(sessionKey)?.scope.agentId),
+    soleFollowUpRuntime: (sessionKey) =>
       Effect.sync(() => {
-        const live = [...byToken.values()].filter(({ scope }) => scope.sessionKey === sessionKey);
-        return live.length === 1 ? live[0]!.scope.agentId : undefined;
+        const entry = soleCredential(sessionKey);
+        if (!entry || entry.lockedDown) return;
+        const { scope } = entry;
+        // A folder credential can be called by another session in the same directory.
+        if (scope.toolDirectory !== undefined || !scope.roomTools.has(SCHEDULED_RUN_TOOL_NAME))
+          return;
+        return { agentId: scope.agentId, generation: scope.generation };
       }),
     onRevoke: (listener) => {
       revokeListeners.add(listener);

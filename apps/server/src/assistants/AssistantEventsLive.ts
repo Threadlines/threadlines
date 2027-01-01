@@ -26,7 +26,7 @@ import {
   OutsideAgentConnectionRepository,
   OutsideAgentConnectionRepositoryLive,
 } from "../outsideAgents/OutsideAgentConnectionRepository.ts";
-import { type AlertSubject, makeAlertChecks } from "../pushAlerts/alertChecks.ts";
+import { type AlertSubject, alertTurnId, makeAlertChecks } from "../pushAlerts/alertChecks.ts";
 import { scheduleRequestAlertId } from "../pushAlerts/pushAlertRules.ts";
 import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
 import {
@@ -338,7 +338,7 @@ const make = Effect.gen(function* () {
       return yield* use(yield* position);
     }).pipe(onOff.withPermits(1));
 
-  /** Whether a plan the record holds as needing the user still does: open, on the thread's latest turn. */
+  /** A pending plan keeps its alert while a scheduled check holds the prior result. */
   const planStands = (threadId: ThreadId, planId: string) =>
     projections.getThreadDetailById(threadId).pipe(
       Effect.map((found) => {
@@ -349,7 +349,7 @@ const make = Effect.gen(function* () {
           plan !== undefined &&
           plan.implementedAt === null &&
           plan.dismissedAt === null &&
-          thread.latestTurn?.turnId === plan.turnId
+          alertTurnId(thread) === plan.turnId
         );
       }),
       Effect.orElseSucceed(() => "unknown" as const),

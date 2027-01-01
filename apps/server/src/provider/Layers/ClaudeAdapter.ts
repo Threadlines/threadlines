@@ -12150,7 +12150,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           "TaskUpdate",
           "TaskList",
           MARK_LONG_RUNNING_TOOL_ID,
-          // A scheduled run's thread also has scheduled_run_finish.
+          // The server checks the turn's grant when the agent calls scheduled_run_finish.
           ...(roomServer !== undefined
             ? roomToolsFor(undefined, {
                 scheduledRun: input.scheduledRunTools === true,

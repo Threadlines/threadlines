@@ -179,7 +179,7 @@ const jsonEncoder = new TextEncoder();
  * A `tools/list` answer cut down to the tools the credential may call. An
  * endpoint's toolkit is one for every caller, so without this every caller
  * would see every tool: on the room endpoint a side runtime's forbidden ones
- * and a scheduled run's own `scheduled_run_finish`, on `/mcp/connect` a
+ * including `scheduled_run_finish`, on `/mcp/connect` a
  * See-only connection's start tools. Each handler still refuses a caller it
  * doesn't serve. Anything that isn't a JSON body with a tool list passes as is.
  */

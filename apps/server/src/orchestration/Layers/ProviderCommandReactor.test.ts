@@ -38,6 +38,7 @@ import { pastedTextsIn } from "@threadlines/shared/pastedText";
 import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import {
   ApprovalRequestId,
+  CheckpointRef,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EventId,
@@ -116,10 +117,12 @@ import {
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 import {
+  scheduledMissingEndId,
   ScheduledTasks,
   type ScheduledTasksShape,
   type ScheduledWarmUpHint,
 } from "../../scheduled/ScheduledTasks.ts";
+import { ScheduledTaskRepositoryLive } from "../../scheduled/ScheduledTaskRepository.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../peerMessageDecisions.ts";
 import { CheckpointInvariantError } from "../../checkpointing/Errors.ts";
@@ -271,6 +274,8 @@ describe("ProviderCommandReactor", () => {
     readonly beforeContinue?: (engine: OrchestrationEngineShape) => Effect.Effect<void, Error>;
     /** Only the delayed restart continuation uses this clock. */
     readonly restartClock?: Clock.Clock;
+    /** Moves a pending capture's deadline without delaying the suite. */
+    readonly queueClock?: Clock.Clock;
     readonly serverSettings?: Parameters<typeof ServerSettingsService.layerTest>[0];
     /** The cached usage snapshot can change while session startup is waiting. */
     readonly getProviders?: () => readonly ServerProvider[];
@@ -766,8 +771,10 @@ describe("ProviderCommandReactor", () => {
       ),
       // No checkpoint reactor here to report captures done: hand over at once.
       Layer.provideMerge(
-        Layer.merge(
+        Layer.mergeAll(
           Layer.succeed(HandoverCaptureWait, Duration.zero),
+          input?.queueClock ? Layer.succeed(Clock.Clock, input.queueClock) : Layer.empty,
+          input?.queueClock ? ScheduledTaskRepositoryLive : Layer.empty,
           input?.snapshotWaitLimits !== undefined
             ? Layer.succeed(SnapshotWaitLimits, input.snapshotWaitLimits)
             : Layer.empty,
@@ -15682,6 +15689,7 @@ describe("ProviderCommandReactor", () => {
       const at = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
       const idle = ThreadId.make("thread-run-queued-idle");
       const stopped = ThreadId.make("thread-run-queued-stopped");
+      const stoppedDuringCapture = ThreadId.make("stopped-during-capture");
       // The turn it waited for never got a name.
       const refused = ThreadId.make("thread-run-queued-refused");
       // The server stopped before it wrote that the turn completed.
@@ -15699,7 +15707,7 @@ describe("ProviderCommandReactor", () => {
               defaultModelSelection: null,
               createdAt: at(0),
             });
-            for (const threadId of [idle, stopped, refused, ended]) {
+            for (const threadId of [idle, stopped, refused, ended, stoppedDuringCapture]) {
               const session = (
                 name: string,
                 second: number,
@@ -15738,7 +15746,7 @@ describe("ProviderCommandReactor", () => {
                 worktreePath: null,
                 createdAt: at(0),
               });
-              if (threadId === stopped || threadId === ended) {
+              if (threadId === stopped || threadId === ended || threadId === stoppedDuringCapture) {
                 yield* session("running", 1, {
                   status: "running",
                   activeTurnId: asTurnId("turn-stopped"),
@@ -15762,7 +15770,16 @@ describe("ProviderCommandReactor", () => {
                 createdAt: at(2),
               });
               if (threadId === stopped) yield* session("stopped", 3, {});
-              if (threadId === ended) yield* session("ended", 3, { status: "ready" });
+              if (threadId === ended || threadId === stoppedDuringCapture)
+                yield* session("ended", 3, { status: "ready" });
+              if (threadId === stoppedDuringCapture) {
+                yield* engine.dispatch({
+                  type: "thread.turn.interrupt",
+                  commandId: CommandId.make("stop-during-capture"),
+                  threadId,
+                  createdAt: at(4),
+                });
+              }
               if (threadId === refused) {
                 yield* session("refused", 3, { status: "ready", lastError: "Not signed in." });
               }
@@ -15776,11 +15793,37 @@ describe("ProviderCommandReactor", () => {
       );
       expect(sent.map(({ threadId }) => threadId).toSorted()).toEqual([ended, idle].toSorted());
       for (const { input } of sent) expect(input).toContain("Check the crons.");
+      // Stop took the waiting check back. Only the new slot may run.
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("after-restart"),
+          threadId: stoppedDuringCapture,
+          turnId: asTurnId("scheduled-run:after-restart"),
+          message: {
+            messageId: asMessageId("scheduled-after-restart"),
+            role: "user",
+            text: "Another check",
+            attachments: [],
+          },
+          delivery: "queue",
+          scheduledTaskId: ScheduledTaskId.make("another-task"),
+          createdAt: at(5),
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 3);
+      await harness.drain();
+      expect(harness.sendTurn.mock.calls.slice(2).map(([request]) => request)).toMatchObject([
+        { threadId: stoppedDuringCapture, messageId: "scheduled-after-restart" },
+      ]);
       const { threads } = await harness.readModel();
       for (const threadId of [stopped, refused]) {
         const waiting = threads.find((entry) => entry.id === threadId);
         expect(waiting?.queuedFollowUps).toMatchObject([{ messageId: `run-${threadId}` }]);
       }
+      expect(
+        threads.find((entry) => entry.id === stoppedDuringCapture)?.queuedFollowUps ?? [],
+      ).toEqual([]);
     },
   );
 
@@ -16356,8 +16399,9 @@ describe("ProviderCommandReactor", () => {
 
     const setSession = (
       harness: Awaited<ReturnType<typeof createHarness>>,
-      status: "running" | "ready" | "interrupted",
+      status: "running" | "ready" | "interrupted" | "stopped",
       at: string,
+      runningTurnId = turnId,
     ) =>
       Effect.runPromise(
         harness.engine.dispatch({
@@ -16370,7 +16414,7 @@ describe("ProviderCommandReactor", () => {
             providerName: "codex",
             providerInstanceId: ProviderInstanceId.make("codex"),
             runtimeMode: "approval-required",
-            activeTurnId: status === "running" ? turnId : null,
+            activeTurnId: status === "running" ? runningTurnId : null,
             pendingBackgroundTaskCount: 0,
             lastError: null,
             updatedAt: at,
@@ -16768,6 +16812,553 @@ describe("ProviderCommandReactor", () => {
       await waitFor(async () => (await readThread(harness))?.queuedFollowUps?.length === 1);
       expect(await Effect.runPromise(request.suggestionReady!)).toBe(false);
     });
+
+    const queueScheduledCheck = (
+      harness: Awaited<ReturnType<typeof createHarness>>,
+      messageId: MessageId,
+      text = "Check again",
+    ) =>
+      Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make(`check-next-${messageId}`),
+          threadId,
+          turnId,
+          message: { messageId, role: "user", text, attachments: [] },
+          delivery: "queue",
+          scheduledTaskId: ScheduledTaskId.make("scheduled"),
+          createdAt: "2026-01-01T00:00:02.000Z",
+        }),
+      );
+
+    it("surfaces an unsuccessful scheduled start instead of restoring the old result", async () => {
+      const harness = await createHarness();
+      harness.sendTurn.mockImplementationOnce(() =>
+        Effect.die(
+          new ProviderAdapterRequestError({
+            provider: "codex",
+            method: "thread.turn.start",
+            detail: "scheduled start failed",
+          }),
+        ),
+      );
+      await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
+      await queueScheduledCheck(harness, asMessageId("failed-check"));
+      await harness.drain();
+      await setSession(harness, "ready", "2026-01-01T00:00:03.000Z");
+      const createdAt = "2026-01-01T00:00:04.000Z";
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.complete",
+          commandId: CommandId.make("prior-complete"),
+          threadId,
+          turnId,
+          state: "completed",
+          completedAt: createdAt,
+          createdAt,
+        }),
+      );
+      await waitFor(async () => (await projectedSession(harness))?.lastError != null);
+      expect((await projectedSession(harness))?.status).toBe("error");
+      expect((await readThread(harness))?.scheduledAttention).toBeUndefined();
+    });
+
+    it("shows an interrupted check when Stop cancels its pending launch", async () => {
+      const harness = await createHarness();
+      const finished = Effect.runSync(Deferred.make<void>());
+      harness.earlyStartsInFlight.set(threadId, {
+        instanceId: ProviderInstanceId.make("codex"),
+        finished,
+      });
+      try {
+        await queueScheduledCheck(harness, asMessageId("cancel-launch"));
+        await waitFor(() => harness.earlyAdoptsWaiting.has(threadId));
+
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.interrupt",
+            commandId: CommandId.make("stop-check-launch"),
+            threadId,
+            createdAt: "2026-01-01T00:00:03.000Z",
+          }),
+        );
+        await waitFor(async () => (await projectedSession(harness))?.lastError != null);
+
+        expect((await projectedSession(harness))?.status).toBe("interrupted");
+        expect((await readThread(harness))?.scheduledAttention).toBeUndefined();
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+      } finally {
+        harness.earlyStartsInFlight.delete(threadId);
+        Effect.runSync(Deferred.succeed(finished, undefined));
+      }
+    });
+
+    it("keeps a scheduled slash command first even with a live finish tool", async () => {
+      const harness = await createHarness();
+      const credential = await Effect.runPromise(
+        mcpSessionRegistry.credentialFor({ sessionKey: threadId, room: true, browser: false }),
+      );
+      try {
+        await queueScheduledCheck(harness, asMessageId("slash"), "/report");
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+
+        const sent = harness.sendTurn.mock.calls[0]?.[0];
+        expect(sent).toMatchObject({ input: "/report" });
+        expect(sent).not.toHaveProperty("deviceNote");
+        expect((await readThread(harness))?.scheduledAttention?.messageId).toBe("slash");
+      } finally {
+        await Effect.runPromise(mcpSessionRegistry.revoke(threadId, credential.generation));
+      }
+    });
+
+    const pendingCheckWithoutTurnEnd = async (
+      priorCheck = false,
+      beforeThreadRead?: () => Effect.Effect<void>,
+      ordinaryTurnId = turnId,
+    ) => {
+      const scope = await Effect.runPromise(Scope.make());
+      onTestFinished(() => Effect.runPromise(Scope.close(scope, Exit.void)));
+      const clock = await Effect.runPromise(TestClock.make().pipe(Scope.provide(scope)));
+      await Effect.runPromise(clock.setTime(Date.parse("2026-01-01T00:00:03.000Z")));
+      const harness = await createHarness({
+        queueClock: clock,
+        ...(beforeThreadRead ? { beforeThreadRead } : {}),
+      });
+      const messageId = asMessageId("queued-while-running");
+      if (priorCheck) {
+        const at = "2026-01-01T00:00:01.000Z";
+        await Effect.runPromise(harness.sql`
+          INSERT INTO scheduled_runs
+            (task_id, slot_utc, run_trigger, status, thread_id, message_id, created_at, updated_at)
+          VALUES ('first-task', ${at}, 'schedule', 'started', ${threadId}, 'first-check', ${at}, ${at})
+        `);
+        harness.sendTurn.mockImplementationOnce(() => Effect.succeed({ threadId, turnId }));
+        await queueScheduledCheck(harness, asMessageId("first-check"));
+        await waitFor(
+          async () => (await readThread(harness))?.scheduledAttention?.turnId === turnId,
+        );
+        harness.sendTurn.mockClear();
+      } else {
+        await setSession(harness, "running", "2026-01-01T00:00:01.000Z", ordinaryTurnId);
+      }
+      await queueScheduledCheck(harness, messageId);
+      await submit(harness, {
+        messageId: asMessageId("person"),
+        text: "Review",
+        delivery: "queue",
+      });
+      await harness.drain();
+      // A fresh idle signal can set the session ready without a turn end.
+      await setSession(harness, "ready", "2026-01-01T00:00:03.000Z");
+      await harness.drain();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      const expire = async () => {
+        await Effect.runPromise(clock.adjust("2 minutes"));
+        await harness.drain();
+      };
+      return { harness, messageId, expire };
+    };
+
+    it("releases a scheduled check visibly if the preceding turn end was lost", async () => {
+      const { harness, messageId, expire } = await pendingCheckWithoutTurnEnd();
+
+      await expire();
+
+      expect(harness.sendTurn.mock.calls.map(([request]) => request)).toMatchObject([
+        { messageId },
+      ]);
+      expect((await readThread(harness))?.scheduledAttention).toBeUndefined();
+    });
+
+    it.each(["diff", "fallback"] as const)(
+      "waits for final capture after the idle provider exits before sending a check (%s)",
+      async (capture) => {
+        const { harness, messageId, expire } = await pendingCheckWithoutTurnEnd();
+        const exitedAt = "2026-01-01T00:00:04.000Z";
+        await setSession(harness, "stopped", exitedAt);
+        await harness.drain();
+        await expire();
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+
+        const at = "2026-01-01T00:02:04.000Z";
+        const base = {
+          commandId: CommandId.make("late-final-capture"),
+          threadId,
+          turnId,
+          createdAt: at,
+          completedAt: at,
+        };
+        await Effect.runPromise(
+          harness.engine.dispatch(
+            capture === "diff"
+              ? {
+                  ...base,
+                  type: "thread.turn.diff.complete",
+                  status: "ready",
+                  checkpointRef: CheckpointRef.make("refs/threadlines/checkpoints/example/turn/1"),
+                  checkpointTurnCount: 1,
+                  completesTurn: true,
+                  files: [],
+                }
+              : {
+                  ...base,
+                  type: "thread.turn.complete",
+                  checkpointFallback: true,
+                  state: "completed",
+                },
+          ),
+        );
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+
+        expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({ messageId });
+        expect((await readThread(harness))?.scheduledAttention?.previousCompletedAt).toBe(
+          capture === "diff" ? at : exitedAt,
+        );
+      },
+    );
+
+    it("keeps the queue held when a fallback end arrives after a session Stop", async () => {
+      const { harness, expire } = await pendingCheckWithoutTurnEnd();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("stop-before-capture"),
+          threadId,
+          createdAt: "2026-01-01T00:00:04.000Z",
+        }),
+      );
+      await harness.drain();
+      const at = "2026-01-01T00:00:05.000Z";
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.complete",
+          checkpointFallback: true,
+          commandId: CommandId.make("late-fallback-after-stop"),
+          threadId,
+          turnId,
+          createdAt: at,
+          completedAt: at,
+          state: "completed",
+        }),
+      );
+      await harness.drain();
+      await expire();
+      await expire();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await readThread(harness))?.queuedFollowUps?.map((q) => q.messageId)).toEqual([
+        "person",
+      ]);
+    });
+
+    it("rechecks a lost end after exit and task deletion until the provider is gone", async () => {
+      const { harness, messageId, expire } = await pendingCheckWithoutTurnEnd(true);
+      await setSession(harness, "stopped", "2026-01-01T00:00:04.000Z");
+      await harness.drain();
+      await expire();
+      await Effect.runPromise(harness.sql`DELETE FROM scheduled_runs WHERE task_id = 'first-task'`);
+      await expire();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      harness.runtimeSessions.length = 0;
+      await expire();
+
+      expect(harness.sendTurn.mock.calls.map(([request]) => request)).toMatchObject([
+        { messageId },
+      ]);
+      expect((await readThread(harness))?.scheduledAttention).toMatchObject({
+        previousTurnId: turnId,
+        previousCompletedAt: "2026-01-01T00:00:04.000Z",
+      });
+    });
+
+    it("releases the next check visibly when the task with the missing end is deleted", async () => {
+      const { harness, messageId, expire } = await pendingCheckWithoutTurnEnd(true);
+      await expire();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+
+      // Deleting a task removes its runs, including the one due to settle this turn.
+      await Effect.runPromise(harness.sql`DELETE FROM scheduled_runs WHERE task_id = 'first-task'`);
+      await expire();
+
+      expect(harness.sendTurn.mock.calls.map(([request]) => request)).toMatchObject([
+        { messageId },
+      ]);
+      expect((await readThread(harness))?.scheduledAttention).toBeUndefined();
+    });
+
+    // Without a finish receipt the scheduler settles the run at provider completion.
+    const finishedCheckWithoutTurnEnd = async () => {
+      const pending = await pendingCheckWithoutTurnEnd(true);
+      await Effect.runPromise(pending.harness.sql`
+        UPDATE scheduled_runs SET status = 'finished', turn_id = ${turnId}
+        WHERE task_id = 'first-task'
+      `);
+      return pending;
+    };
+
+    it("releases the next check visibly when a finished run lost its final capture", async () => {
+      const { harness, messageId, expire } = await finishedCheckWithoutTurnEnd();
+
+      await expire();
+      await expire();
+
+      expect(harness.sendTurn.mock.calls.map(([request]) => request)).toMatchObject([
+        { messageId },
+      ]);
+      expect((await readThread(harness))?.scheduledAttention).toBeUndefined();
+    });
+
+    // The handover remembers finished turns across tests. Give each capture its own ID.
+    const ordinaryTurn = asTurnId("ordinary-before-check");
+    it.each([
+      { prior: "a finished run", id: turnId, setup: finishedCheckWithoutTurnEnd },
+      {
+        prior: "an ordinary turn",
+        id: ordinaryTurn,
+        setup: () => pendingCheckWithoutTurnEnd(false, undefined, ordinaryTurn),
+      },
+    ])(
+      "waits for $prior's slow final capture before releasing the queue",
+      async ({ id, setup }) => {
+        const { harness, messageId, expire } = await setup();
+        await Effect.runPromise(checkpointHandover.finalCaptureDue(threadId, id));
+        try {
+          await expire();
+          expect(harness.sendTurn).not.toHaveBeenCalled();
+        } finally {
+          await Effect.runPromise(checkpointHandover.finalCaptureFinished(threadId, id));
+        }
+
+        await expire();
+
+        expect(harness.sendTurn.mock.calls.map(([request]) => request)).toMatchObject([
+          { messageId },
+        ]);
+        expect((await readThread(harness))?.scheduledAttention).toBeUndefined();
+      },
+    );
+
+    it("takes back checks at Stop without sending the person's held message", async () => {
+      const { harness, expire } = await pendingCheckWithoutTurnEnd();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("stop-before-timeout"),
+          threadId,
+          createdAt: "2026-01-01T00:00:04.000Z",
+        }),
+      );
+      await harness.drain();
+      // Another schedule firing is not the person releasing the stopped queue.
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("second-check"),
+          threadId,
+          turnId: asTurnId("scheduled-run:second"),
+          message: {
+            messageId: asMessageId("other-check"),
+            role: "user",
+            text: "Look",
+            attachments: [],
+          },
+          delivery: "queue",
+          scheduledTaskId: ScheduledTaskId.make("second-task"),
+          createdAt: "2026-01-01T00:00:05.000Z",
+        }),
+      );
+      await harness.drain();
+
+      await expire();
+
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await readThread(harness))?.queuedFollowUps?.map((q) => q.messageId)).toEqual([
+        "person",
+      ]);
+    });
+
+    it("keeps the missing-end event when the scheduler settles during a timeout read", async () => {
+      let beforeRead = (): Effect.Effect<void> => Effect.void;
+      const { harness, messageId, expire } = await pendingCheckWithoutTurnEnd(true, () =>
+        beforeRead(),
+      );
+      const at = "2026-01-01T00:02:03.000Z";
+      let reads = 0;
+      // The first read still sees a running turn. On refresh after the run
+      // lookup its end is projected, but the reactor hasn't handled the event.
+      beforeRead = () =>
+        ++reads === 2
+          ? harness.engine
+              .dispatch({
+                type: "thread.turn.complete",
+                commandId: scheduledMissingEndId(threadId, turnId),
+                checkpointFallback: true,
+                state: "error",
+                threadId,
+                turnId,
+                completedAt: at,
+                createdAt: at,
+              })
+              .pipe(Effect.asVoid, Effect.orDie)
+          : Effect.void;
+      await Effect.runPromise(
+        harness.sql`UPDATE scheduled_runs SET status = 'failed' WHERE message_id = 'first-check'`,
+      );
+      await expire();
+      expect(harness.sendTurn.mock.calls.map(([request]) => request)).toMatchObject([
+        { messageId },
+      ]);
+    });
+
+    it.each([
+      { timerFirst: true, expected: "queued-while-running" },
+      { timerFirst: false, expected: "person" },
+    ])(
+      "releases the current queue head when the scheduler closes a lost check (timer first: $timerFirst)",
+      async ({ timerFirst, expected }) => {
+        const { harness, messageId, expire } = await pendingCheckWithoutTurnEnd(true);
+        const at = "2026-01-01T00:02:03.000Z";
+        if (timerFirst) {
+          await expire();
+        } else {
+          await Effect.runPromise(
+            harness.engine.dispatch({
+              type: "thread.follow-up.unqueue",
+              commandId: CommandId.make("remove-second-check"),
+              threadId,
+              messageId,
+              createdAt: at,
+            }),
+          );
+        }
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: scheduledMissingEndId(threadId, turnId),
+            checkpointFallback: true,
+            state: "error",
+            threadId,
+            turnId,
+            completedAt: at,
+            createdAt: at,
+          }),
+        );
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+        if (!timerFirst) await expire();
+
+        expect(harness.sendTurn.mock.calls.map(([request]) => request)).toMatchObject([
+          { messageId: expected },
+        ]);
+      },
+    );
+
+    it.each([null, "ready", "missing"] as const)(
+      "waits for the previous result before dispatching a scheduled check (capture %s)",
+      async (capture) => {
+        const harness = await createHarness();
+        const messageId = asMessageId("scheduled-check");
+        const createdAt = "2026-01-01T00:00:04.000Z";
+        await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
+        await queueScheduledCheck(harness, messageId);
+        await harness.drain();
+        await setSession(harness, "ready", "2026-01-01T00:00:03.000Z");
+        await harness.drain();
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        const credential = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({ sessionKey: threadId, room: true, browser: false }),
+        );
+        try {
+          const base = {
+            threadId,
+            turnId,
+            createdAt,
+            completedAt: createdAt,
+            commandId: CommandId.make("prior-complete"),
+          };
+          await Effect.runPromise(
+            harness.engine.dispatch(
+              capture
+                ? {
+                    ...base,
+                    type: "thread.turn.diff.complete",
+                    status: capture,
+                    checkpointRef: CheckpointRef.make(
+                      "refs/threadlines/checkpoints/example/turn/1",
+                    ),
+                    checkpointTurnCount: 1,
+                    completesTurn: true,
+                    files: [],
+                  }
+                : { ...base, type: "thread.turn.complete", state: "completed" },
+            ),
+          );
+          await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+          expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+            messageId,
+            deviceNote: expect.stringContaining("include dispatch:"),
+          });
+          expect((await readThread(harness))?.scheduledAttention).toMatchObject({
+            messageId,
+            previousTurnId: turnId,
+            previousCompletedAt: createdAt,
+          });
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(threadId, credential.generation));
+        }
+      },
+    );
+
+    it.each([
+      { state: "completed", sent: [{ messageId: "ordinary" }], queued: [] },
+      { state: "interrupted", sent: [], queued: ["ordinary"] },
+      { state: "error", sent: [], queued: ["ordinary"] },
+    ] as const)(
+      "rechecks the queue after removing a scheduled check during capture ($state)",
+      async ({ state, sent, queued }) => {
+        const harness = await createHarness();
+        const scheduled = asMessageId("scheduled-check");
+        await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
+        await queueScheduledCheck(harness, scheduled);
+        await submit(harness, {
+          messageId: asMessageId("ordinary"),
+          text: "Review the changes",
+          delivery: "queue",
+        });
+        await harness.drain();
+        await setSession(harness, "ready", "2026-01-01T00:00:03.000Z");
+        await harness.drain();
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.follow-up.unqueue",
+            commandId: CommandId.make("remove-check"),
+            threadId,
+            messageId: scheduled,
+            createdAt: "2026-01-01T00:00:04.000Z",
+          }),
+        );
+        await harness.drain();
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("prior-complete"),
+            threadId,
+            turnId,
+            state,
+            completedAt: "2026-01-01T00:00:05.000Z",
+            createdAt: "2026-01-01T00:00:05.000Z",
+          }),
+        );
+        await harness.drain();
+
+        expect(harness.sendTurn.mock.calls.map(([request]) => request)).toMatchObject(sent);
+        const remaining = (await readThread(harness))?.queuedFollowUps ?? [];
+        expect(remaining.map((entry) => entry.messageId)).toEqual(queued);
+      },
+    );
 
     it("sends a queued message as the next turn once the running turn completes", async () => {
       const harness = await createHarness();

@@ -105,6 +105,10 @@ export const ScheduledRunFinish = Schema.Struct({
   nothingToReport: Schema.Boolean,
   summary: Schema.NullOr(Schema.String),
   turnId: TurnId,
+  /** Present only for a follow-up whose runtime and dispatch both matched. */
+  followUpMessageId: Schema.optionalKey(MessageId),
+  providerCompleted: Schema.optionalKey(Schema.Boolean),
+  quietConfirmed: Schema.optionalKey(Schema.Boolean),
   problems: Schema.optionalKey(Schema.Array(ScheduledRunProblem)),
 });
 export type ScheduledRunFinish = typeof ScheduledRunFinish.Type;
@@ -513,7 +517,15 @@ export interface ScheduledTaskRepositoryShape {
    * Atomically records a working run's `scheduled_run_finish` payload, merging
    * any problems already recorded for the same `turnId` inside a transaction.
    */
+  readonly completeFollowUp: (
+    threadId: ThreadId,
+    messageId: MessageId,
+    turnId: TurnId,
+  ) => Effect.Effect<void, ScheduledTaskRepositoryError>;
   readonly recordRunFinish: (input: {
+    readonly messageId: MessageId;
+    readonly threadId: ThreadId;
+    readonly participantId: ThreadParticipantId | null;
     readonly taskId: ScheduledTaskId;
     readonly slotUtc: string;
     readonly turnId: TurnId;
@@ -1100,11 +1112,47 @@ const make = Effect.gen(function* () {
       return rows.length > 0;
     }).pipe(wrap("updateRun"));
 
+  // Only ingestion can acknowledge a fully drained provider turn. A capture
+  // arriving before this point stays visible, as does a failed or stopped turn.
+  const completeFollowUp: ScheduledTaskRepositoryShape["completeFollowUp"] = (
+    threadId,
+    messageId,
+    turnId,
+  ) =>
+    sql`UPDATE scheduled_runs SET finish_json = json_set(finish_json, '$.providerCompleted', json('true'))
+        WHERE thread_id = ${threadId} AND message_id = ${messageId}
+          AND status IN ('launching', 'queued', 'started')
+          AND json_extract(finish_json, '$.followUpMessageId') = message_id
+          AND json_extract(finish_json, '$.turnId') = ${turnId}`.pipe(
+      Effect.asVoid,
+      wrap("completeFollowUp"),
+    );
+
   const recordRunFinish: ScheduledTaskRepositoryShape["recordRunFinish"] = (input) =>
     Effect.gen(function* () {
       const current = yield* getRunRow(input.taskId, input.slotUtc);
       if (Option.isNone(current) || !isWorkingRun(current.value)) {
         return "already_ended" as const;
+      }
+      const run = current.value;
+      if (
+        run.threadId !== input.threadId ||
+        run.messageId !== input.messageId ||
+        (run.finish !== null && run.finish.turnId !== input.turnId) ||
+        run.finish?.providerCompleted
+      )
+        return "already_ended" as const;
+      const continued = run.launch?.target.kind === "thread";
+      if (continued) {
+        // Scope and turn are checked again under the same lock as the write.
+        const active = yield* sql`
+          SELECT 1 FROM projection_turns t JOIN projection_thread_sessions s USING (thread_id)
+          WHERE t.thread_id = ${input.threadId} AND t.turn_id = ${input.turnId}
+            AND t.pending_message_id = ${input.messageId} AND t.state = 'running'
+            AND s.active_turn_id = t.turn_id AND s.participant_id IS ${input.participantId}
+            AND s.status = 'running' AND s.stop_requested_turn_id IS NULL
+        `;
+        if (active.length !== 1) return "already_ended" as const;
       }
       const existingProblems =
         current.value.finish !== null && current.value.finish.turnId === input.turnId
@@ -1112,6 +1160,7 @@ const make = Effect.gen(function* () {
           : undefined;
       const mergedProblems = mergeScheduledRunProblems(existingProblems, input.problems);
       const nextFinish: ScheduledRunFinish = {
+        ...(continued ? { followUpMessageId: input.messageId } : {}),
         nothingToReport: input.nothingToReport,
         summary: input.summary,
         turnId: input.turnId,
@@ -1120,7 +1169,7 @@ const make = Effect.gen(function* () {
       const updated = yield* sql<{ readonly taskId: string }>`
         UPDATE scheduled_runs
         SET finish_json = ${encodeFinish(nextFinish)}, updated_at = ${input.now}
-        WHERE task_id = ${input.taskId}
+        WHERE thread_id = ${input.threadId} AND message_id = ${input.messageId} AND task_id = ${input.taskId}
           AND slot_utc = ${input.slotUtc}
           AND status IN ('launching', 'queued', 'started')
         RETURNING task_id AS "taskId"
@@ -1229,6 +1278,7 @@ const make = Effect.gen(function* () {
     listRunsByThread,
     updateRun,
     recordRunFinish,
+    completeFollowUp,
   });
 });
 

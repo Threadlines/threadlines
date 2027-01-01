@@ -558,6 +558,18 @@ const make = Effect.gen(function* () {
       });
       if (verdict.type !== "send") return verdict;
       if (viewer === "computer" && verdict.kind !== "needs_you") return DROP;
+      // A read can reach the projection before its cancellation reaches the alert queue.
+      const prior = verdict.thread.scheduledAttention;
+      const priorAt =
+        verdict.kind === "finished" ? prior?.previousCompletedAt : prior?.previousFailedAt;
+      if (
+        verdict.kind !== "needs_you" &&
+        prior?.previousTurnId === alert.subjectId &&
+        verdict.thread.lastSeenAt != null &&
+        Date.parse(verdict.thread.lastSeenAt) >= Date.parse(priorAt ?? alert.occurredAt)
+      ) {
+        return DROP;
+      }
       return (yield* snapshots.isProjectPhoneAlertsMuted(verdict.thread.projectId))
         ? DROP
         : verdict;

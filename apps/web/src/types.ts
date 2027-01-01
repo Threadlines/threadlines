@@ -48,6 +48,7 @@ import type {
   ProjectScript as ContractProjectScript,
   ThreadId,
   ThreadScheduledRun,
+  ScheduledAttention,
   ThreadWorktreeOrigin,
   SideTurnId,
   ThreadParticipantId,
@@ -326,6 +327,7 @@ export interface Thread {
   handedBackTurnId?: TurnId | null;
   /** Started by a scheduled task's run: "Scheduled · <task>" on its inbox row. */
   scheduledRun?: ThreadScheduledRun | null;
+  scheduledAttention?: ScheduledAttention | undefined;
   /** Its worktree is another thread's (ThreadWorktreeOrigin): a guest there, not its owner. */
   worktreeOrigin?: ThreadWorktreeOrigin | null;
   /** See ThreadShell.outsideOrigin. */
@@ -462,6 +464,7 @@ export interface ThreadShell {
   handedBackTurnId?: TurnId | null;
   /** Started by a scheduled task's run: "Scheduled · <task>" on its inbox row. */
   scheduledRun?: ThreadScheduledRun | null;
+  scheduledAttention?: ScheduledAttention | undefined;
   /** Its worktree is another thread's (ThreadWorktreeOrigin): a guest there, not its owner. */
   worktreeOrigin?: ThreadWorktreeOrigin | null;
   /**
@@ -617,6 +620,7 @@ export interface SidebarThreadSummary {
   childOrder?: ReadonlyArray<ThreadId>;
   /** See ThreadShell.scheduledRun. */
   scheduledRun?: ThreadScheduledRun | null;
+  scheduledAttention?: ScheduledAttention | undefined;
   /** Its worktree is another thread's (ThreadWorktreeOrigin): a guest there, not its owner. */
   worktreeOrigin?: ThreadWorktreeOrigin | null;
   /** See ThreadShell.outsideOrigin. */
@@ -654,6 +658,7 @@ export interface SidebarThreadSummary {
   localChildStarts?: ReadonlyArray<LocalChildStart>;
   /** Messages queued behind the running turn; a child with any is not finished. */
   queuedFollowUpCount?: number;
+  hasQueuedUserFollowUp?: boolean;
   /** See ThreadShell.move and .pendingMove: only how far it got, for the row's status word. Absent: none. */
   moveStatus?: ThreadMoveStatus;
   /** See Thread.checkBacks. */

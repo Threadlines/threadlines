@@ -223,8 +223,10 @@ export function roomInstructionsFor(
   if (listed.has(PROJECT_NOTE_READ_TOOL_NAME) || listed.has(PROJECT_NOTE_WRITE_TOOL_NAME)) {
     groups.push("project notes");
   }
-  if (SCHEDULE_TOOL_NAMES.some((tool) => listed.has(tool)) || listed.has(SCHEDULED_RUN_TOOL_NAME)) {
+  if (SCHEDULE_TOOL_NAMES.some((tool) => listed.has(tool))) {
     groups.push("scheduled tasks");
+  } else if (listed.has(SCHEDULED_RUN_TOOL_NAME)) {
+    groups.push("scheduled run completion");
   }
   if (listed.has("thread_search")) groups.push("finding and reading the user's other chats");
   if (listed.has("thread_start")) groups.push("child threads");

@@ -894,6 +894,21 @@ export const ThreadScheduledRun = Schema.Struct({
 });
 export type ThreadScheduledRun = typeof ThreadScheduledRun.Type;
 
+/** Attention facts retained while a continued task runs or has finished quietly. */
+export const ScheduledAttention = Schema.Struct({
+  messageId: MessageId,
+  turnId: Schema.NullOr(TurnId),
+  previousTurnId: Schema.NullOr(TurnId),
+  previousCompletedAt: Schema.NullOr(Schema.String),
+  previousStartedAt: Schema.NullOr(Schema.String),
+  previousUserMessageAt: Schema.NullOr(Schema.String),
+  previousActivityAt: Schema.String,
+  previousFailedAt: Schema.NullOr(Schema.String),
+  retainedFailedCheckId: Schema.optional(Schema.String),
+  quiet: Schema.Boolean,
+});
+export type ScheduledAttention = typeof ScheduledAttention.Type;
+
 /**
  * Where a thread's worktree came from, when Threadlines did not make it for
  * that thread. The thread works there without owning it: its first turn
@@ -3895,6 +3910,7 @@ export const OrchestrationThread = Schema.Struct({
   adoptedFromLink: Schema.optional(Schema.NullOr(ThreadAdoptedFromLink)),
   /** See OrchestrationThreadShell.scheduledRun. */
   scheduledRun: Schema.optional(Schema.NullOr(ThreadScheduledRun)),
+  scheduledAttention: Schema.optional(ScheduledAttention),
   /** See OrchestrationThreadShell.worktreeOrigin. */
   worktreeOrigin: Schema.optional(Schema.NullOr(ThreadWorktreeOrigin)),
   /** See OrchestrationThreadShell.outsideOrigin. */
@@ -4220,6 +4236,7 @@ export const OrchestrationThreadShell = Schema.Struct({
    * <task>". Absent or null: not a run thread.
    */
   scheduledRun: Schema.optional(Schema.NullOr(ThreadScheduledRun)),
+  scheduledAttention: Schema.optional(ScheduledAttention),
   /**
    * Its worktree is another thread's (ThreadWorktreeOrigin): it works there
    * without owning it. Absent or null: its own, or the project folder.
@@ -6261,6 +6278,8 @@ const ThreadCommandRunDeliverOutputCommand = Schema.Struct({
 });
 
 const ThreadTurnDiffCompleteCommand = Schema.Struct({
+  /** An empty fallback or an incomplete summary cannot certify a clean checkpoint. */
+  confirmedEmptyDiff: Schema.optional(Schema.Literal(true)),
   type: Schema.Literal("thread.turn.diff.complete"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -6292,6 +6311,8 @@ const ThreadTurnDiffCompleteCommand = Schema.Struct({
  * so this ends the turn instead.
  */
 const ThreadTurnCompleteCommand = Schema.Struct({
+  /** A fallback end after a missing capture cannot establish quiet completion. */
+  checkpointFallback: Schema.optional(Schema.Literal(true)),
   type: Schema.Literal("thread.turn.complete"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -8292,6 +8313,7 @@ export const ThreadInteractionModeSetPayload = Schema.Struct({
 });
 
 export const ThreadMessageSentPayload = Schema.Struct({
+  scheduledAttention: Schema.optional(ScheduledAttention),
   threadId: ThreadId,
   messageId: MessageId,
   role: OrchestrationMessageRole,
@@ -8909,6 +8931,7 @@ export const ThreadVerificationPauseSetPayload = Schema.Struct({
 });
 
 export const ThreadTurnDiffCompletedPayload = Schema.Struct({
+  quietFollowUp: Schema.optional(Schema.Literal(true)),
   threadId: ThreadId,
   turnId: TurnId,
   checkpointTurnCount: NonNegativeInt,
@@ -8931,6 +8954,7 @@ export const ThreadOutsideWorkClearedPayload = Schema.Struct({
 
 /** See ThreadTurnCompleteCommand. Only ever settles the turn it names while it runs. */
 export const ThreadTurnCompletedPayload = Schema.Struct({
+  quietFollowUp: Schema.optional(Schema.Literal(true)),
   threadId: ThreadId,
   turnId: TurnId,
   state: OrchestrationTurnEndState,

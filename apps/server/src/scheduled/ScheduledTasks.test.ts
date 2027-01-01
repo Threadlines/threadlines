@@ -4,7 +4,11 @@ import * as path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CheckpointRef,
+  ChildRequestBatchId,
+  ChildRequestId,
   CommandId,
+  CommandRequestId,
   EnvironmentId,
   EventId,
   MessageId,
@@ -23,9 +27,11 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
-import type { McpInvocationScope } from "../mcp/McpSessionRegistry.ts";
+import { mcpSessionRegistry, type McpInvocationScope } from "../mcp/McpSessionRegistry.ts";
+import { scheduledDispatches } from "../mcp/scheduledDispatch.ts";
 import { roomToolsFor } from "../mcp/roomToolAccess.ts";
 import { makeScheduleToolHandlers } from "../mcp/scheduleToolHandlers.ts";
+import { checkpointHandover } from "../orchestration/checkpointHandover.ts";
 import { scheduledRunMessageId, scheduledRunThreadId } from "./scheduledRunIds.ts";
 import type { ScheduledWarmUpHint } from "./ScheduledTasks.ts";
 import {
@@ -748,7 +754,15 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
           : undefined,
         opener.id,
       );
-      // The tool's word is taken only from a thread a run started for itself.
+      // Only an ordinary execution can finish quietly. Restore it before the provider starts.
+      yield* computer.engine.dispatch({
+        type: "thread.interaction-mode.set",
+        commandId: CommandId.make("user-restores-default"),
+        threadId: target,
+        interactionMode: "default",
+        createdAt: "2026-10-20T08:05:42.000Z",
+      });
+      // Even a real scheduled message cannot finish before it owns the turn.
       const turnId = TurnId.make("follow-turn");
       assert.equal(
         yield* service.recordFinish({
@@ -759,17 +773,759 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
         }),
         "not_this_turn",
       );
-      yield* service.onTurnEnd({
-        threadId: target,
-        turnId,
-        outcome: "completed",
-        error: undefined,
-        pendingMessageId: messageId,
+      assert.equal(started.scheduledAttention?.messageId, messageId);
+      yield* computer.turnRuns(target, turnId);
+      const scope = yield* mcpSessionRegistry.credentialFor({
+        sessionKey: target,
+        browser: false,
+        room: true,
       });
-      assert.equal((yield* computer.runs(follow.id))[0]?.status, "finished");
+      try {
+        const caller = (yield* mcpSessionRegistry.resolve(scope.token))!;
+        const tools = makeScheduleToolHandlers({
+          scheduledTasks: service,
+          readThread: (id) => computer.thread(id).pipe(Effect.orDie),
+          threadsMode: Effect.succeed("auto"),
+          providers: Effect.succeed([PROVIDER]),
+          userDefaultModel: Effect.succeed(null),
+          localTimeZone: "Europe/Madrid",
+        });
+        const old = (yield* scheduledDispatches.prepare(target, MessageId.make("previous")))!;
+        old.bind(openerTurn);
+        const sent = (yield* scheduledDispatches.prepare(target, messageId))!;
+        const finish = (dispatch?: string) =>
+          tools.scheduled_run_finish(caller, { dispatch, nothing_to_report: true });
+        assert.equal((yield* finish(sent.receipt)).outcome, "not_this_turn");
+        sent.bind(turnId);
+        assert.equal((yield* finish()).outcome, "not_this_turn");
+        assert.equal((yield* finish(old.receipt)).outcome, "not_this_turn");
+        assert.equal(
+          yield* service.recordFinish({
+            threadId: target,
+            turnId,
+            dispatchMessageId: messageId,
+            participantId: AGENT_B,
+            nothingToReport: true,
+            summary: null,
+          }),
+          "not_this_turn",
+        );
+        assert.equal((yield* finish(sent.receipt)).outcome, "recorded");
+        assert.equal((yield* computer.runs(follow.id))[0]?.finish?.followUpMessageId, messageId);
+        yield* service.onTurnEnd({
+          threadId: target,
+          turnId,
+          outcome: "completed",
+          error: undefined,
+          pendingMessageId: messageId,
+        });
+        assert.notEqual((yield* computer.runs(follow.id))[0]?.status, "nothing_to_report");
+        yield* computer.turnCompletes(target, turnId);
+        yield* service.tick;
+        assert.equal((yield* computer.runs(follow.id))[0]?.status, "nothing_to_report");
+        const after = (yield* computer.thread(target))!;
+        assert.equal(after.scheduledAttention?.quiet, true);
+        assert.equal(after.scheduledAttention?.previousTurnId, openerTurn);
+        assert.equal(after.lastSeenAt, started.lastSeenAt);
+        assert.equal((yield* finish(sent.receipt)).outcome, "already_ended");
+      } finally {
+        yield* mcpSessionRegistry.revoke(target, scope.generation);
+      }
       assert.notEqual((yield* computer.thread(target))?.doneOverride?.state, "done");
     }),
   );
+
+  for (const scenario of [
+    "checkpoint",
+    "capture error",
+    "write error",
+    "show page",
+    "checkout edits",
+    "file change without git",
+    "command without git",
+    "command with empty checkpoint",
+    "MCP write without git",
+    "MCP unknown without git",
+    "Claude finish without git",
+    "Codex finish without git",
+    "compact finish without git",
+    "OpenCode finish with progress without git",
+    "unmatched MCP progress without git",
+    "unclassified ACP operation without git",
+    "unidentified dynamic call without git",
+    "unrecognized OpenCode server without git",
+    "Pi script without git",
+    "OpenCode read without git",
+    "OpenCode glob without git",
+    "OpenCode tool_search without git",
+    "Pi glob without git",
+    "Pi tool_search without git",
+    "unknown provider read without git",
+    "Claude discovery without git",
+    "Muse read without git",
+    "generated image without git",
+    "unknown image tool without git",
+    "image read without git",
+    "ACP read without git",
+    "generic ACP finish without git",
+    "compact mutation without git",
+    "subagent without git",
+    "subagent with empty checkpoint",
+    "open Run card",
+    "child approval",
+    "awaiting child",
+    "earlier child",
+    "dismissed Run card",
+    "unavailable diff",
+    "trimmed history",
+    "older clock",
+    "earlier Run card",
+    "capture first",
+    "missing flush",
+    "provider failure",
+    "lost scheduled end",
+    "lost end before user turn",
+    "slow final capture",
+    "unconfirmed slow final capture",
+    "acknowledged without capture",
+    "acknowledged but capture never queued",
+    "stopped after acknowledgment",
+    "run again",
+    "checkpoint subscriber",
+    "fallback",
+    "late answer",
+    "left running",
+    "blocking input",
+    "planning",
+    "problems",
+    "no acknowledgment",
+    "stopped",
+    "new message",
+  ] as const) {
+    it.effect(`continued task final visibility in an ordinary thread: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer;
+        yield* setClock(AT);
+        const service = yield* computer.boot();
+        const threadId = ThreadId.make("ordinary");
+        yield* computer.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-ordinary"),
+          threadId,
+          projectId: PROJECT,
+          title: "Review",
+          modelSelection: { instanceId: CODEX, model: "gpt-6-astra" },
+          runtimeMode: "auto",
+          interactionMode: scenario === "planning" ? "plan" : "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: AT,
+        });
+        const requestId = CommandRequestId.make("run-card");
+        const openCard = (turnId: TurnId) =>
+          computer.engine.dispatch({
+            type: "thread.command-request.create",
+            commandId: CommandId.make("ask-to-run"),
+            threadId,
+            request: {
+              requestId,
+              turnId,
+              participantId: null,
+              command: "pwd",
+              reason: "Check the folder",
+              dialect: "posix",
+            },
+            createdAt: AT,
+          });
+        const startChild = (callerTurnId: TurnId, mode: "ask" | "auto") =>
+          computer.engine.dispatch({
+            type: "thread.child.start",
+            commandId: CommandId.make("start-child"),
+            threadId,
+            batchId: ChildRequestBatchId.make("batch"),
+            from: { participantId: null },
+            callerTurnId,
+            mode,
+            children: [
+              {
+                requestId: ChildRequestId.make("review"),
+                childThreadId: ThreadId.make("reviewer"),
+                childMessageId: MessageId.make("review-prompt"),
+                launch: {
+                  title: "Review",
+                  prompt: "Check the result.",
+                  modelSelection: { instanceId: CODEX, model: "gpt-6-astra" },
+                  runtimeMode: "auto",
+                  interactionMode: "default",
+                  reportBack: true,
+                  runSetup: false,
+                  workspace: { kind: "project_folder" },
+                },
+              },
+            ],
+            createdAt: AT,
+          });
+        if (
+          scenario === "older clock" ||
+          scenario === "earlier Run card" ||
+          scenario === "earlier child"
+        ) {
+          // The inbox uses the newest timestamp even if a later send had an older clock.
+          for (const minute of scenario === "older clock" ? ["03", "01"] : ["03"]) {
+            const prior = TurnId.make(`prior-${minute}`);
+            yield* computer.engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make(`start-${minute}`),
+              threadId,
+              message: {
+                messageId: MessageId.make(`message-${minute}`),
+                role: "user",
+                text: "Check the folder",
+                attachments: [],
+              },
+              runtimeMode: "auto",
+              interactionMode: "default",
+              createdAt: `2026-10-19T09:${minute}:00.000Z`,
+            });
+            yield* computer.turnRuns(threadId, prior);
+            if (scenario === "earlier Run card") yield* openCard(prior);
+            if (scenario === "earlier child") yield* startChild(prior, "auto");
+            yield* computer.turnCompletes(threadId, prior);
+          }
+        }
+        const task = yield* service.create(
+          draft({ target: { kind: "thread", threadId }, cadence: { kind: "manual" } }),
+        );
+        const run = yield* service.runNow({ id: task.id });
+        const messageId = scheduledRunMessageId(task.id, run.slotUtc);
+        yield* eventually(
+          computer
+            .thread(threadId)
+            .pipe(
+              Effect.map(
+                (t) => t?.queuedFollowUps?.some((q) => q.messageId === messageId) === true,
+              ),
+            ),
+          "queued",
+        );
+        if (scenario === "trimmed history") {
+          yield* computer.sql`UPDATE projection_threads SET latest_user_message_at = '2026-10-19T09:00:00.000Z' WHERE thread_id = ${threadId}`;
+        }
+        yield* computer.engine.dispatch({
+          type: "thread.follow-up.send-queued",
+          commandId: CommandId.make("drain"),
+          threadId,
+          messageId,
+          createdAt: AT,
+        });
+        const slowCapture =
+          scenario === "slow final capture" || scenario === "unconfirmed slow final capture";
+        const turnId = TurnId.make(
+          slowCapture || scenario === "acknowledged but capture never queued"
+            ? scenario
+            : "ordinary-check",
+        );
+        // Ingestion may provisionally announce a provider turn before sendTurn returns.
+        yield* computer.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("early"),
+          threadId,
+          turnStartedBy: { provider: true },
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: CODEX,
+            runtimeMode: "auto",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: AT,
+          },
+          createdAt: AT,
+        });
+        yield* computer.turnRuns(threadId, turnId);
+        if (scenario === "acknowledged but capture never queued") {
+          // Acceptance registers the turn before any final capture is scheduled.
+          yield* Effect.acquireRelease(checkpointHandover.turnStarted(threadId, turnId), () =>
+            checkpointHandover.finalCaptureFinished(threadId, turnId),
+          );
+        }
+        const input = {
+          threadId,
+          turnId,
+          dispatchMessageId: messageId,
+          participantId: null,
+          nothingToReport: true,
+          summary: null,
+        };
+        if (scenario === "child approval" || scenario === "awaiting child") {
+          yield* startChild(turnId, scenario === "child approval" ? "ask" : "auto");
+        }
+        if (
+          scenario === "child approval" ||
+          scenario === "awaiting child" ||
+          scenario === "earlier child"
+        ) {
+          assert.equal(
+            (yield* computer.thread(threadId))?.childRequests.open[0]?.status,
+            scenario === "child approval" ? "awaiting_user" : "starting",
+          );
+        }
+        if (scenario === "problems") {
+          yield* service.recordFinish({
+            ...input,
+            problems: [{ kind: "tool_failure", detail: "Cannot check" }],
+          });
+        }
+        const receipt = yield* service.recordFinish(input);
+        assert.equal(receipt, scenario === "problems" ? "recorded_with_problems" : "recorded");
+        if (scenario === "left running") {
+          yield* computer.sql`UPDATE projection_thread_sessions SET left_running_tasks = '[{"kind":"command","description":"Start the dev server"}]' WHERE thread_id = ${threadId}`;
+        }
+        if (scenario === "blocking input") {
+          yield* computer.sql`UPDATE projection_threads SET blocking_user_input_count = 1 WHERE thread_id = ${threadId}`;
+        }
+        if (scenario === "open Run card" || scenario === "dismissed Run card") {
+          yield* openCard(turnId);
+          if (scenario === "dismissed Run card") {
+            yield* computer.engine.dispatch({
+              type: "thread.command-request.dismiss",
+              commandId: CommandId.make("skip"),
+              threadId,
+              requestId,
+              dismissed: true,
+              createdAt: AT,
+            });
+          }
+        }
+        // A delegated shell command can leave only the parent tool activity.
+        const mcp = new Map<string, unknown>([
+          ["MCP write without git", { toolName: "mcp__files__write_file" }],
+          ["MCP unknown without git", {}],
+          [
+            "OpenCode finish with progress without git",
+            {
+              toolName: "threadlines_r_a1b2_scheduled_run_finish",
+              server: "threadlines_room",
+              tool: "scheduled_run_finish",
+            },
+          ],
+          [
+            "Claude finish without git",
+            { toolName: "mcp__threadlines_room__scheduled_run_finish" },
+          ],
+          [
+            "Codex finish without git",
+            { item: { server: "threadlines_room", tool: "scheduled_run_finish" } },
+          ],
+          [
+            "compact finish without git",
+            {
+              server: "threadlines_room",
+              tool: "tool_call",
+              arguments: { tool: "scheduled_run_finish" },
+            },
+          ],
+          [
+            "compact mutation without git",
+            {
+              server: "threadlines_room",
+              tool: "tool_call",
+              arguments: { tool: "schedule_create" },
+            },
+          ],
+        ]).get(scenario);
+        const image = new Map<string, unknown>([
+          [
+            "generated image without git",
+            { item: { type: "imageGeneration", savedPath: "art.png" } },
+          ],
+          ["unknown image tool without git", { input: { filePath: "art.png" } }],
+          ["image read without git", { item: { type: "imageView", path: "art.png" } }],
+        ]).get(scenario);
+        // A name recognized by one adapter can be an unknown operation in another.
+        const named = new Map<string, [provider: string, toolName: string]>([
+          ["unrecognized OpenCode server without git", ["opencode", "files_write"]],
+          ["OpenCode read without git", ["opencode", "read"]],
+          ["OpenCode glob without git", ["opencode", "glob"]],
+          ["OpenCode tool_search without git", ["opencode", "tool_search"]],
+          ["Pi script without git", ["pi", "codemode"]],
+          ["Pi glob without git", ["pi", "glob"]],
+          ["Pi tool_search without git", ["pi", "tool_search"]],
+          ["unknown provider read without git", ["unknown", "read"]],
+          ["Claude discovery without git", ["claudeAgent", "ToolSearch"]],
+          ["Muse read without git", ["muse", "read_file"]],
+        ]).get(scenario);
+        if (named) {
+          yield* computer.sql`UPDATE projection_thread_sessions SET provider_name = ${named[0]} WHERE thread_id = ${threadId}`;
+        }
+        const dynamic = named
+          ? { toolName: named[1] }
+          : new Map<string, unknown>([
+              [
+                "unclassified ACP operation without git",
+                { toolCallId: "call", rawInput: { path: "note.md", text: "changed" } },
+              ],
+              ["ACP read without git", { toolCallId: "call", kind: "read" }],
+              ["generic ACP finish without git", { toolCallId: "call", kind: "read" }],
+              ["unidentified dynamic call without git", {}],
+            ]).get(scenario);
+        const itemType = image
+          ? "image_view"
+          : dynamic
+            ? "dynamic_tool_call"
+            : mcp
+              ? "mcp_tool_call"
+              : new Map([
+                  ["file change without git", "file_change"],
+                  ["command without git", "command_execution"],
+                  ["command with empty checkpoint", "command_execution"],
+                  ["subagent without git", "collab_agent_tool_call"],
+                  ["subagent with empty checkpoint", "collab_agent_tool_call"],
+                ]).get(scenario);
+        if (
+          scenario === "OpenCode finish with progress without git" ||
+          scenario === "unmatched MCP progress without git"
+        ) {
+          yield* computer.engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("progress"),
+            threadId,
+            activity: {
+              id: EventId.make("progress"),
+              tone: "tool",
+              kind: "tool.progress",
+              summary: "Running",
+              payload: { itemType: "mcp_tool_call", toolCallId: "call" },
+              turnId,
+              createdAt: AT,
+            },
+            createdAt: AT,
+          });
+        }
+        if (itemType) {
+          yield* computer.engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("tool-activity"),
+            threadId,
+            activity: {
+              id: EventId.make("activity"),
+              tone: "tool",
+              kind: "tool.completed",
+              summary: "Tool ran",
+              payload: {
+                itemType,
+                ...(mcp || dynamic || image
+                  ? { toolCallId: "call", data: mcp ?? dynamic ?? image }
+                  : {}),
+              },
+              turnId,
+              createdAt: AT,
+            },
+            createdAt: AT,
+          });
+        }
+        if (scenario === "ACP read without git" || scenario === "generic ACP finish without git") {
+          // An ACP provider can report even our finish as an anonymous operation.
+          // Without a verified diff its title and arguments cannot rule out a write.
+          const generic = scenario === "generic ACP finish without git";
+          yield* computer.engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("finish-activity"),
+            threadId,
+            activity: {
+              id: EventId.make("finish-activity"),
+              tone: "tool",
+              kind: "tool.completed",
+              summary: "scheduled_run_finish",
+              payload: {
+                itemType: generic ? "dynamic_tool_call" : "mcp_tool_call",
+                toolCallId: "finish",
+                data: generic
+                  ? { toolCallId: "finish", kind: "other", rawInput: { nothing_to_report: true } }
+                  : { server: "threadlines_room", tool: "scheduled_run_finish" },
+              },
+              turnId,
+              createdAt: AT,
+            },
+            createdAt: AT,
+          });
+        }
+        if (scenario === "late answer") {
+          yield* computer.engine.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make("answer"),
+            threadId,
+            turnId,
+            messageId: MessageId.make("reply"),
+            delta: "Please review.",
+            createdAt: AT,
+          });
+        }
+        if (scenario === "new message") {
+          yield* computer.engine.dispatch({
+            type: "thread.follow-up.submit",
+            commandId: CommandId.make("steer"),
+            threadId,
+            turnId,
+            message: {
+              messageId: MessageId.make("person"),
+              role: "user",
+              text: "One more question",
+              attachments: [],
+            },
+            delivery: "steer",
+            createdAt: AT,
+          });
+        }
+        const checkpoint = [
+          "checkpoint",
+          "command with empty checkpoint",
+          "subagent with empty checkpoint",
+          "open Run card",
+          "child approval",
+          "awaiting child",
+          "dismissed Run card",
+          "checkpoint subscriber",
+          "capture first",
+          "missing flush",
+          "slow final capture",
+          "run again",
+          "capture error",
+        ].includes(scenario);
+        if (scenario === "checkpoint subscriber") yield* service.start();
+        let captured = false;
+        if (scenario === "capture first" || scenario === "missing flush") {
+          yield* Effect.forkScoped(
+            service.beforeCaptureEnd(threadId, turnId).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  captured = true;
+                }),
+              ),
+            ),
+          );
+          yield* TestClock.adjust("1 millis");
+          assert.isFalse(captured);
+          if (scenario === "missing flush") yield* TestClock.adjust("3 seconds");
+        }
+        if (
+          scenario !== "no acknowledgment" &&
+          scenario !== "missing flush" &&
+          scenario !== "provider failure" &&
+          scenario !== "unconfirmed slow final capture" &&
+          scenario !== "lost scheduled end" &&
+          scenario !== "lost end before user turn"
+        ) {
+          yield* service.onTurnEnd({
+            threadId,
+            turnId,
+            pendingMessageId: messageId,
+            outcome: scenario === "stopped" ? "interrupted" : "completed",
+            error: undefined,
+          });
+        }
+        if (scenario === "capture first" || scenario === "missing flush")
+          yield* eventually(
+            Effect.sync(() => captured),
+            "bounded wait for the ingestion result",
+          );
+        if (scenario === "trimmed history") {
+          assert.equal(
+            (yield* computer.thread(threadId))?.scheduledAttention?.previousUserMessageAt,
+            "2026-10-19T09:00:00.000Z",
+          );
+        }
+        if (scenario === "show page") {
+          yield* computer.sql`INSERT INTO projection_thread_pages
+            (thread_id,page_id,turn_id,version_id,version,title,kind,height,created_at,updated_at)
+            VALUES (${threadId},'page',${turnId},'version',1,'Result','html',140,${AT},${AT})`;
+        }
+        if (scenario === "write error") {
+          yield* computer.sql`CREATE TRIGGER refuse_quiet BEFORE UPDATE OF finish_json ON scheduled_runs
+            WHEN json_type(NEW.finish_json, '$.quietConfirmed') = 'true'
+            BEGIN SELECT RAISE(ABORT, 'quiet recording unavailable'); END`;
+        }
+        const lostEnd =
+          scenario === "lost scheduled end" ||
+          scenario === "lost end before user turn" ||
+          scenario === "acknowledged without capture" ||
+          scenario === "acknowledged but capture never queued" ||
+          scenario === "stopped after acknowledgment";
+        if (lostEnd || slowCapture) {
+          yield* computer.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("idle-without-end"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: CODEX,
+              runtimeMode: "auto",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: AT,
+            },
+            createdAt: AT,
+          });
+          if (slowCapture) {
+            yield* Effect.acquireRelease(checkpointHandover.finalCaptureDue(threadId, turnId), () =>
+              checkpointHandover.finalCaptureFinished(threadId, turnId),
+            );
+          }
+          if (scenario === "stopped after acknowledgment") {
+            yield* computer.engine.dispatch({
+              type: "thread.turn.interrupt",
+              commandId: CommandId.make("stop-before-capture"),
+              threadId,
+              createdAt: AT,
+            });
+          }
+          if (scenario === "lost end before user turn") {
+            yield* computer.engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make("later-send"),
+              threadId,
+              message: {
+                messageId: MessageId.make("next-message"),
+                role: "user",
+                text: "Another question",
+                attachments: [],
+              },
+              runtimeMode: "auto",
+              interactionMode: "default",
+              createdAt: AT,
+            });
+            yield* computer.turnRuns(threadId, TurnId.make("later-turn"));
+          }
+          yield* TestClock.adjust("119 seconds");
+          yield* service.tick;
+          assert.equal((yield* computer.runs(task.id))[0]?.status, "started");
+          yield* TestClock.adjust("1 second");
+          if (slowCapture) {
+            yield* service.tick;
+            assert.equal((yield* computer.runs(task.id))[0]?.status, "started");
+            assert.equal((yield* computer.thread(threadId))?.latestTurn?.state, "running");
+          }
+        }
+        if (
+          checkpoint ||
+          scenario === "unconfirmed slow final capture" ||
+          scenario === "checkout edits" ||
+          scenario === "unavailable diff" ||
+          scenario === "provider failure"
+        ) {
+          yield* computer.engine.dispatch({
+            type: "thread.turn.diff.complete",
+            commandId: CommandId.make("capture"),
+            ...(scenario === "unavailable diff" ? {} : { confirmedEmptyDiff: true as const }),
+            threadId,
+            turnId,
+            checkpointRef: CheckpointRef.make("refs/threadlines/checkpoints/ordinary/turn/1"),
+            checkpointTurnCount: 1,
+            completesTurn: true,
+            status:
+              scenario === "capture error" || scenario === "provider failure" ? "error" : "ready",
+            files:
+              scenario === "checkout edits"
+                ? [{ path: "example.md", kind: "modified", additions: 1, deletions: 0 }]
+                : [],
+            createdAt: AT,
+            completedAt: AT,
+          });
+        } else if (!lostEnd) {
+          yield* computer.engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("end"),
+            threadId,
+            turnId,
+            ...(scenario === "fallback" ? { checkpointFallback: true as const } : {}),
+            state: scenario === "stopped" ? "interrupted" : "completed",
+            createdAt: AT,
+            completedAt: AT,
+          });
+        }
+        if (scenario === "provider failure") {
+          // A manual request between capture and a failed provider end must not
+          // settle the original run early and discard the actual failure reason.
+          yield* TestClock.adjust("10 millis");
+          assert.equal((yield* service.runNow({ id: task.id })).status, "skipped");
+          yield* service.onTurnEnd({
+            threadId,
+            turnId,
+            pendingMessageId: messageId,
+            outcome: "failed",
+            error: "Fixture provider error.",
+          });
+          assert.equal((yield* computer.runs(task.id))[0]?.reason, "Fixture provider error.");
+        } else if (scenario === "run again") {
+          yield* TestClock.adjust("10 millis");
+          assert.equal((yield* service.runNow({ id: task.id })).status, "launching");
+        } else if (scenario === "checkpoint subscriber") {
+          yield* eventually(
+            computer
+              .runs(task.id)
+              .pipe(Effect.map((rows) => rows[0]?.status === "nothing_to_report")),
+            "settlement on final capture, without a scheduler tick",
+          );
+        } else {
+          yield* service.tick;
+        }
+        const after = (yield* computer.thread(threadId))!;
+        if (scenario === "older clock") {
+          assert.equal(after.scheduledAttention?.previousUserMessageAt, "2026-10-19T09:03:00.000Z");
+        }
+        if (scenario === "acknowledged but capture never queued") {
+          assert.equal(after.latestTurn?.state, "completed");
+          assert.isUndefined(after.scheduledAttention);
+        }
+        if (scenario === "lost scheduled end") {
+          assert.equal(after.latestTurn?.state, "error");
+          assert.isUndefined(after.scheduledAttention);
+        }
+        if (scenario === "lost end before user turn") {
+          assert.equal(after.latestTurn?.turnId, "later-turn");
+          assert.equal(after.latestTurn?.state, "running");
+        }
+        const quiet =
+          scenario === "trimmed history" ||
+          scenario === "older clock" ||
+          scenario === "Claude finish without git" ||
+          scenario === "Codex finish without git" ||
+          scenario === "compact finish without git" ||
+          scenario === "OpenCode finish with progress without git" ||
+          scenario === "OpenCode read without git" ||
+          scenario === "OpenCode glob without git" ||
+          scenario === "Pi tool_search without git" ||
+          scenario === "Claude discovery without git" ||
+          scenario === "Muse read without git" ||
+          scenario === "image read without git" ||
+          scenario === "ACP read without git" ||
+          (checkpoint &&
+            scenario !== "open Run card" &&
+            scenario !== "child approval" &&
+            scenario !== "awaiting child" &&
+            scenario !== "capture error" &&
+            scenario !== "missing flush");
+        assert.equal(after.scheduledAttention?.quiet === true, quiet);
+        assert.equal(
+          (yield* computer.runs(task.id))[0]?.status,
+          quiet
+            ? "nothing_to_report"
+            : scenario === "stopped" || scenario === "stopped after acknowledgment"
+              ? "interrupted"
+              : scenario === "capture error" ||
+                  scenario === "provider failure" ||
+                  scenario === "lost scheduled end" ||
+                  scenario === "lost end before user turn"
+                ? "failed"
+                : "finished",
+        );
+        assert.notEqual(after.doneOverride?.state, "done");
+      }),
+    );
+  }
 
   /** A thread to continue (a run of an opener task), its first turn done, with agent B in its room. */
   const roomToContinue = (
@@ -825,6 +1581,39 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
       },
       createdAt: AT,
     });
+
+  it.effect("Stop frees the slot of a queued check so its next run can launch", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer;
+      yield* setClock(AT);
+      const service = yield* computer.boot();
+      const threadId = yield* roomToContinue(computer, service);
+      const turnId = TurnId.make("busy-turn");
+      yield* sessionHeldBy(computer, threadId, null, turnId);
+      const task = yield* service.create(
+        draft({ cadence: { kind: "manual" }, target: { kind: "thread", threadId } }),
+      );
+      yield* service.runNow({ id: task.id });
+      yield* eventually(
+        computer.runs(task.id).pipe(Effect.map((rows) => rows[0]?.status === "queued")),
+        "the check waits behind the running turn",
+      );
+
+      yield* computer.engine.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("stop-with-check-queued"),
+        threadId,
+        turnId,
+        createdAt: AT,
+      });
+      yield* service.tick;
+
+      assert.deepEqual((yield* computer.thread(threadId))?.queuedFollowUps ?? [], []);
+      assert.equal((yield* computer.runs(task.id))[0]?.status, "interrupted");
+      yield* TestClock.adjust("1 second");
+      assert.equal((yield* service.runNow({ id: task.id })).status, "launching");
+    }),
+  );
 
   it.effect("a run for the thread's own agent goes to it, even while a room agent works", () =>
     Effect.gen(function* () {
@@ -1249,6 +2038,9 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
         const cutTurn = TurnId.make("cut-turn");
         yield* computer.turnRuns(threadId, cutTurn);
         yield* computer.repo.recordRunFinish({
+          threadId,
+          messageId,
+          participantId: null,
           taskId: task.id,
           slotUtc: run.slotUtc,
           turnId: cutTurn,
@@ -1625,6 +2417,7 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
     commands: false,
     device: false,
     computer: false,
+    ...(scheduledRun ? { scheduledRun: true } : {}),
     roomTools: new Set(roomToolsFor(undefined, { scheduledRun })),
   });
 
@@ -1818,16 +2611,26 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
 
         mode = "off";
         assert.equal((yield* tools.schedule_list(scope, {})).outcome, "off");
+        // Merely having the tool on a standard runtime cannot finish a new chat.
+        assert.equal(
+          (yield* tools.scheduled_run_finish(callerScope(threadId, false), {
+            nothing_to_report: true,
+          })).outcome,
+          "not_this_turn",
+        );
         // The run's own tool doesn't follow the setting.
         assert.equal(
           (yield* tools.scheduled_run_finish(scope, { nothing_to_report: true })).outcome,
           "recorded",
         );
-        // Without the grant (any other thread), it is refused.
+        // A runtime without the grant is still refused.
         assert.equal(
-          (yield* tools.scheduled_run_finish(callerScope(threadId, false), {
-            nothing_to_report: true,
-          })).outcome,
+          (yield* tools.scheduled_run_finish(
+            { ...callerScope(threadId, false), roomTools: new Set() },
+            {
+              nothing_to_report: true,
+            },
+          )).outcome,
           "not_allowed",
         );
       }),
