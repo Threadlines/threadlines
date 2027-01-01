@@ -209,7 +209,9 @@ const makeCheckpointStore = Effect.gen(function* () {
       "CheckpointStore.unstageRevertedPaths",
       input.cwd,
     );
-    if (checkpoints.unstageRevertedPaths) yield* checkpoints.unstageRevertedPaths(input);
+    return checkpoints.unstageRevertedPaths
+      ? yield* checkpoints.unstageRevertedPaths(input)
+      : { unstaged: [], staged: [] };
   });
 
   const restoreCheckpointPaths: CheckpointStoreShape["restoreCheckpointPaths"] = Effect.fn(

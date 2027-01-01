@@ -20,6 +20,7 @@ import type {
   VcsReadRevisionFileInput,
   VcsRevisionFile,
   VcsStagedCheckpoint,
+  VcsUnstagedPaths,
   VcsUnstageRevertedPathsInput,
 } from "../../vcs/VcsDriver.ts";
 import { CheckpointRef } from "@threadlines/contracts";
@@ -323,7 +324,7 @@ export interface CheckpointStoreShape {
    */
   readonly unstageRevertedPaths: (
     input: VcsUnstageRevertedPathsInput,
-  ) => Effect.Effect<void, CheckpointStoreError>;
+  ) => Effect.Effect<VcsUnstagedPaths, CheckpointStoreError>;
 
   /**
    * Restore only the given paths to a checkpoint's state, leaving all other

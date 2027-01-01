@@ -7506,7 +7506,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       };
     }
 
-    case "thread.checkpoint.revert": {
+    case "thread.checkpoint.revert":
+    case "thread.checkpoint.revert-files": {
       const thread = yield* requireThread({
         readModel,
         command,
@@ -7569,6 +7570,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           threadId: command.threadId,
           turnCount: command.turnCount,
           workspaceRestoreConfirmed: command.workspaceRestoreConfirmed === true,
+          files: command.files,
+          expectedTurnId: command.expectedTurnId,
           createdAt: command.createdAt,
         },
       };

@@ -5471,11 +5471,15 @@ const ThreadChildrenStopCommand = Schema.Struct({
 });
 
 const ThreadCheckpointRevertCommand = Schema.Struct({
-  type: Schema.Literal("thread.checkpoint.revert"),
+  /** The second restores only `files`. Older servers refuse its name; a field they would ignore. */
+  type: Schema.Literals(["thread.checkpoint.revert", "thread.checkpoint.revert-files"]),
   commandId: CommandId,
   threadId: ThreadId,
   turnCount: NonNegativeInt,
   workspaceRestoreConfirmed: Schema.optionalKey(Schema.Boolean),
+  /** The paths left checked in the preview, and the preview's `expectedTurnId`. */
+  files: Schema.optional(Schema.Array(Schema.String)),
+  expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
   createdAt: IsoDateTime,
 });
 
@@ -8561,6 +8565,8 @@ export const ThreadCheckpointRevertRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   turnCount: NonNegativeInt,
   workspaceRestoreConfirmed: Schema.optionalKey(Schema.Boolean),
+  files: Schema.optional(Schema.Array(Schema.String)),
+  expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
   createdAt: IsoDateTime,
 });
 
@@ -9880,7 +9886,14 @@ export const OrchestrationRevertPlan = Schema.Struct({
   turnCount: NonNegativeInt,
   currentTurnCount: NonNegativeInt,
   mode: OrchestrationRevertPlanMode,
-  /** Paths that will be reverted (capped for transport). */
+  /**
+   * Every file a selective revert can touch, on disk or staged. Names a rename
+   * ties together are one choice. Absent from older servers.
+   */
+  files: Schema.optionalKey(Schema.Array(Schema.Array(Schema.String))),
+  /** The latest turn: the revert is refused once there is another. */
+  expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  /** The paths to start with checked: the agent reported editing them. */
   revertPaths: Schema.Array(TrimmedNonEmptyString),
   revertFileCount: NonNegativeInt,
   /** Conflicting paths left untouched (capped for transport). */
