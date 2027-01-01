@@ -302,9 +302,12 @@ const ruleOutcome = (refusal: ChildRequestRefusal) => ({
   detail: refusal.detail,
 });
 
+/** Model choices available to both thread and schedule tools. */
+type ThreadModels = Pick<OrchestrationThread, "participants" | "modelSelection">;
+
 /** The calling agent's model: in a room, the agent's own, not the thread's. */
 export const callerModelSelection = (
-  thread: OrchestrationThread,
+  thread: ThreadModels,
   participantId: McpInvocationScope["participantId"],
 ): ModelSelection =>
   (participantId !== null
@@ -330,7 +333,7 @@ const shownModel = (selection: ModelSelection) => ({
  * it, the user's default for new threads (settleChildReasoning).
  */
 export const reasoningSources = (
-  thread: OrchestrationThread,
+  thread: ThreadModels,
   participantId: McpInvocationScope["participantId"],
   providers: ReadonlyArray<ServerProvider>,
   userDefault: ModelSelection | null,

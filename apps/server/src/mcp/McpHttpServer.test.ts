@@ -35,6 +35,7 @@ import { ProjectContext } from "../projectContext/ProjectContext.ts";
 import * as PreviewAutomationBroker from "../preview/PreviewAutomationBroker.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
+import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   makeSecretScrubber,
@@ -1075,6 +1076,71 @@ describe("MCP endpoints", () => {
         }),
       ).pipe(onLoopback),
     );
+  });
+
+  it.each([
+    {
+      name: "lists only the caller's project",
+      movedFrom: null,
+      expected: { outcome: "ok", tasks: [{ id: "review", eachRun: "this_thread" }] },
+    },
+    {
+      name: "refuses a fenced thread",
+      movedFrom: { fenced: true, label: "Laptop" },
+      expected: { outcome: "not_allowed", tasks: [] },
+    },
+  ])("schedule_list $name without reading history", async ({ movedFrom, expected }) => {
+    const state = { id: THREAD, projectId: "here", deletedAt: null, movedFrom };
+    const task = {
+      id: "review",
+      projectId: "here",
+      name: "Review",
+      prompt: "Review changes.",
+      cadence: { kind: "manual" },
+      timeZone: "UTC",
+      status: "active",
+      error: null,
+      nextRunAt: null,
+      lastRun: null,
+      target: { kind: "thread", threadId: THREAD },
+      checkout: "local",
+      modelSelection: ROOM_THREAD.modelSelection,
+    };
+    const fullRead = vi.fn(() => Effect.succeed(Option.none()));
+    const stubs = Layer.mergeAll(
+      RoomServerStubs,
+      Layer.succeed(ProjectionSnapshotQuery, {
+        getThreadShellById: () => Effect.succeed(Option.some({ ...ROOM_THREAD, ...state })),
+        getProjectShellById: () => Effect.succeed(Option.none()),
+        getThreadStateById: () => Effect.succeed(Option.some(state)),
+        getThreadDetailById: fullRead,
+      } as never),
+      Layer.succeed(ScheduledTasks, {
+        snapshot: Effect.succeed({
+          tasks: [task, { ...task, id: "other", projectId: "elsewhere" }],
+        }),
+      } as never),
+    );
+
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(McpRoomServer.layer.pipe(Layer.provide(stubs)));
+          const agent = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: false,
+            room: true,
+          });
+          yield* Effect.addFinalizer(() => mcpSessionRegistry.revoke(THREAD, agent.generation));
+          return yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, agent.token, "schedule_list"),
+          );
+        }),
+      ).pipe(onLoopback),
+    );
+
+    expect(result.structuredContent).toMatchObject(expected);
+    expect(fullRead).not.toHaveBeenCalled();
   });
 
   it.each([

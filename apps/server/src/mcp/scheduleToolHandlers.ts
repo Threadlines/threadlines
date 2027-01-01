@@ -10,7 +10,6 @@
 import type {
   AgentThreadsMode,
   ModelSelection,
-  OrchestrationThread,
   ScheduledTask,
   ScheduledTaskUpdateInput,
   ServerProvider,
@@ -34,6 +33,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
+import type { ProjectionThreadState } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { isLinkFenced, linkFenceRefusal } from "../orchestration/linkFence.ts";
 import {
   providerModelReasoning,
@@ -58,7 +58,7 @@ import type {
 export interface ScheduleToolDeps {
   /** Absent on a server without scheduled tasks. */
   readonly scheduledTasks: ScheduledTasksShape | undefined;
-  readonly readThread: (threadId: ThreadId) => Effect.Effect<OrchestrationThread | undefined>;
+  readonly readThread: (threadId: ThreadId) => Effect.Effect<ProjectionThreadState | undefined>;
   /** "Agents can start threads", read afresh on every call. */
   readonly threadsMode: Effect.Effect<AgentThreadsMode>;
   readonly providers: Effect.Effect<ReadonlyArray<ServerProvider>>;
@@ -181,7 +181,7 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
       }
     | {
         readonly mode: "ask" | "auto";
-        readonly thread: OrchestrationThread;
+        readonly thread: ProjectionThreadState;
         readonly service: ScheduledTasksShape;
       };
 
@@ -216,7 +216,7 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
     });
 
   /** The project's tasks; a failed read is an empty list with why. */
-  const projectTasks = (service: ScheduledTasksShape, thread: OrchestrationThread) =>
+  const projectTasks = (service: ScheduledTasksShape, thread: ProjectionThreadState) =>
     service.snapshot.pipe(
       Effect.map((snapshot) =>
         snapshot.tasks.filter((task) => task.projectId === thread.projectId),

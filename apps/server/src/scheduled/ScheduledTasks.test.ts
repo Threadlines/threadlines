@@ -1653,7 +1653,7 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
       yield* computer.turnRuns(threadId, TurnId.make("run-turn"));
       const tools = makeScheduleToolHandlers({
         scheduledTasks: service,
-        readThread: (threadId) => computer.thread(threadId).pipe(Effect.orDie),
+        readThread: computer.callerState,
         threadsMode: Effect.succeed("auto"),
         providers: Effect.succeed([
           {
@@ -1727,7 +1727,7 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
         let mode: "off" | "ask" | "auto" = "ask";
         const tools = makeScheduleToolHandlers({
           scheduledTasks: service,
-          readThread: (threadId) => computer.thread(threadId).pipe(Effect.orDie),
+          readThread: computer.callerState,
           threadsMode: Effect.sync(() => mode),
           providers: Effect.succeed([PROVIDER]),
           userDefaultModel: Effect.succeed(null),
@@ -1850,7 +1850,7 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
         yield* computer.turnRuns(threadId, TurnId.make("run-turn"));
         const tools = makeScheduleToolHandlers({
           scheduledTasks: service,
-          readThread: (threadId) => computer.thread(threadId).pipe(Effect.orDie),
+          readThread: computer.callerState,
           threadsMode: Effect.succeed("ask"),
           providers: Effect.succeed([PROVIDER]),
           userDefaultModel: Effect.succeed(null),
@@ -1912,7 +1912,7 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
         let mode: "ask" | "auto" = "auto";
         const tools = makeScheduleToolHandlers({
           scheduledTasks: service,
-          readThread: (threadId) => computer.thread(threadId).pipe(Effect.orDie),
+          readThread: computer.callerState,
           threadsMode: Effect.sync(() => mode),
           providers: Effect.succeed([PROVIDER]),
           userDefaultModel: Effect.succeed(null),
@@ -2064,7 +2064,7 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
       yield* computer.turnRuns(remote, TurnId.make("remote-turn"));
       const tools = makeScheduleToolHandlers({
         scheduledTasks: service,
-        readThread: (threadId) => computer.thread(threadId).pipe(Effect.orDie),
+        readThread: computer.callerState,
         threadsMode: Effect.succeed("auto"),
         providers: Effect.succeed([PROVIDER]),
         userDefaultModel: Effect.succeed(null),
@@ -2097,7 +2097,7 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
         const task = yield* service.create(draft({ cadence: { kind: "manual" } }));
         const tools = makeScheduleToolHandlers({
           scheduledTasks: service,
-          readThread: (threadId) => computer.thread(threadId).pipe(Effect.orDie),
+          readThread: computer.callerState,
           threadsMode: Effect.succeed("auto"),
           providers: Effect.succeed([PROVIDER]),
           userDefaultModel: Effect.succeed(null),
