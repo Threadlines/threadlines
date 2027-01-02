@@ -162,6 +162,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   public readonly interruptCalls: Array<void> = [];
   public readonly stopTaskCalls: Array<string> = [];
   public readonly setModelCalls: Array<string | undefined> = [];
+  public setModelFailure: Error | undefined;
   public readonly setPermissionModeCalls: Array<string> = [];
   public readonly setMaxThinkingTokensCalls: Array<number | null> = [];
   public readonly applyFlagSettingsCalls: Array<{
@@ -301,6 +302,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   };
 
   readonly setModel = async (model?: string): Promise<void> => {
+    if (this.setModelFailure) throw this.setModelFailure;
     this.setModelCalls.push(model);
   };
 
@@ -1125,6 +1127,54 @@ describe("ClaudeAdapterLive", () => {
       });
       assert.deepEqual(harness.claimedQuery.setModelCalls, [modelSelection.model]);
       assert.isUndefined(harness.getLastCreateQueryInput());
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("starts fresh when the claimed Claude session refuses the model twice", () => {
+    const harness = standbyHarness("option_not_applied: model");
+    harness.claimedQuery.setModelFailure = new Error(
+      "Model 'claude-opus-4-6' is not currently available for your account.",
+    );
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-4-6",
+      };
+      yield* adapter.warmUpStandby!({ ...fresh, modelSelection });
+      const session = yield* adapter.startSession({ ...fresh, modelSelection });
+      assert.isFalse(session.standbyAdopted);
+      assert.deepEqual(harness.calls, ["park", "claim", "close"]);
+      assert.equal(harness.getLastCreateQueryInput()?.options.model, modelSelection.model);
+      yield* adapter.sendTurn({
+        threadId: THREAD_ID,
+        modelSelection,
+        input: "hello",
+        attachments: [],
+      });
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("reports a model the running Claude session refused until it takes one", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({ ...fresh, provider: ProviderDriverKind.make("claudeAgent") });
+      const send = (model: string) =>
+        adapter.sendTurn({
+          threadId: THREAD_ID,
+          modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model },
+          input: "hello",
+          attachments: [],
+        });
+      harness.query.setModelFailure = new Error(
+        "Model is not currently available for your account.",
+      );
+      assert.equal((yield* send("claude-opus-4-6").pipe(Effect.result))._tag, "Failure");
+      assert.equal((yield* adapter.listSessions())[0]?.refusedModel, "claude-opus-4-6");
+      harness.query.setModelFailure = undefined;
+      yield* send("claude-sonnet-4-6");
+      assert.isUndefined((yield* adapter.listSessions())[0]?.refusedModel);
     }).pipe(Effect.provide(harness.layer));
   });
 

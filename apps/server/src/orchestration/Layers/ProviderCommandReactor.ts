@@ -3217,6 +3217,13 @@ const make = Effect.gen(function* () {
       // running, loses its token.
       const outsideWorkToShed = shedsOutsideWork;
       const extensionsStale = activeSession?.extensionsStale === true;
+      // The running agent refused this model. A new one reads the account's
+      // models again. Without a saved conversation, a restart would lose it.
+      const modelRefused =
+        activeSession?.refusedModel !== undefined &&
+        activeSession.refusedModel === desiredModelSelection.model &&
+        activeSession.sessionPersistenceDisabled !== true;
+      const runtimeStale = extensionsStale || modelRefused;
 
       if (
         !runtimeModeChanged &&
@@ -3225,7 +3232,7 @@ const make = Effect.gen(function* () {
         !shouldRestartForModelChange &&
         !roomToolsMissing &&
         !outsideWorkToShed &&
-        !extensionsStale
+        !runtimeStale
       ) {
         deferredCheckoutSwitchThreads.delete(threadId);
         deferredAccessRaiseThreads.delete(threadId);
@@ -3258,10 +3265,10 @@ const make = Effect.gen(function* () {
           roomToolsMissing ||
           runtimeModeRaiseWaits ||
           outsideWorkToShed ||
-          extensionsStale) &&
+          runtimeStale) &&
         !restartRequiredBeyondCwd &&
         (pendingBackgroundTaskCount > 0 ||
-          ((roomToolsMissing || outsideWorkToShed || extensionsStale) &&
+          ((roomToolsMissing || outsideWorkToShed || runtimeStale) &&
             !cwdChanged &&
             !runtimeModeChanged &&
             turnInFlight))
@@ -3310,7 +3317,9 @@ const make = Effect.gen(function* () {
                 ? "room_tools"
                 : extensionsStale
                   ? "extensions"
-                  : "outside_work";
+                  : modelRefused
+                    ? "model_refused"
+                    : "outside_work";
       yield* increment(providerSessionRestartsTotal, {
         provider: preferredProvider,
         reason: restartReason,
