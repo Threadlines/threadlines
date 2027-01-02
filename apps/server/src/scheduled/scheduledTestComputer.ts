@@ -42,6 +42,7 @@ import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/Pro
 import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
 import { ThreadBootstrapLive } from "../orchestration/Layers/ThreadBootstrap.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { readThreadState } from "../orchestration/threadState.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
   ThreadBootstrap,
@@ -405,6 +406,9 @@ export const makeComputer = Effect.gen(function* () {
     workspaceRoot,
     boot,
     thread,
+    // Use the same history-free query as the room endpoint for schedule tools.
+    callerState: (threadId: ThreadId) =>
+      readThreadState(snapshots, threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
     runs,
     events,
     turnRuns,
