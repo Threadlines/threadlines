@@ -13,6 +13,7 @@ import {
   type OrchestrationWorkflowRun,
   type OrchestrationCommandRequest,
   type ApprovalRequestId,
+  type CommandId,
   type ChatSkillReference,
   DEFAULT_MODEL,
   MAX_TERMINAL_REUSE_IDS,
@@ -110,6 +111,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -1111,25 +1113,89 @@ interface RevertedMessage {
 }
 
 interface RevertThreadDialogState {
+  /** One per preview, so a newer one starts with its own boxes checked. */
+  readonly commandId: CommandId;
   readonly threadRef: ScopedThreadRef;
   readonly turnCount: number;
+  readonly expectedTurnId: TurnId | null | undefined;
+  readonly expectedCheckpoint: string | null | undefined;
   readonly workspaceRestoreConfirmed: boolean;
   readonly revertedMessage: RevertedMessage | undefined;
   readonly view: RevertConfirmView;
 }
 
-function RevertThreadDialog(props: {
-  readonly state: RevertThreadDialogState | null;
+function RevertFileList(props: {
+  readonly label: string;
+  readonly files: ReadonlyArray<ReadonlyArray<string>>;
+  readonly checked: ReadonlySet<ReadonlyArray<string>>;
   readonly disabled: boolean;
-  readonly onOpenChange: (open: boolean) => void;
-  readonly onConfirm: () => void;
+  readonly onCheck: (files: ReadonlyArray<ReadonlyArray<string>>, on: boolean) => void;
 }) {
-  const state = props.state;
-  if (!state) {
+  const { files, checked, disabled, onCheck } = props;
+  const labelId = useId();
+  if (files.length === 0) {
     return null;
   }
 
-  const view = state.view;
+  const checkedCount = files.filter((file) => checked.has(file)).length;
+  const rowClassName = cn(
+    "flex min-w-0 items-start gap-2.5 px-3 py-1.5 text-xs leading-4.5 pointer-coarse:py-2",
+    disabled ? "cursor-default" : "cursor-pointer hover:bg-foreground/[0.04]",
+  );
+  return (
+    <div role="group" aria-labelledby={labelId} className="space-y-2">
+      <p id={labelId}>{props.label}</p>
+      <div className="overflow-hidden rounded-lg border border-border/70 bg-muted/35 py-1">
+        {files.length > 1 && (
+          <label className={rowClassName}>
+            <Checkbox
+              checked={checkedCount === files.length}
+              indeterminate={checkedCount > 0 && checkedCount < files.length}
+              disabled={disabled}
+              onCheckedChange={(on) => onCheck(files, on)}
+            />
+            <span className="tabular-nums">All {files.length} files</span>
+          </label>
+        )}
+        {files.map((file) => (
+          <label key={file[0]} className={rowClassName}>
+            <Checkbox
+              checked={checked.has(file)}
+              disabled={disabled}
+              onCheckedChange={(on) => onCheck([file], on)}
+            />
+            <code className="min-w-0 font-mono break-all text-foreground/90">
+              {file.join(" → ")}
+            </code>
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function RevertThreadDialog(props: {
+  readonly state: RevertThreadDialogState;
+  readonly disabled: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onConfirm: (paths: ReadonlyArray<string>) => void;
+}) {
+  const view = props.state.view;
+  const [checked, setChecked] = useState<ReadonlySet<ReadonlyArray<string>>>(
+    () => new Set(view.reportedFiles),
+  );
+  const choices = {
+    checked,
+    disabled: props.disabled,
+    onCheck: (changed: ReadonlyArray<ReadonlyArray<string>>, on: boolean) => {
+      setChecked(
+        (current) =>
+          new Set(
+            on ? [...current, ...changed] : [...current].filter((file) => !changed.includes(file)),
+          ),
+      );
+    },
+  };
   return (
     <AlertDialog open onOpenChange={props.onOpenChange}>
       <AlertDialogPopup className="max-w-lg">
@@ -1138,22 +1204,15 @@ function RevertThreadDialog(props: {
           <AlertDialogDescription>{view.summary}</AlertDialogDescription>
         </AlertDialogHeader>
         <div className="min-h-0 space-y-2.5 overflow-y-auto px-6 pb-5 text-sm text-muted-foreground/85">
-          {view.revertPaths.length > 0 && (
-            <ul className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1.5 rounded-lg border border-border/70 bg-muted/35 px-3 py-2.5">
-              {view.revertPaths.map((revertPath) => (
-                <li key={revertPath} className="min-w-0">
-                  <code className="rounded bg-background/60 px-1.5 py-0.5 font-mono text-xs break-all text-foreground/90">
-                    {revertPath}
-                  </code>
-                </li>
-              ))}
-              {view.revertPathOverflowCount > 0 && (
-                <li className="text-xs whitespace-nowrap text-muted-foreground/70">
-                  and {view.revertPathOverflowCount} more
-                </li>
-              )}
-            </ul>
-          )}
+          {view.notes.map((note) => (
+            <p key={note}>{note}</p>
+          ))}
+          <RevertFileList {...choices} label="Edited by the agent:" files={view.reportedFiles} />
+          <RevertFileList
+            {...choices}
+            label="The agent didn't report editing these. They may be your own changes, or come from a command it ran:"
+            files={view.otherFiles}
+          />
           {view.conflictsLabel !== null && <p>{view.conflictsLabel}</p>}
           {view.conflicts.length > 0 && (
             <ul className="space-y-1 rounded-lg border border-border/70 bg-muted/35 px-3 py-2.5">
@@ -1174,15 +1233,16 @@ function RevertThreadDialog(props: {
               )}
             </ul>
           )}
-          {view.notes.map((note) => (
-            <p key={note}>{note}</p>
-          ))}
         </div>
         <AlertDialogFooter>
           <AlertDialogClose render={<Button variant="outline" disabled={props.disabled} />}>
             Cancel
           </AlertDialogClose>
-          <Button variant="destructive" disabled={props.disabled} onClick={props.onConfirm}>
+          <Button
+            variant="destructive"
+            disabled={props.disabled}
+            onClick={() => props.onConfirm([...checked].flat())}
+          >
             Revert
           </Button>
         </AlertDialogFooter>
@@ -6220,28 +6280,37 @@ function ChatViewContent(props: ChatViewProps) {
         );
         return;
       }
-      // Preview the revert so the confirmation states exactly what will
-      // happen; fall back to generic copy if the preview cannot be computed.
+      // Nothing is reverted that the confirmation didn't show, so no preview
+      // means no revert.
       const plan = await api.orchestration
         .getRevertPlan({ threadId: targetThreadRef.threadId, turnCount })
-        .catch(() => null);
+        .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
       if (
         activeThreadKeyRef.current !== targetThreadKey ||
         threadVisitStateRef.current.seq !== visitSeq
       ) {
         return;
       }
+      if (plan instanceof Error || (plan.mode === "selective" && plan.files === undefined)) {
+        setThreadError(
+          targetThreadRef.threadId,
+          `Couldn't check which files this would change, so nothing was reverted. ${
+            plan instanceof Error
+              ? plan.message
+              : "Update Threadlines on the computer running this chat."
+          }`,
+        );
+        return;
+      }
       setRevertDialogState({
+        commandId: newCommandId(),
         threadRef: targetThreadRef,
         turnCount,
-        workspaceRestoreConfirmed: plan?.mode === "workspace",
+        expectedTurnId: plan.expectedTurnId,
+        expectedCheckpoint: plan.expectedCheckpoint,
+        workspaceRestoreConfirmed: plan.mode === "workspace",
         revertedMessage,
-        view: buildRevertConfirmView({
-          turnCount,
-          keepsEarlierMessages,
-          isWorktreeThread: activeThread.worktreePath !== null,
-          plan,
-        }),
+        view: buildRevertConfirmView({ turnCount, keepsEarlierMessages, plan }),
       });
     },
     [
@@ -6257,9 +6326,10 @@ function ChatViewContent(props: ChatViewProps) {
     ],
   );
 
-  const confirmRevertThread = useCallback(async () => {
-    const state = revertDialogState;
-    if (!state) return;
+  const confirmRevertThread = async (
+    state: RevertThreadDialogState,
+    paths: ReadonlyArray<string>,
+  ) => {
     const targetThreadRef = state.threadRef;
     const targetThreadKey = scopedThreadKey(targetThreadRef);
     if (activeThreadKeyRef.current !== targetThreadKey) {
@@ -6279,11 +6349,20 @@ function ChatViewContent(props: ChatViewProps) {
     setThreadError(targetThreadRef.threadId, null);
     try {
       await api.orchestration.dispatchCommand({
-        type: "thread.checkpoint.revert",
-        commandId: newCommandId(),
+        type: state.workspaceRestoreConfirmed
+          ? "thread.checkpoint.revert"
+          : "thread.checkpoint.revert-files",
+        commandId: state.commandId,
         threadId: targetThreadRef.threadId,
         turnCount: state.turnCount,
         workspaceRestoreConfirmed: state.workspaceRestoreConfirmed,
+        ...(state.workspaceRestoreConfirmed
+          ? {}
+          : {
+              files: paths,
+              expectedTurnId: state.expectedTurnId,
+              expectedCheckpoint: state.expectedCheckpoint,
+            }),
         createdAt: new Date().toISOString(),
       });
       // Restore the reverted-away message for editing so rewinding a thread
@@ -6307,7 +6386,7 @@ function ChatViewContent(props: ChatViewProps) {
       });
       setRevertDialogState((current) => (current === state ? null : current));
     }
-  }, [prefillComposerDraftPrompt, revertDialogState, setThreadError]);
+  };
 
   /**
    * Declines the approvals waiting in this thread for a message the user typed
@@ -12053,18 +12132,21 @@ function ChatViewContent(props: ChatViewProps) {
         onModelChange={updateForkDialogModel}
         onConfirm={confirmForkThread}
       />
-      <RevertThreadDialog
-        state={revertDialogState}
-        disabled={isRevertingCheckpoint}
-        onOpenChange={(open) => {
-          if (!open) {
-            setRevertDialogState(null);
-          }
-        }}
-        onConfirm={() => {
-          void confirmRevertThread();
-        }}
-      />
+      {revertDialogState !== null && (
+        <RevertThreadDialog
+          key={revertDialogState.commandId}
+          state={revertDialogState}
+          disabled={isRevertingCheckpoint}
+          onOpenChange={(open) => {
+            if (!open) {
+              setRevertDialogState(null);
+            }
+          }}
+          onConfirm={(paths) => {
+            void confirmRevertThread(revertDialogState, paths);
+          }}
+        />
+      )}
       {checksSetup && checksToAdd && activeProject ? (
         <LazyProjectChecksDialog
           {...checksSetup}

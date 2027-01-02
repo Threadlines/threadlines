@@ -304,13 +304,15 @@ export function makeScenarioContext(input: {
         });
       }),
     revertTo: (turnCount) =>
-      dispatch({
-        type: "thread.checkpoint.revert",
-        commandId: CommandId.make(`cmd-replay-revert-${turnCount}`),
-        threadId: THREAD_ID,
-        turnCount,
-        createdAt: now(),
-      }),
+      Effect.flatMap(harness.selectAllFiles(THREAD_ID, turnCount), (selection) =>
+        dispatch({
+          commandId: CommandId.make(`cmd-replay-revert-${turnCount}`),
+          threadId: THREAD_ID,
+          // Both agents wrote the file with a command, so it starts unchecked.
+          ...selection,
+          createdAt: now(),
+        }),
+      ),
     readFile: (path) => {
       try {
         return fs.readFileSync(nodePath.join(harness.workspaceDir, path), "utf8");

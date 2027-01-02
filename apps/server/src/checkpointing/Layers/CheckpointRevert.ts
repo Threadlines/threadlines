@@ -24,13 +24,16 @@ import * as Schema from "effect/Schema";
 
 import { CheckpointUnavailableError } from "../Errors.ts";
 import { isGitRepository } from "../../git/Utils.ts";
+import { checkpointHandover, HandoverCaptureWait } from "../../orchestration/checkpointHandover.ts";
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import {
   attributedPathsForTurnRange,
   buildSelectiveRevertPlan,
+  groupRenamedPaths,
   isAttributedEntry,
   normalizeCheckpointFilePath,
+  pathsReportedEdited,
   renamesInUndoneTurns,
   type SelectiveRevertConflict,
   type TurnFileEdit,
@@ -65,6 +68,9 @@ const MAX_CONTESTED_GAP_SCANS = 100;
 
 type RevertCheckpointContext = OrchestrationThread["checkpoints"][number];
 
+const namesOf = ({ path, previousPath }: RevertCheckpointContext["files"][number]) =>
+  previousPath ? [previousPath, path] : [path];
+
 const decodeCheckoutMoved = Schema.decodeUnknownOption(ThreadCheckoutMovedPayload);
 
 /**
@@ -88,6 +94,31 @@ function sameId(left: string | null | undefined, right: string | null | undefine
   return left === right;
 }
 
+/**
+ * Keeps the plan to these files. One that has anything else staged above or below its
+ * name, even as deleted, stays as it is: Git would change that too.
+ */
+function planFor(
+  plan: SelectiveRevertOutcome,
+  files: SelectiveRevertOutcome["files"],
+): SelectiveRevertOutcome {
+  const chosen = new Set(files.flat());
+  const others = plan.staged.filter((path) => !chosen.has(path));
+  const isCrowded = (names: ReadonlyArray<string>) =>
+    names.some((name) =>
+      others.some((other) => other.startsWith(`${name}/`) || name.startsWith(`${other}/`)),
+    );
+  const left = files.filter(isCrowded);
+  if (left.length === 0) return { ...plan, files };
+  const reason = "changed-after-thread" as const;
+  const conflicts = [...plan.conflicts, ...left.flat().map((path) => ({ path, reason }))];
+  // One that stays can be in the way of another.
+  return planFor(
+    { ...plan, conflicts },
+    files.filter((names) => !left.includes(names)),
+  );
+}
+
 function emptySelectiveOutcome(
   skippedReason?: "missing-latest-checkpoint",
 ): SelectiveRevertOutcome {
@@ -100,6 +131,9 @@ function emptySelectiveOutcome(
     conflicts: [],
     unattributedPathCount: 0,
     noopPathCount: 0,
+    files: [],
+    staged: [],
+    latestCheckpoint: null,
     ...(skippedReason !== undefined ? { skippedReason } : {}),
   };
 }
@@ -549,6 +583,8 @@ const make = Effect.gen(function* () {
     readonly renamedFrom: ReadonlyMap<string, string>;
     /** Everything this Undo has put back, once it is known. */
     readonly back?: ReadonlySet<string>;
+    /** Files this Undo has removed by then. On a dry run they are still there. */
+    readonly removed?: ReadonlyArray<string>;
     readonly apply: boolean;
   }) {
     const { cwd, changes, renamedFrom, back } = input;
@@ -565,7 +601,10 @@ const make = Effect.gen(function* () {
     const found = new Map((yield* look(input.paths)).map((state) => [state.path, state]));
     const stepsOf = new Map<string, RestoreCheckpointFileEditsInput["steps"]>();
     const byCommit = new Map<string, string[]>();
-    for (const [path, { kind, oid }] of found) {
+    for (const [path, state] of found) {
+      const { oid } = state;
+      const inRemovedPlace = input.removed?.some((file) => path.startsWith(`${file}/`));
+      const kind = state.kind === "other" && inRemovedPlace ? "missing" : state.kind;
       const edits = changes.editsOf(path);
       const version = versionBeforeTurns(oid, edits);
       if (version === null || (yield* changes.changedSince(path))) {
@@ -674,13 +713,63 @@ const make = Effect.gen(function* () {
     return { broughtBack, keptEdits, madeByTurns, waiting, blocked };
   });
 
+  /**
+   * The files of a preview that start checked: the ones the agent reported editing in
+   * every undone turn that changed them. Otherwise a command or the user may have; the
+   * snapshots can't tell those apart.
+   */
+  const reportedByAgent = Effect.fn("reportedByAgent")(function* (
+    context: CheckpointRevertContext,
+    choices: ReadonlyArray<ReadonlyArray<string>>,
+  ) {
+    const { cwd, threadId, thread, turnCount } = context;
+    const roots = [cwd, yield* Effect.promise(() => safeRealPath(cwd))];
+    const commitOf = (checkpointRef: CheckpointRef) =>
+      checkpointStore.resolveCheckpointCommit({ cwd, checkpointRef });
+    const snapshotsAroundTurn = snapshotsAroundTurns(context);
+    const reported = new Map<string, boolean>();
+    for (const checkpoint of thread.checkpoints) {
+      const { turnId, checkpointTurnCount } = checkpoint;
+      if (checkpointTurnCount <= turnCount) continue;
+      // By its snapshots, because the turn's own file list leaves out what changed
+      // while another chat worked in the same folder.
+      const snapshots = yield* snapshotsAroundTurn(checkpoint);
+      const after = snapshots?.after ?? (yield* commitOf(checkpoint.checkpointRef));
+      // Without its own starting snapshot, what came between the turns counts too.
+      const before =
+        snapshots?.before ??
+        (yield* commitOf(
+          thread.checkpoints.find((entry) => entry.checkpointTurnCount === checkpointTurnCount - 1)
+            ?.checkpointRef ?? checkpointRefForThreadTurn(threadId, checkpointTurnCount - 1),
+        ));
+      if (!before || !after) return [];
+      const changed = yield* checkpointStore.diffCheckpointEntries({
+        cwd,
+        fromCommit: before,
+        toCommit: after,
+      });
+      const edited = pathsReportedEdited(
+        yield* projectionSnapshotQuery.getTurnActivities({ threadId, turnId }, { offThread: true }),
+        roots,
+      );
+      for (const { path: name } of changed) {
+        reported.set(name, edited.has(name) && reported.get(name) !== false);
+      }
+    }
+    return choices.filter((names) => names.every((name) => reported.get(name) === true)).flat();
+  });
+
   // Shared selective core for both dry-run planning and execution. Hunk and
   // turn-level candidates are verified with real merges either way; `apply`
   // only controls whether results are written to the worktree.
   const executeSelectiveRevert = Effect.fn("executeSelectiveRevert")(function* (
     context: CheckpointRevertContext,
-    options: { readonly apply: boolean },
+    /** The plan with the only files it may touch. Without it, this is a dry run. */
+    confirmed?: SelectiveRevertOutcome,
   ) {
+    const apply = confirmed !== undefined;
+    const selected = confirmed && new Set(confirmed.files.flat());
+    const isSelected = (path: string) => selected?.has(path) !== false;
     const thread = context.thread;
     const targetCommit = yield* checkpointStore.resolveCheckpointCommit({
       cwd: context.cwd,
@@ -768,14 +857,45 @@ const make = Effect.gen(function* () {
       undone,
     });
 
+    const unstage = ({
+      revertedPaths,
+      conflicts,
+    }: Pick<SelectiveRevertOutcome, "revertedPaths" | "conflicts">) => {
+      const left = new Set(conflicts.map(({ path }) => path));
+      const reverted = new Set(revertedPaths.filter(isSelected));
+      return checkpointStore.unstageRevertedPaths({
+        cwd: context.cwd,
+        before: targetCommit,
+        // By turn, because the range diff misses a file one turn created and a later
+        // one removed, and a turn's snapshot also has files that turn never changed.
+        turns: undone.map(({ checkpointRef, files }) => ({
+          revision: checkpointRef,
+          paths: files.flatMap(namesOf).filter((path) => !left.has(path) && isSelected(path)),
+        })),
+        created: undone.flatMap(({ files }) =>
+          files
+            .filter(({ kind, previousPath }) => kind === "add" || previousPath)
+            .map(({ path }) => path)
+            // A file that was already gone may still have the user's draft staged.
+            .filter((path) => reverted.has(path)),
+        ),
+        dryRun: !apply,
+      });
+    };
+    // First, because Git changes all of these entries or, when it can't, none.
+    const unstagedFirst = confirmed && (yield* unstage(confirmed));
+
     const bringBack = {
       cwd: context.cwd,
       changes,
       entries,
       renamedFrom,
-      apply: options.apply,
+      apply,
     };
-    const first = yield* bringBackChangedBetweenTurns({ ...bringBack, paths: changes.paths });
+    const first = yield* bringBackChangedBetweenTurns({
+      ...bringBack,
+      paths: changes.paths.filter(isSelected),
+    });
 
     const candidatePaths = entries
       .filter((entry) => isAttributedEntry(attribution, entry))
@@ -798,10 +918,11 @@ const make = Effect.gen(function* () {
       worktreeStates,
       renamedFrom,
       broughtBack: first.broughtBack,
+      selectedPaths: selected,
     });
 
     const revertedPaths: string[] = [...plan.restorePaths, ...plan.deletePaths];
-    if (options.apply && (plan.restorePaths.length > 0 || plan.deletePaths.length > 0)) {
+    if (apply && (plan.restorePaths.length > 0 || plan.deletePaths.length > 0)) {
       yield* checkpointStore.restoreCheckpointPaths({
         cwd: context.cwd,
         checkpointCommit: targetCommit,
@@ -814,6 +935,7 @@ const make = Effect.gen(function* () {
       ...bringBack,
       paths: first.waiting,
       back: new Set([...plan.restorePaths, ...first.broughtBack]),
+      ...(apply ? {} : { removed: plan.deletePaths }),
     });
     const broughtBack = new Set([...first.broughtBack, ...second.broughtBack]);
     const keptEdits = new Set([...first.keptEdits, ...second.keptEdits]);
@@ -830,7 +952,7 @@ const make = Effect.gen(function* () {
         cwd: context.cwd,
         path: candidatePath,
         steps: [{ fromCommit: currentCommit, toCommit: targetCommit }],
-        dryRun: !options.apply,
+        dryRun: !apply,
       });
       if (applied) {
         hunkRevertedFileCount += 1;
@@ -900,7 +1022,7 @@ const make = Effect.gen(function* () {
               cwd: context.cwd,
               path: candidatePath,
               steps,
-              dryRun: !options.apply,
+              dryRun: !apply,
             })
           : false;
       if (applied) {
@@ -911,40 +1033,26 @@ const make = Effect.gen(function* () {
       }
     }
 
+    const { unstaged, staged } = unstagedFirst ?? (yield* unstage({ revertedPaths, conflicts }));
+    conflicts.push(...(confirmed?.conflicts ?? []));
+    // A path can turn up both in the plan and among the files brought back.
+    const left = new Map(conflicts.map((conflict) => [conflict.path, conflict]));
+    const changed = [...new Set([...revertedPaths, ...unstaged])].filter((path) => !left.has(path));
     const outcome: SelectiveRevertOutcome = {
       mode: "selective",
-      revertedPaths,
-      revertedFileCount: revertedPaths.length,
+      revertedPaths: changed,
+      revertedFileCount: changed.length,
       hunkRevertedFileCount,
       interleavedRevertedFileCount,
-      // A path can turn up both in the plan and among the files brought back.
-      conflicts: [...new Map(conflicts.map((conflict) => [conflict.path, conflict])).values()],
+      conflicts: [...left.values()],
       unattributedPathCount: plan.unattributedPaths.length,
       noopPathCount: plan.noopPaths.length,
+      files: [],
+      staged,
+      latestCheckpoint: currentCommit,
     };
 
-    if (options.apply) {
-      // By turn, because the range diff misses a file one turn created and a later
-      // one removed, and a turn's snapshot also has files that turn never changed.
-      const blocked = new Set(conflicts.map(({ path }) => path));
-      const reverted = new Set(revertedPaths.map(normalizeCheckpointFilePath));
-      yield* checkpointStore.unstageRevertedPaths({
-        cwd: context.cwd,
-        before: targetCommit,
-        turns: undone.map(({ checkpointRef, files }) => ({
-          revision: checkpointRef,
-          paths: files
-            .flatMap(({ path, previousPath }) => (previousPath ? [path, previousPath] : [path]))
-            .filter((path) => !blocked.has(path)),
-        })),
-        created: undone.flatMap(({ files }) =>
-          files
-            .filter(({ kind, previousPath }) => kind === "add" || previousPath)
-            .map(({ path }) => path)
-            // A file that was already gone may still have the user's draft staged.
-            .filter((path) => reverted.has(normalizeCheckpointFilePath(path))),
-        ),
-      });
+    if (apply) {
       yield* Effect.logInfo("selective revert applied", {
         threadId: context.threadId,
         targetTurnCount: context.turnCount,
@@ -959,28 +1067,50 @@ const make = Effect.gen(function* () {
       });
     }
 
-    return outcome;
+    const renames = [
+      ...undone.flatMap(({ files }) => files.map(namesOf)),
+      ...[...plan.renamedFrom].map((names) => names.toReversed()),
+    ];
+    const paths = [...new Set([...changed, ...broughtBack])].toSorted();
+    return apply ? outcome : planFor(outcome, groupRenamedPaths(paths, renames));
   });
 
   const planRevert: CheckpointRevertShape["planRevert"] = Effect.fn("planRevert")(
     function* (context) {
+      if (context.mode === "selective") {
+        return yield* executeSelectiveRevert(context);
+      }
       const targetCommit = yield* checkpointStore.resolveCheckpointCommit({
         cwd: context.cwd,
         checkpointRef: context.targetCheckpointRef,
         fallbackToHead: context.turnCount === 0,
       });
-      if (!targetCommit) {
-        return null;
-      }
-      if (context.mode === "workspace") {
-        return { mode: "workspace" as const };
-      }
-      return yield* executeSelectiveRevert(context, { apply: false });
+      return targetCommit ? { mode: "workspace" as const } : null;
     },
   );
 
+  const confirmFiles: CheckpointRevertShape["confirmFiles"] = Effect.fn("confirmFiles")(function* (
+    context,
+    { files, expectedTurnId, expectedCheckpoint },
+  ) {
+    const plan = yield* executeSelectiveRevert(context);
+    if (plan === null) {
+      return { refused: `Filesystem checkpoint is unavailable for turn ${context.turnCount}.` };
+    }
+    const selected = new Set(files);
+    const reviewed = plan.files.filter((names) => names.every((name) => selected.has(name)));
+    return (context.thread.latestTurn?.turnId ?? null) === expectedTurnId &&
+      plan.latestCheckpoint === expectedCheckpoint &&
+      reviewed.flat().length === selected.size
+      ? planFor(plan, reviewed)
+      : {
+          refused:
+            "Nothing was reverted: this thread or its files changed after you opened the preview. Open Revert again, or update this app if it shows no checkboxes.",
+        };
+  });
+
   const applyRevert: CheckpointRevertShape["applyRevert"] = Effect.fn("applyRevert")(
-    function* (context) {
+    function* (context, confirmed) {
       if (context.mode === "workspace") {
         const restored = yield* checkpointStore.restoreCheckpoint({
           cwd: context.cwd,
@@ -989,7 +1119,7 @@ const make = Effect.gen(function* () {
         });
         return restored ? { mode: "workspace" as const } : null;
       }
-      return yield* executeSelectiveRevert(context, { apply: true });
+      return confirmed === undefined ? null : yield* executeSelectiveRevert(context, confirmed);
     },
   );
 
@@ -1070,8 +1200,8 @@ const make = Effect.gen(function* () {
         const files = changedSince.length === 1 ? "This file" : "These files";
         return `${files} changed since that turn: ${changedSince.join(", ")}`;
       }
-      yield* Effect.forEach(restores, checkpointStore.restoreCheckpointPaths, { discard: true });
       yield* Effect.forEach(unstages, checkpointStore.unstageRevertedPaths, { discard: true });
+      yield* Effect.forEach(restores, checkpointStore.restoreCheckpointPaths, { discard: true });
       return null;
     },
   );
@@ -1080,6 +1210,10 @@ const make = Effect.gen(function* () {
 
   const getRevertPlan: CheckpointRevertShape["getRevertPlan"] = Effect.fn("getRevertPlan")(
     function* (input) {
+      // A chat reads as idle a moment before its last turn's snapshot is taken. Until
+      // then that turn's files would be missing here. One that comes later still has
+      // the revert refused.
+      yield* checkpointHandover.awaitDueCaptures(input.threadId, yield* HandoverCaptureWait);
       const contextResult = yield* resolveContext({
         threadId: input.threadId,
         turnCount: input.turnCount,
@@ -1119,13 +1253,20 @@ const make = Effect.gen(function* () {
           unattributedPathCount: 0,
         };
       }
+      const { files } = outcome;
+      const listed = new Set(files.flat());
+      const conflicts = outcome.conflicts.filter(({ path }) => !listed.has(path));
+      const revertPaths = yield* reportedByAgent(context, files);
       return {
         ...base,
         mode: "selective" as const,
-        revertPaths: outcome.revertedPaths.slice(0, MAX_PLAN_TRANSPORT_ITEMS),
-        revertFileCount: outcome.revertedFileCount,
-        conflicts: outcome.conflicts.slice(0, MAX_PLAN_TRANSPORT_ITEMS),
-        conflictCount: outcome.conflicts.length,
+        files,
+        expectedTurnId: context.thread.latestTurn?.turnId ?? null,
+        expectedCheckpoint: outcome.latestCheckpoint,
+        revertPaths,
+        revertFileCount: revertPaths.length,
+        conflicts: conflicts.slice(0, MAX_PLAN_TRANSPORT_ITEMS),
+        conflictCount: conflicts.length,
         unattributedPathCount: outcome.unattributedPathCount,
       };
     },
@@ -1134,6 +1275,7 @@ const make = Effect.gen(function* () {
   return {
     resolveContext,
     planRevert,
+    confirmFiles,
     applyRevert,
     undoTurnPaths,
     getRevertPlan,

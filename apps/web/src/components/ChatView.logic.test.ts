@@ -3393,8 +3393,18 @@ describe("buildRevertConfirmView", () => {
       buildRevertConfirmView({
         turnCount,
         keepsEarlierMessages,
-        isWorktreeThread: false,
-        plan: null,
+        plan: {
+          threadId: ThreadId.make("thread-1"),
+          turnCount,
+          currentTurnCount: 3,
+          mode: "workspace",
+          revertPaths: [],
+          revertFileCount: 0,
+          conflicts: [],
+          conflictCount: 0,
+          unattributedPathCount: 0,
+          hasProviderSession: true,
+        },
       }).title;
     expect(title(0, false)).toBe("Revert this thread back to its start?");
     // Turns from before the folder had Git left no checkpoint to count.
