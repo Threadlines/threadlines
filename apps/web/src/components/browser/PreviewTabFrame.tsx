@@ -805,6 +805,10 @@ function ViewportResizeHandle({
   const originRef = useRef({ x: 0, y: 0, width: 0, height: 0 });
 
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    // A right press opens a menu, which takes the release with it.
+    if (event.button !== 0) {
+      return;
+    }
     event.preventDefault();
     originRef.current = {
       x: event.clientX,
@@ -816,8 +820,20 @@ function ViewportResizeHandle({
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
+  const endDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    setDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!dragging) {
+      return;
+    }
+    // The release never arrived.
+    if (event.buttons === 0) {
+      endDrag(event);
       return;
     }
     const origin = originRef.current;
@@ -831,13 +847,6 @@ function ViewportResizeHandle({
         ? origin.height
         : Math.max(160, origin.height + (event.clientY - origin.y) / ratio);
     onResize({ width: Math.round(width), height: Math.round(height) });
-  };
-
-  const endDrag = (event: React.PointerEvent<HTMLDivElement>) => {
-    setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
   };
 
   const position =
@@ -865,6 +874,9 @@ function ViewportResizeHandle({
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        // A release the page never hears still ends capture, and the shield above
+        // must not outlive it: it covers the whole window.
+        onLostPointerCapture={endDrag}
       >
         <span
           className={cn(
