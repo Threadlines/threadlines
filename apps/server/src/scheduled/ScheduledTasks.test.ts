@@ -44,6 +44,57 @@ import {
 const AGENT_B = ThreadParticipantId.make("1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e");
 
 it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
+  // Two working runs share a task. The queued launch data is deliberately unreadable.
+  const mixedRuns = Effect.gen(function* () {
+    const computer = yield* makeComputer;
+    const first = "2026-10-20T08:00:00.000Z";
+    const last = "2026-10-20T09:00:00.000Z";
+    yield* computer.sql`
+      INSERT INTO scheduled_runs (
+        task_id, slot_utc, run_trigger, status, thread_id, launch_json, created_at, updated_at
+      ) VALUES
+        ('later', ${last}, 'manual', 'launching', NULL, NULL, ${last}, ${last}),
+        ('first', ${first}, 'manual', 'launching', NULL, NULL, ${first}, ${first}),
+        ('shared', ${first}, 'manual', 'queued', 'queue', 'invalid', ${first}, ${first}),
+        ('shared', ${last}, 'manual', 'started', 'active', NULL, ${last}, ${last}),
+        ('closed', ${last}, 'manual', 'skipped', NULL, NULL, ${last}, ${last})
+    `;
+    return computer.repo;
+  });
+
+  it.effect("lists launches in creation order without decoding an unreadable queued run", () =>
+    Effect.gen(function* () {
+      const repo = yield* mixedRuns;
+
+      const launches = yield* repo.listLaunchingRuns;
+
+      assert.deepEqual(
+        launches.map((row) => row.taskId),
+        ["first", "later"],
+      );
+    }),
+  );
+
+  it.effect(
+    "counts each working run, including concurrent runs and launches without a thread",
+    () =>
+      Effect.gen(function* () {
+        const repo = yield* mixedRuns;
+
+        const refs = yield* repo.listWorkingRunRefs;
+
+        assert.sameDeepMembers(
+          [...refs],
+          [
+            { taskId: "first", threadId: null },
+            { taskId: "later", threadId: null },
+            { taskId: "shared", threadId: "queue" },
+            { taskId: "shared", threadId: "active" },
+          ],
+        );
+      }),
+  );
+
   it.effect("runs a due slot once, as a new thread marked as the task's run", () =>
     Effect.gen(function* () {
       const computer = yield* makeComputer;
@@ -1438,6 +1489,110 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
           ],
         );
       }),
+  );
+
+  // The launch delivered its message, but the process stopped before marking it started.
+  const deliveredLaunch = Effect.gen(function* () {
+    const computer = yield* makeComputer;
+    yield* setClock("2026-10-20T08:00:00.000Z");
+    const before = yield* computer.boot({
+      bootstrap: {
+        startChild: (input) =>
+          computer.bootstrap.startChild(input).pipe(Effect.andThen(Effect.interrupt)),
+      },
+    });
+    const task = yield* before.create(draft({ cadence: { kind: "manual" } }));
+    const run = yield* before.runNow({ id: task.id });
+    const threadId = scheduledRunThreadId(task.id, run.slotUtc);
+    yield* eventually(
+      computer
+        .thread(threadId)
+        .pipe(
+          Effect.map(
+            (thread) => thread?.messages.some((message) => message.role === "user") === true,
+          ),
+        ),
+      "the first launch delivered its message",
+    );
+    yield* computer.turnRuns(threadId, TurnId.make("ended"));
+    yield* computer.turnCompletes(threadId, TurnId.make("ended"));
+    assert.equal((yield* computer.runs(task.id))[0]?.status, "launching");
+    return { computer, task, threadId };
+  });
+
+  const observeRestarts = (computer: Effect.Success<typeof makeComputer>) =>
+    Effect.gen(function* () {
+      const starts: ThreadId[] = [];
+      const restarted = yield* computer.boot({
+        bootstrap: {
+          startChild: (input) => {
+            starts.push(input.childThreadId);
+            return computer.bootstrap.startChild(input);
+          },
+        },
+      });
+
+      return { restarted, starts };
+    });
+
+  it.effect("defers recovery after a failed sweep instead of relaunching a delivered run", () =>
+    Effect.gen(function* () {
+      const { computer, task } = yield* deliveredLaunch;
+      // An unrelated queued run prevents decoding the complete working set.
+      yield* computer.sql`
+        INSERT INTO scheduled_runs (
+          task_id, slot_utc, run_trigger, status, launch_json, created_at, updated_at
+        ) VALUES ('unreadable', ${AT}, 'manual', 'queued', 'invalid', ${AT}, ${AT})
+      `;
+      const { restarted, starts } = yield* observeRestarts(computer);
+
+      yield* restarted.tick;
+      yield* TestClock.adjust("1 millis");
+
+      assert.deepEqual(starts, []);
+      assert.equal((yield* computer.runs(task.id))[0]?.status, "launching");
+    }),
+  );
+
+  it.effect("resumes an unsent follow-up even if a previous turn cannot be read", () =>
+    Effect.gen(function* () {
+      const { computer, threadId } = yield* deliveredLaunch;
+      const before = yield* computer.boot();
+      const follow = yield* before.create(
+        draft({
+          name: "Follow-up",
+          cadence: { kind: "manual" },
+          target: { kind: "thread", threadId },
+        }),
+      );
+      yield* before.waitForThreads((id) => id === threadId);
+      const run = yield* before.runNow({ id: follow.id });
+      const messageId = scheduledRunMessageId(follow.id, run.slotUtc);
+      // Simulate a stop between writing the intended destination and sending the message.
+      yield* computer.repo.updateRun({
+        taskId: follow.id,
+        slotUtc: run.slotUtc,
+        from: ["launching"],
+        threadId,
+        messageId,
+        now: AT,
+      });
+      yield* computer.sql`
+        UPDATE projection_turns SET checkpoint_files_json = 'invalid' WHERE thread_id = ${threadId}
+      `;
+      const after = yield* computer.boot();
+      yield* after.tick;
+      yield* eventually(
+        computer.runs(follow.id).pipe(Effect.map((runs) => runs[0]?.status === "queued")),
+        "the pending follow-up was sent",
+      );
+      const queued = (yield* computer.events).filter(
+        (event) =>
+          event.type === "thread.follow-up-queued" &&
+          event.payload.followUp.messageId === messageId,
+      );
+      assert.lengthOf(queued, 1);
+    }),
   );
 
   it.effect("a run whose turn never started fails, in the provider's own plain words", () =>

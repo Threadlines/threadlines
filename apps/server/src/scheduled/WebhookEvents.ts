@@ -1171,7 +1171,7 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
             status = "waiting";
             reason = `${REASON_DRY_RUN} ${verdict.reason}`;
           } else {
-            const working = yield* repo.listWorkingRuns;
+            const working = yield* repo.listWorkingRunRefs;
             const busy =
               working.filter((run) => run.taskId === task.id).length >= EVENT_TASK_RUN_CAP
                 ? BUSY_REASON.task
