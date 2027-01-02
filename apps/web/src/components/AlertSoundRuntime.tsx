@@ -11,7 +11,7 @@ import { useParams } from "@tanstack/react-router";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 
-import { useInboxThreads } from "../hooks/useInboxThreads";
+import { type InboxGeneralChatEntry, useInboxThreads } from "../hooks/useInboxThreads";
 import { useSettings } from "../hooks/useSettings";
 import {
   type AlertSoundCue,
@@ -19,7 +19,7 @@ import {
   type AlertSoundThread,
   type QueuedAlertSoundCue,
   alertSoundChanges,
-  alertSoundPhaseOf,
+  alertSoundThreadOf,
   dueAlertSound,
   queueAlertSoundCues,
   takeDueAlertSoundCues,
@@ -34,13 +34,12 @@ import {
 import { isPageAttended, usePageAttended } from "../lib/pageAttention";
 import { selectShellSnapshotCounts, useStore } from "../store";
 import { resolveThreadRouteTarget } from "../threadRoutes";
-import type { SidebarThreadSummary } from "../types";
 
-/**
- * Holds cues until they are due (takeDueAlertSoundCues), then hands over
- * everything due at once.
- */
-function createAlertSoundQueue(onDue: (due: ReadonlyMap<string, AlertSoundCue>) => void) {
+/** A request can close while the player waits to hear from other tabs. */
+type TakeDue = (latest: AlertSoundSnapshot) => ReadonlyMap<string, AlertSoundCue>;
+
+/** Keep cues in the queue until the player can check the latest thread state. */
+function createAlertSoundQueue(onDue: (takeDue: TakeDue) => void) {
   let queued = new Map<string, QueuedAlertSoundCue>();
   let timer: { readonly at: number; readonly id: number } | null = null;
 
@@ -54,7 +53,7 @@ function createAlertSoundQueue(onDue: (due: ReadonlyMap<string, AlertSoundCue>) 
     const id = window.setTimeout(
       () => {
         timer = null;
-        flush();
+        onDue(takeDue);
       },
       Math.max(0, at - Date.now()),
     );
@@ -62,17 +61,19 @@ function createAlertSoundQueue(onDue: (due: ReadonlyMap<string, AlertSoundCue>) 
   }
 
   /** Hands over what is due and waits for the next one. */
-  function flush() {
-    const { due, waiting, nextAt } = takeDueAlertSoundCues(queued, Date.now());
+  function takeDue(latest: AlertSoundSnapshot) {
+    const { due, waiting, nextAt } = takeDueAlertSoundCues(queued, Date.now(), latest);
     queued = waiting;
     schedule(nextAt);
-    if (due.size > 0) onDue(due);
+    return due;
   }
 
   return {
     add(cues: ReadonlyMap<string, AlertSoundCue>) {
-      queued = queueAlertSoundCues(queued, cues, Date.now());
-      flush();
+      const now = Date.now();
+      queued = queueAlertSoundCues(queued, cues, now);
+      const { due, nextAt } = takeDueAlertSoundCues(queued, now);
+      schedule(due.size > 0 ? now : nextAt);
     },
     dispose() {
       schedule(null);
@@ -110,12 +111,12 @@ function AlertSoundWatcher() {
   useEffect(() => holdWatchedThread(watching), [watching]);
 
   /** Plays what is due, from the threads as they are now, unless someone is watching them. */
-  const playDue = useEffectEvent(async (due: ReadonlyMap<string, AlertSoundCue>) => {
+  const playDue = useEffectEvent(async (takeDue: TakeDue) => {
+    const watchedElsewhere = await watchedThreadKeys();
     const latest = latestRef.current;
     if (latest === null) return;
-    const watchedElsewhere = await watchedThreadKeys();
     const sound = dueAlertSound(
-      due,
+      takeDue(latest),
       latest,
       (threadKey) =>
         watchedElsewhere.has(threadKey) || (threadKey === openThreadKey && isPageAttended()),
@@ -124,7 +125,7 @@ function AlertSoundWatcher() {
   });
 
   useEffect(() => {
-    const queue = createAlertSoundQueue((due) => void playDue(due));
+    const queue = createAlertSoundQueue((takeDue) => void playDue(takeDue));
     queueRef.current = queue;
     return () => {
       queue.dispose();
@@ -134,16 +135,14 @@ function AlertSoundWatcher() {
 
   useEffect(() => {
     const next = new Map<string, AlertSoundThread>();
-    const read = (threadKey: string, thread: SidebarThreadSummary, filed: boolean) => {
-      next.set(threadKey, {
-        phase: alertSoundPhaseOf(thread),
-        turnId: thread.latestTurn?.turnId ?? null,
-        filed,
-        snapshot: snapshotCounts[thread.environmentId] ?? 0,
-      });
+    const read = (entry: InboxGeneralChatEntry, filed: boolean) => {
+      const { threadKey, thread, lastVisitedAt } = entry;
+      const snapshot = snapshotCounts[thread.environmentId] ?? 0;
+      const previous = latestRef.current?.get(threadKey);
+      next.set(threadKey, alertSoundThreadOf(thread, filed, snapshot, lastVisitedAt, previous));
     };
-    for (const entry of entries) read(entry.threadKey, entry.thread, entry.isDone);
-    for (const entry of generalChatEntries) read(entry.threadKey, entry.thread, false);
+    for (const entry of entries) read(entry, entry.isDone);
+    for (const entry of generalChatEntries) read(entry, false);
     const cues = alertSoundChanges(latestRef.current, next);
     latestRef.current = next;
     if (cues.size > 0) queueRef.current?.add(cues);

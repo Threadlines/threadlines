@@ -681,10 +681,13 @@ export type DesktopComputerPrivacyPane = typeof DesktopComputerPrivacyPaneSchema
 export interface DesktopTaskbarStatusInput {
   /**
    * `working` while any thread runs, `completed` when nothing runs and
-   * finished threads wait unopened, `idle` otherwise. Only the step from
-   * `working` to `completed` is the moment work finished.
+   * finished threads wait unopened, `idle` otherwise.
    */
   status: DesktopTaskbarStatus;
+  /** Override the usual working-to-completed alert when a scheduled check settles. */
+  notifyCompletion?: boolean;
+  /** Every running thread is checking for news, so a previous unread alert can continue. */
+  checkingOnly?: boolean;
   description?: string;
   runningThreadCount?: number;
   /**
@@ -837,6 +840,8 @@ export type DesktopCliCommandResult = typeof DesktopCliCommandResultSchema.Type;
 
 export const DesktopTaskbarStatusInputSchema = Schema.Struct({
   status: DesktopTaskbarStatusSchema,
+  notifyCompletion: Schema.optionalKey(Schema.Boolean),
+  checkingOnly: Schema.optionalKey(Schema.Boolean),
   description: Schema.optionalKey(Schema.String),
   runningThreadCount: Schema.optionalKey(Schema.Number),
   localRunningThreadCount: Schema.optionalKey(Schema.Number),

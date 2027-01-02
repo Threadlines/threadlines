@@ -47,6 +47,7 @@ import {
   OrchestrationOutsideWork,
   OutsideAgentRef,
   ThreadScheduledRun,
+  ScheduledAttention,
   ThreadWorktreeOrigin,
 } from "@threadlines/contracts";
 import * as Option from "effect/Option";
@@ -215,6 +216,7 @@ export const ProjectionThread = Schema.Struct({
   adoptedFromLink: Schema.optional(Schema.NullOr(ThreadAdoptedFromLink)),
   /** See `OrchestrationThread.scheduledRun`. Absent or null reads as none. */
   scheduledRun: Schema.optional(Schema.NullOr(ThreadScheduledRun)),
+  scheduledAttention: Schema.optional(Schema.NullOr(ScheduledAttention)),
   /** See `OrchestrationThread.worktreeOrigin`. Absent or null reads as none. */
   worktreeOrigin: Schema.optional(Schema.NullOr(ThreadWorktreeOrigin)),
   /** See `OrchestrationThread.outsideOrigin`. Absent or null reads as none. */

@@ -20,6 +20,7 @@ import {
   OutsideAgentConnectionId,
   ProjectId,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
   ThreadParticipantId,
   TurnId,
@@ -3060,6 +3061,64 @@ describe("decider child reports", () => {
     expect(dropped.events.map((event) => event.type)).toEqual(["thread.child-report-dropped"]);
     expect(threadIn(dropped.model, CHILD).childRequests.owedReports).toBeUndefined();
 
+    // A later quiet check must not let a reporting child reopen the parent.
+    const checkId = TurnId.make("quiet-check");
+    const afterCheck = {
+      ...dropped.model,
+      threads: dropped.model.threads.map((entry) =>
+        entry.id !== PARENT
+          ? entry
+          : {
+              ...entry,
+              latestTurn: {
+                turnId: checkId,
+                state: "completed" as const,
+                requestedAt: at(36),
+                startedAt: at(36),
+                completedAt: at(37),
+                assistantMessageId: null,
+              },
+              scheduledAttention: {
+                messageId: MessageId.make("watch"),
+                turnId: checkId,
+                previousTurnId: entry.latestTurn?.turnId ?? null,
+                previousCompletedAt: entry.latestTurn?.completedAt ?? null,
+                previousStartedAt: entry.latestTurn?.startedAt ?? null,
+                previousUserMessageAt: null,
+                previousActivityAt: at(25),
+                previousFailedAt: null,
+                quiet: true,
+              },
+            },
+      ),
+    };
+    // A new report carries the current delivery epoch, unlike the cancelled one above.
+    const stillWrapped = await run(
+      (await run(afterCheck, providerTurn("later-report", at(38)))).model,
+      settleReport({ turnId: TurnId.make("later-report") }, "later-report", undefined, at(39)),
+    );
+    expect(stillWrapped.events.map((event) => event.type)).toEqual(["thread.child-report-dropped"]);
+
+    // A report during capture is real activity. A check that might still finish
+    // visibly cannot discard that report on behalf of a future quiet outcome.
+    const checking = {
+      ...afterCheck,
+      threads: afterCheck.threads.map((entry) =>
+        entry.id === PARENT && entry.scheduledAttention && entry.latestTurn
+          ? {
+              ...entry,
+              scheduledAttention: { ...entry.scheduledAttention, quiet: false },
+              latestTurn: { ...entry.latestTurn, state: "running" as const, completedAt: null },
+            }
+          : entry,
+      ),
+    };
+    const during = await run(
+      (await run(checking, providerTurn("later-report", at(38)))).model,
+      settleReport({ turnId: TurnId.make("later-report") }, "later-report", undefined, at(39)),
+    );
+    expect(during.events.map((event) => event.type)).toContain("thread.follow-up-queued");
+
     const reopened = (
       await run(dropped.model, {
         type: "thread.done-override.set",
@@ -3458,6 +3517,29 @@ describe("decider child reports", () => {
       settleReport({ turnId: TurnId.make("child-turn-2") }, "child-turn-2"),
     );
     expect(settled.events.map((event) => event.type)).toEqual(["thread.child-report-dropped"]);
+  });
+
+  it("a scheduled check leaves the stopped parent's hold on child reports intact", async () => {
+    const stopped = await run(await answeredFamily(), {
+      type: "thread.turn.interrupt",
+      commandId: CommandId.make("stop-parent"),
+      threadId: PARENT,
+      createdAt: at(15),
+    });
+
+    const queued = await run(stopped.model, {
+      type: "thread.follow-up.submit",
+      commandId: CommandId.make("check-after-stop"),
+      threadId: PARENT,
+      turnId: CALLER_TURN,
+      message: { messageId: MessageId.make("check"), role: "user", text: "Check", attachments: [] },
+      delivery: "queue",
+      scheduledTaskId: ScheduledTaskId.make("review"),
+      createdAt: at(16),
+    });
+
+    expect(queued.events.map((event) => event.type)).toEqual(["thread.follow-up-queued"]);
+    expect(threadIn(queued.model, PARENT).agentRequests.hold).toBe(true);
   });
 
   it("judges a continue by the message that started the turn, not one steered into it (finding 5)", async () => {
@@ -4376,6 +4458,15 @@ describe("child thread access ceilings (stage 1 step 3)", () => {
             },
             createdAt: at(2),
           },
+          {
+            messageId: MessageId.make("queued-check"),
+            scheduledTaskId: ScheduledTaskId.make("review"),
+            text: "Check the release",
+            attachments: [],
+            runtimeMode: "auto-accept-edits",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            createdAt: at(3),
+          },
         ],
       }),
       thread(GRANDCHILD, {
@@ -4411,6 +4502,7 @@ describe("child thread access ceilings (stage 1 step 3)", () => {
     expect(stoppedIds.has(CHILD)).toBe(true);
     expect(stoppedIds.has(GRANDCHILD)).toBe(true);
     expect(stoppedIds.has(HELD_SIBLING)).toBe(true);
+    expect(threadIn(stopped.model, CHILD).queuedFollowUps).toEqual([]);
     expect(threadIn(stopped.model, PARENT).agentRequests.hold).toBe(true);
     expect(threadIn(stopped.model, CHILD).agentRequests.hold).toBe(false);
     expect(threadIn(stopped.model, GRANDCHILD).agentRequests.hold).toBe(false);
@@ -4425,6 +4517,9 @@ describe("child thread access ceilings (stage 1 step 3)", () => {
       createdAt: at(12),
     });
     expect(threadIn(cleanup.model, CHILD).agentRequests.hold).toBe(false);
+    expect(threadIn(cleanup.model, CHILD).queuedFollowUps).toMatchObject([
+      { messageId: "queued-check" },
+    ]);
   });
 
   it("refuses sending work to a child the user stopped, and refuses a fallback resend after Stop", async () => {

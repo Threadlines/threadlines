@@ -33,6 +33,7 @@ import {
   type AgentThreadsMode,
   type ChildThreadLaunch,
   type ChildThreadWorkspace,
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   type MessageId,
   type ModelSelection,
@@ -106,6 +107,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -132,6 +134,7 @@ import {
 } from "../orchestration/Services/ScheduledTaskNotes.ts";
 import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
+import { checkpointHandover } from "../orchestration/checkpointHandover.ts";
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
 import { isLinkFenced } from "../orchestration/linkFence.ts";
 import { isScheduledTaskError, makeTaskDeletion, type DeleteProposal } from "./taskDeletion.ts";
@@ -207,6 +210,11 @@ export type ScheduledWarmUpHint =
 const EVENTS_UNREACHABLE_AFTER_MS = 10 * 60_000;
 /** A run whose turn never started, with its thread idle this long, has failed. */
 const NEVER_STARTED_GRACE_MS = 60_000;
+/** Give a slow final capture time to arrive after the provider reports idle. */
+export const SCHEDULED_CAPTURE_GRACE_MS = 2 * 60_000;
+/** Only the scheduler's missing end can release a queue after an error. */
+export const scheduledMissingEndId = (threadId: ThreadId, turnId: TurnId) =>
+  CommandId.make(`server:scheduled-missing-end:${derivedUuid(threadId, turnId)}`);
 const GIT_TIMEOUT_MS = 60_000;
 /** An agent's change that nobody answered within a day expires. */
 const REQUEST_TTL_MS = 24 * 60 * 60_000;
@@ -338,6 +346,8 @@ export interface ScheduledTasksShape {
    * its message started.
    */
   readonly recordFinish: (input: {
+    readonly dispatchMessageId?: MessageId;
+    readonly participantId?: ThreadParticipantId | null;
     readonly threadId: ThreadId;
     readonly turnId: TurnId;
     readonly nothingToReport: boolean;
@@ -351,6 +361,7 @@ export interface ScheduledTasksShape {
    * agent can say before the turn ends. False on a failed read.
    */
   readonly nothingToReport: (threadId: ThreadId, messageId: MessageId) => Effect.Effect<boolean>;
+  readonly beforeCaptureEnd: ScheduledRunTurnEndsShape["beforeCaptureEnd"];
   readonly onTurnEnd: ScheduledRunTurnEndsShape["onTurnEnd"];
   /**
    * Which threads still have a turn a restart cut off to be continued or
@@ -2185,6 +2196,9 @@ const make = Effect.gen(function* () {
 
   const runNow: ScheduledTasksShape["runNow"] = (input) =>
     Effect.gen(function* () {
+      // A capture may have committed before its event reaches our subscriber.
+      // Free ended slots before checking overlap and the global cap.
+      if (workingThreads.size > 0) yield* sweepRuns(true);
       // Claimed only from the task as it is: one deleted or edited since it
       // was read is read again (or is gone), never launched from the old read.
       for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
@@ -2260,13 +2274,21 @@ const make = Effect.gen(function* () {
     },
   ) =>
     Effect.gen(function* () {
+      // A sweep can list the run before capture and read its turn afterwards.
+      // Reload only once the terminal state (and its quiet decision) is committed.
+      const current =
+        run.launch?.target.kind === "thread" && end.outcome === "completed"
+          ? yield* repo.getRun(run).pipe(Effect.orElseSucceed(() => Option.none()))
+          : Option.some(run);
+      if (Option.isNone(current) || current.value.messageId !== run.messageId) return;
+      const receipt = current.value.finish;
       const finish =
-        run.finish !== null && end.turnId !== null && run.finish.turnId === end.turnId
-          ? run.finish
-          : null;
+        receipt !== null && end.turnId !== null && receipt.turnId === end.turnId ? receipt : null;
       const status =
         end.outcome === "completed"
-          ? saysNothingToReport(finish)
+          ? saysNothingToReport(finish) &&
+            (run.launch?.target.kind === "new_thread" ||
+              (finish?.followUpMessageId === run.messageId && finish?.quietConfirmed === true))
             ? "nothing_to_report"
             : "finished"
           : end.outcome === "failed"
@@ -2324,12 +2346,56 @@ const make = Effect.gen(function* () {
       yield* events.wakeWaiting;
     });
 
+  // Capture and ingestion subscribe independently. Register before reading the
+  // receipt so an acknowledgement between the read and the wait is never lost.
+  // A missing acknowledgement must not stall the checkpoint or silence the turn.
+  const captures = new Set<{
+    threadId: ThreadId;
+    turnId: TurnId;
+    ready: Deferred.Deferred<void>;
+  }>();
+  const beforeCaptureEnd: ScheduledTasksShape["beforeCaptureEnd"] = (threadId, turnId) =>
+    Effect.gen(function* () {
+      if (!workingThreads.has(threadId)) return;
+      const ready = yield* Deferred.make<void>();
+      const capture = { threadId, turnId, ready };
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => captures.add(capture)),
+        () =>
+          Effect.gen(function* () {
+            const working = yield* repo.listWorkingRuns;
+            if (
+              working.some(
+                (run) =>
+                  run.threadId === threadId &&
+                  run.finish?.turnId === turnId &&
+                  run.finish.followUpMessageId === run.messageId &&
+                  !run.finish.providerCompleted &&
+                  saysNothingToReport(run.finish),
+              )
+            )
+              yield* Deferred.await(ready).pipe(Effect.timeoutOption(Duration.seconds(2)));
+          }),
+        () => Effect.sync(() => captures.delete(capture)),
+      ).pipe(Effect.ignore);
+    });
+
   const onTurnEnd: ScheduledTasksShape["onTurnEnd"] = (input) =>
     Effect.gen(function* () {
       if (input.pendingMessageId === null || !workingThreads.has(input.threadId)) return;
       const runs = yield* repo.listRunsByThread(input.threadId);
       for (const run of runs) {
         if (!isWorkingRun(run) || run.messageId !== input.pendingMessageId) continue;
+        if (
+          run.launch?.target.kind === "thread" &&
+          input.outcome === "completed" &&
+          run.finish?.followUpMessageId === input.pendingMessageId
+        ) {
+          // A checkout can still fail at final capture. The regular scheduler
+          // pass settles this run from the committed turn, including on restart.
+          yield* repo.completeFollowUp(input.threadId, input.pendingMessageId, input.turnId);
+          continue;
+        }
         yield* endRun(run, {
           turnId: input.turnId,
           outcome: input.outcome,
@@ -2345,6 +2411,14 @@ const make = Effect.gen(function* () {
       Effect.catchCause((cause) =>
         Effect.logWarning("scheduled tasks could not record a turn's end", {
           cause: Cause.pretty(cause),
+        }),
+      ),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          for (const capture of captures) {
+            if (capture.threadId === input.threadId && capture.turnId === input.turnId)
+              yield* Deferred.succeed(capture.ready, undefined);
+          }
         }),
       ),
     );
@@ -2456,6 +2530,67 @@ const make = Effect.gen(function* () {
       if (turn !== undefined && turn.turnId !== null) {
         const end = endFromTurn(turn, thread.session);
         if (end !== null) return yield* endRun(run, end);
+        // A provider can go idle without delivering a turn end. An unanswered
+        // check must stay visible and must not occupy every future slot.
+        const newerTurn = thread.latestTurn?.turnId !== turn.turnId ? thread.latestTurn : null;
+        const inactiveSince =
+          newerTurn?.startedAt ??
+          (thread.session?.status === "ready" && thread.session.activeTurnId === null
+            ? thread.session.updatedAt
+            : null);
+        if (
+          run.launch?.target.kind === "thread" &&
+          turn.state === "running" &&
+          inactiveSince != null &&
+          now - Date.parse(inactiveSince) >= SCHEDULED_CAPTURE_GRACE_MS
+        ) {
+          // The provider may have confirmed completion since this sweep
+          // listed the run. A slow checkout still owns the final decision.
+          const current = yield* repo.getRun(run);
+          if (
+            Option.isNone(current) ||
+            !isWorkingRun(current.value) ||
+            current.value.messageId !== messageId
+          )
+            return;
+          const stopped = thread.session?.stopRequestedTurnId === turn.turnId;
+          const confirmed =
+            current.value.finish?.providerCompleted === true &&
+            current.value.finish.turnId === turn.turnId &&
+            current.value.finish.followUpMessageId === messageId;
+          // A turn is registered when it starts, even if its end is lost.
+          // Wait only when the capture worker received the end.
+          if (!stopped && (yield* checkpointHandover.isFinalCaptureDue(thread.id, turn.turnId)))
+            return;
+          // A newer turn owns the thread. Only settle the older scheduled run.
+          if (newerTurn != null) {
+            return yield* endRun(run, {
+              turnId: turn.turnId,
+              outcome: confirmed ? "completed" : "failed",
+              reason: confirmed ? null : "The provider did not confirm the end of this check.",
+            });
+          }
+          // No capture survives a restart. Preserve an acknowledged result
+          // visibly without manufacturing evidence of a clean checkout.
+          const at = new Date(now).toISOString();
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: scheduledMissingEndId(thread.id, turn.turnId),
+            threadId: thread.id,
+            turnId: turn.turnId,
+            checkpointFallback: true,
+            state: stopped ? "interrupted" : confirmed ? "completed" : "error",
+            completedAt: at,
+            createdAt: at,
+          });
+          // A real completion may have won the race. Use the committed outcome.
+          const settled = yield* turns.getByTurnId({ threadId: thread.id, turnId: turn.turnId });
+          if (Option.isSome(settled)) {
+            const actual = endFromTurn(settled.value, thread.session);
+            if (actual) return yield* endRun(run, actual);
+          }
+          return;
+        }
         if (run.status === "queued") {
           yield* repo.updateRun({
             taskId: run.taskId,
@@ -2484,6 +2619,13 @@ const make = Effect.gen(function* () {
           if (run.launch !== null && agentLeft(thread, run.launch.target)) {
             yield* endRun(run, { turnId: null, outcome: "failed", reason: AGENT_LEFT });
             return yield* stopTaskForLeftAgent(run.taskId);
+          }
+          if (thread.session?.stopRequestedTurnId != null) {
+            return yield* endRun(run, {
+              turnId: null,
+              outcome: "interrupted",
+              reason: "Its thread was stopped before the check started.",
+            });
           }
           return yield* endRun(run, {
             turnId: null,
@@ -2525,17 +2667,25 @@ const make = Effect.gen(function* () {
         outcome: session?.status === "interrupted" ? "interrupted" : "failed",
         reason:
           session?.status === "interrupted"
-            ? "A restart cut it off before its turn started."
+            ? "Interrupted before its turn started."
             : plainRunError(session?.lastError, "Its turn never started."),
       });
     });
 
-  const settleThreadRuns = (threadId: ThreadId) =>
+  // Additional settlement triggers are only for continued checks awaiting
+  // capture. In particular a new chat still gets the provider's own error.
+  const awaitingCapture = (run: ScheduledRunRow) =>
+    run.launch?.target.kind === "thread" &&
+    run.finish?.followUpMessageId != null &&
+    run.finish.providerCompleted === true;
+
+  const settleThreadRuns = (threadId: ThreadId, capturesOnly = false) =>
     Effect.gen(function* () {
       const now = yield* nowMillis;
       const runs = yield* repo.listRunsByThread(threadId);
       for (const run of runs) {
-        if (isWorkingRun(run)) yield* settleRun(run, now);
+        if (isWorkingRun(run) && (!capturesOnly || awaitingCapture(run)))
+          yield* settleRun(run, now);
       }
     }).pipe(
       Effect.catchCause((cause) =>
@@ -2612,18 +2762,29 @@ const make = Effect.gen(function* () {
   const recordFinish: ScheduledTasksShape["recordFinish"] = (input) =>
     Effect.gen(function* () {
       const runs = yield* repo.listRunsByThread(input.threadId);
-      // Only a thread a run started takes the tool's word (never a continued one).
-      const own = runs.filter((run) => run.launch?.target.kind === "new_thread");
-      if (own.length === 0) return "not_a_run" as const;
+      if (runs.length === 0) return "not_a_run" as const;
       const turn = yield* turns
         .getByTurnId({ threadId: input.threadId, turnId: input.turnId })
         .pipe(Effect.map(Option.getOrUndefined));
-      const run = own.find(
+      const matching = runs.filter(
         (entry) => entry.messageId !== null && entry.messageId === turn?.pendingMessageId,
       );
-      if (run === undefined) return "not_this_turn" as const;
+      const run = matching[0];
+      if (matching.length !== 1 || !run?.messageId || !run.launch) return "not_this_turn" as const;
+      const target = run.launch.target;
+      if (
+        target.kind === "thread"
+          ? input.dispatchMessageId !== run.messageId ||
+            target.threadId !== input.threadId ||
+            (target.participantId ?? null) !== input.participantId
+          : input.dispatchMessageId !== undefined
+      )
+        return "not_this_turn" as const;
       if (!isWorkingRun(run)) return "already_ended" as const;
       return yield* repo.recordRunFinish({
+        threadId: input.threadId,
+        messageId: run.messageId,
+        participantId: input.participantId ?? null,
         taskId: run.taskId,
         slotUtc: run.slotUtc,
         turnId: input.turnId,
@@ -2763,30 +2924,34 @@ const make = Effect.gen(function* () {
    * Working runs checked against their threads, launching ones from a
    * previous process included.
    */
-  const sweepRuns = Effect.gen(function* () {
-    const now = yield* nowMillis;
-    const working = yield* repo.listWorkingRuns.pipe(Effect.result);
-    // A partial recovery query can succeed even if a queued run broke this read.
-    // Wait for a complete sweep before retrying a possibly delivered launch.
-    if (Result.isFailure(working)) {
-      yield* Effect.logWarning("scheduled tasks deferred recovery after a failed working-run read");
-      return false;
-    }
-    // A failed turn lookup does not tell us whether the message was sent.
-    // Let the launch path check the queue and saved messages as usual.
-    for (const run of working.success) {
-      yield* settleRun(run, now).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("scheduled tasks could not check a run", {
-            taskId: run.taskId,
-            slotUtc: run.slotUtc,
-            cause: Cause.pretty(cause),
-          }),
-        ),
-      );
-    }
-    return true;
-  });
+  const sweepRuns = (capturesOnly = false) =>
+    Effect.gen(function* () {
+      const now = yield* nowMillis;
+      const working = yield* repo.listWorkingRuns.pipe(Effect.result);
+      // A partial recovery query can succeed even if a queued run broke this read.
+      // Wait for a complete sweep before retrying a possibly delivered launch.
+      if (Result.isFailure(working)) {
+        yield* Effect.logWarning(
+          "scheduled tasks deferred recovery after a failed working-run read",
+        );
+        return false;
+      }
+      // A failed turn lookup does not tell us whether the message was sent.
+      // Let the launch path check the queue and saved messages as usual.
+      for (const run of working.success) {
+        if (capturesOnly && !awaitingCapture(run)) continue;
+        yield* settleRun(run, now).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("scheduled tasks could not check a run", {
+              taskId: run.taskId,
+              slotUtc: run.slotUtc,
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        );
+      }
+      return true;
+    });
 
   /**
    * Whether events can reach this computer: with an event task, a relay
@@ -2808,7 +2973,7 @@ const make = Effect.gen(function* () {
     // Runs whose turns ended (one the previous process never saw end, say)
     // are settled first, so they never count against overlap or the cap of
     // the slots claimed next.
-    const readWorkingRuns = yield* sweepRuns;
+    const readWorkingRuns = yield* sweepRuns();
     const now = yield* nowMillis;
     const tasks = yield* repo.listTasks.pipe(Effect.orElseSucceed(() => []));
     yield* checkEventsReachable(tasks, now);
@@ -2866,11 +3031,13 @@ const make = Effect.gen(function* () {
         case "thread.follow-up-unqueued":
         case "thread.session-set":
         case "thread.turn-completed":
+        case "thread.turn-diff-completed":
         case "thread.archived":
         case "thread.deleted": {
           const threadId = event.payload.threadId;
           if (!workingThreads.has(threadId)) return;
-          yield* settleThreadRuns(threadId);
+          if (event.type === "thread.turn-diff-completed" && !event.payload.completesTurn) return;
+          yield* settleThreadRuns(threadId, event.type === "thread.turn-diff-completed");
           return;
         }
         default:
@@ -3073,6 +3240,7 @@ const make = Effect.gen(function* () {
     getTask,
     recordFinish,
     nothingToReport,
+    beforeCaptureEnd,
     onTurnEnd,
     waitForThreads,
     holdCutRun,
@@ -3114,6 +3282,9 @@ export const ScheduledRunTurnEndsLive = Layer.effect(
   ScheduledRunTurnEnds,
   Effect.gen(function* () {
     const scheduledTasks = yield* ScheduledTasks;
-    return ScheduledRunTurnEnds.of({ onTurnEnd: scheduledTasks.onTurnEnd });
+    return ScheduledRunTurnEnds.of({
+      onTurnEnd: scheduledTasks.onTurnEnd,
+      beforeCaptureEnd: scheduledTasks.beforeCaptureEnd,
+    });
   }),
 );

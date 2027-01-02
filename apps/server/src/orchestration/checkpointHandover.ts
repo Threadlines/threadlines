@@ -280,6 +280,10 @@ export const checkpointHandover = {
   owesFinalCapture: (threadId: string, turnId: string) =>
     Effect.map(gateFor(threadId), (gate) => gate.pending.has(turnId)),
 
+  /** Only a reported end can have a capture queued or in progress. */
+  isFinalCaptureDue: (threadId: string, turnId: string) =>
+    Effect.map(gateFor(threadId), (gate) => gate.due.has(turnId) && gate.pending.has(turnId)),
+
   /**
    * The turn is over, so its final capture is about to happen. Counts from the
    * first call; does nothing for a turn that is finished or closed.

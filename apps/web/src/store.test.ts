@@ -2833,6 +2833,84 @@ describe("incremental orchestration updates", () => {
     expect(threadsOf(next)[0]?.latestTurn).toEqual(threadsOf(state)[0]?.latestTurn);
   });
 
+  it("retains an earlier completion on a quiet check until an ordinary message", () => {
+    const threadId = ThreadId.make("thread-1");
+    const messageId = MessageId.make("scheduled");
+    const turnId = TurnId.make("check");
+    const at = "2026-02-27T00:00:04.000Z";
+    const before = "2026-02-27T00:00:01.000Z";
+    const scheduledAttention = {
+      messageId,
+      turnId: null,
+      previousTurnId: TurnId.make("previous"),
+      previousCompletedAt: before,
+      previousStartedAt: before,
+      previousActivityAt: before,
+      previousUserMessageAt: before,
+      previousFailedAt: null,
+      quiet: false,
+    };
+    const message = {
+      threadId,
+      messageId,
+      role: "user" as const,
+      text: "Check",
+      turnId: null,
+      streaming: false,
+      createdAt: at,
+      updatedAt: at,
+    };
+    let state = applyOrchestrationEvent(
+      makeState(makeThread()),
+      makeEvent("thread.message-sent", { ...message, scheduledAttention }),
+      localEnvironmentId,
+    );
+    const session = {
+      threadId,
+      status: "running" as const,
+      providerName: "codex",
+      runtimeMode: "auto" as const,
+      activeTurnId: turnId,
+      lastError: null,
+      updatedAt: at,
+    };
+    state = applyOrchestrationEvent(
+      state,
+      makeEvent("thread.session-set", { threadId, session, turnStartedBy: { messageId } }),
+      localEnvironmentId,
+    );
+    state = applyOrchestrationEvent(
+      state,
+      makeEvent("thread.turn-completed", {
+        threadId,
+        turnId,
+        state: "completed",
+        quietFollowUp: true,
+        completedAt: at,
+      }),
+      localEnvironmentId,
+    );
+    state = applyOrchestrationEvent(
+      state,
+      makeEvent("thread.session-set", {
+        threadId,
+        session: { ...session, status: "stopped", activeTurnId: null },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(state)[0]?.scheduledAttention).toEqual({
+      ...scheduledAttention,
+      turnId,
+      quiet: true,
+    });
+    state = applyOrchestrationEvent(
+      state,
+      makeEvent("thread.message-sent", { ...message, messageId: MessageId.make("regular") }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(state)[0]?.scheduledAttention).toBeUndefined();
+  });
+
   it("settles the running turn when a turn ends without a checkpoint", () => {
     const state = makeState(
       makeThread({

@@ -97,6 +97,7 @@ import {
 } from "@threadlines/shared/threadVerification";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
+import { attentionCompletionAt, attentionFailureAt } from "@threadlines/shared/threadFiling";
 import { formatForkSourceExcerpt, truncate } from "@threadlines/shared/String";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
@@ -2228,11 +2229,20 @@ function ChatViewContent(props: ChatViewProps) {
     [activeProject, handleNewThread, pullRequestDialogState],
   );
 
+  // A scheduled check leaves the earlier reply available to read, even during capture.
+  const completedAt =
+    serverThread && (latestTurnSettled || serverThread.scheduledAttention)
+      ? attentionCompletionAt(serverThread)
+      : null;
+  // A failed start can be newer than the last reply, or have no reply at all.
+  const failedAt = serverThread ? attentionFailureAt(serverThread) : null;
+  const resultAt =
+    failedAt && (!completedAt || Date.parse(failedAt) > Date.parse(completedAt))
+      ? failedAt
+      : completedAt;
   useEffect(() => {
-    if (!serverThread?.id) return;
-    if (!latestTurnSettled) return;
-    if (!activeLatestTurn?.completedAt) return;
-    const turnCompletedAt = Date.parse(activeLatestTurn.completedAt);
+    if (!serverThread?.id || !resultAt) return;
+    const turnCompletedAt = Date.parse(resultAt);
     if (Number.isNaN(turnCompletedAt)) return;
     const seenAt = activeThreadSeenAt ? Date.parse(activeThreadSeenAt) : NaN;
     if (!Number.isNaN(seenAt) && seenAt >= turnCompletedAt) return;
@@ -2241,19 +2251,12 @@ function ChatViewContent(props: ChatViewProps) {
     // or away from the computer, stays unread, so the Dock and taskbar count it
     // and their phone can say so, until they come back.
     const threadRef = scopeThreadRef(serverThread.environmentId, serverThread.id);
-    const completedAt = activeLatestTurn.completedAt;
     const markSeenWhenInUse = () => {
-      if (isPageInUse()) markThreadSeen(threadRef, completedAt);
+      if (isPageInUse()) markThreadSeen(threadRef, resultAt);
     };
     markSeenWhenInUse();
     return onPageUseChange(markSeenWhenInUse);
-  }, [
-    activeLatestTurn?.completedAt,
-    activeThreadSeenAt,
-    latestTurnSettled,
-    serverThread?.environmentId,
-    serverThread?.id,
-  ]);
+  }, [activeThreadSeenAt, resultAt, serverThread?.environmentId, serverThread?.id]);
 
   const selectedProviderByThreadId = composerActiveProvider ?? null;
   const threadProvider = activeThread?.modelSelection.instanceId ?? null;
@@ -7988,6 +7991,7 @@ function ChatViewContent(props: ChatViewProps) {
    */
   const returnQueuedFollowUpsToComposer = async (
     followUps: ReadonlyArray<OrchestrationQueuedFollowUp>,
+    reason: "stop" | "edit",
   ) => {
     const api = readEnvironmentApi(environmentId);
     if (!api || !activeThread || followUps.length === 0) return;
@@ -8001,6 +8005,7 @@ function ChatViewContent(props: ChatViewProps) {
     const usersOwn = followUps.filter(
       (followUp) =>
         !isAgentOrigin(followUp) &&
+        (reason === "edit" || followUp.scheduledTaskId === undefined) &&
         followUp.afterMove !== true &&
         !isChatReadAnswerMessage(followUp.messageId),
     );
@@ -8245,6 +8250,14 @@ function ChatViewContent(props: ChatViewProps) {
     [activeThread, environmentId],
   );
 
+  // Older linked servers leave scheduled messages queued on Stop. Always
+  // let the server record the interrupt before taking back a pending check.
+  const removeChecksAfterStop = () => {
+    for (const followUp of activeThread?.queuedFollowUps ?? []) {
+      if (followUp.scheduledTaskId !== undefined) removeQueuedFollowUp(followUp);
+    }
+  };
+
   const onInterrupt = async () => {
     const api = readEnvironmentApi(environmentId);
     if (!api || !activeThread || isRetiredGrokThreadLocked) return;
@@ -8254,8 +8267,8 @@ function ChatViewContent(props: ChatViewProps) {
       return;
     }
     interruptInFlightTurnByThreadRef.current.set(threadId, turnId);
-    // Nothing queued goes out after Stop: those messages come back to the box.
-    void returnQueuedFollowUpsToComposer(activeThread.queuedFollowUps ?? []);
+    // Return the user's own words. The interrupt cancels scheduled checks on the server.
+    void returnQueuedFollowUpsToComposer(activeThread.queuedFollowUps ?? [], "stop");
     try {
       await api.orchestration.dispatchCommand({
         type: "thread.turn.interrupt",
@@ -8264,6 +8277,7 @@ function ChatViewContent(props: ChatViewProps) {
         ...(turnId ? { turnId } : {}),
         createdAt: new Date().toISOString(),
       });
+      removeChecksAfterStop();
       window.setTimeout(() => {
         if (interruptInFlightTurnByThreadRef.current.get(threadId) === turnId) {
           interruptInFlightTurnByThreadRef.current.delete(threadId);
@@ -8287,9 +8301,10 @@ function ChatViewContent(props: ChatViewProps) {
     if (backgroundWorkStopInFlightRef.current.has(threadId)) return;
     backgroundWorkStopInFlightRef.current.add(threadId);
     // As with Stop on a turn, nothing queued goes out afterwards.
-    void returnQueuedFollowUpsToComposer(activeThread.queuedFollowUps ?? []);
+    void returnQueuedFollowUpsToComposer(activeThread.queuedFollowUps ?? [], "stop");
     try {
       await stopThreadSession(scopeThreadRef(environmentId, threadId));
+      removeChecksAfterStop();
     } catch (error) {
       toastManager.add(
         failureNotice({
@@ -11778,7 +11793,7 @@ function ChatViewContent(props: ChatViewProps) {
       mode: QueuedFollowUpSendNowMode,
     ) => void sendQueuedFollowUpNow(followUp, mode),
     onEditQueuedFollowUp: (followUp: OrchestrationQueuedFollowUp) =>
-      void returnQueuedFollowUpsToComposer([followUp]),
+      void returnQueuedFollowUpsToComposer([followUp], "edit"),
     onRemoveQueuedFollowUp: removeQueuedFollowUp,
   });
   const composerFollowUpQueueChat = useMemo(

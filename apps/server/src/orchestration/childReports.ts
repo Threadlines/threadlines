@@ -159,9 +159,12 @@ export function continuedTurnMessage(
 export function isWrappedByHand(thread: OrchestrationThread): boolean {
   const override = thread.doneOverride;
   if (override === null || override.state !== "done") return false;
-  const turn = thread.latestTurn;
-  const lastTurnAt =
-    turn === null ? null : (turn.completedAt ?? turn.startedAt ?? turn.requestedAt);
+  const { latestTurn: turn, scheduledAttention } = thread;
+  // A pending check can still have news. A report arriving then is itself
+  // activity, so accept it like any other turn until quiet is confirmed.
+  const lastTurnAt = scheduledAttention?.quiet
+    ? (scheduledAttention.previousCompletedAt ?? scheduledAttention.previousStartedAt)
+    : (turn?.completedAt ?? turn?.startedAt ?? turn?.requestedAt ?? null);
   return lastTurnAt === null || Date.parse(override.at) >= Date.parse(lastTurnAt);
 }
 

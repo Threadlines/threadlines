@@ -1,3 +1,4 @@
+import { threadUserMessageAt } from "../../lib/threadSort";
 import type { SidebarThreadSummary } from "../../types";
 import type { ThreadStatusPill } from "../Sidebar.logic";
 import { THREAD_STATUS_PRESENTATION } from "./threadStatusGroups";
@@ -27,21 +28,23 @@ export function selectPickUps(
   dayStartMs: number,
 ): ReadonlyArray<PickUpCandidate> {
   return candidates
-    .filter(
-      ({ thread, isOut }) =>
+    .filter(({ thread, isOut }) => {
+      const messageAt = threadUserMessageAt(thread);
+      return (
         !isOut &&
         thread.archivedAt === null &&
-        thread.latestUserMessageAt !== null &&
-        Date.parse(thread.latestUserMessageAt) < dayStartMs &&
+        messageAt !== null &&
+        Date.parse(messageAt) < dayStartMs &&
         (thread.parentThreadId ?? null) === null &&
         (thread.remoteOrigin ?? null) === null &&
-        (thread.scheduledRun ?? null) === null,
-    )
+        (thread.scheduledRun ?? null) === null
+      );
+    })
     .toSorted(
       (left, right) =>
         Number(needsUser(right)) - Number(needsUser(left)) ||
-        (right.thread.latestUserMessageAt ?? "").localeCompare(
-          left.thread.latestUserMessageAt ?? "",
+        (threadUserMessageAt(right.thread) ?? "").localeCompare(
+          threadUserMessageAt(left.thread) ?? "",
         ),
     )
     .slice(0, PICK_UP_LIMIT);
@@ -109,7 +112,7 @@ export function pickUpAction(input: {
   return {
     action: "open",
     label: "Open",
-    caption: `Last message ${dayInWords(candidate.thread.latestUserMessageAt, dayStartMs)}`,
+    caption: `Last message ${dayInWords(threadUserMessageAt(candidate.thread), dayStartMs)}`,
   };
 }
 

@@ -539,6 +539,10 @@
       "types": "./src/threadVerification.ts",
       "import": "./src/threadVerification.ts"
     },
+    "./scheduledAttention": {
+      "types": "./src/scheduledAttention.ts",
+      "import": "./src/scheduledAttention.ts"
+    },
     "./threadFiling": {
       "types": "./src/threadFiling.ts",
       "import": "./src/threadFiling.ts"

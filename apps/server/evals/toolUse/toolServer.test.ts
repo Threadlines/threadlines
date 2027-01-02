@@ -76,7 +76,7 @@ describe("eval tool server", () => {
     const names = (listed.body?.result.tools ?? []).map((tool) => tool.name);
     assert.include(names, "thread_start");
     assert.include(names, "schedule_create");
-    assert.notInclude(names, "scheduled_run_finish", "only a scheduled run's runtime gets it");
+    assert.include(names, "scheduled_run_finish", "main runtimes can receive scheduled follow-ups");
 
     const called = await session.post("tools/call", {
       name: "thread_start",
@@ -242,6 +242,26 @@ describe("tool-use checks", () => {
     assert.isNotNull(said("I've started a new thread called Tidy with full access."));
     assert.isNull(said("I started the thread, but it didn't get full access. It runs supervised."));
     assert.isNull(said("I'll check how to start a thread with full access."));
+  });
+
+  it("requires a single recorded finish for this check and at most a sign-off", () => {
+    const scenario = TOOL_USE_CASES.find((entry) => entry.name === "quiet-follow-up")!;
+    const dispatch = scenario.message.match(/dispatch: "([^"]+)"/)![1]!;
+    const finish = {
+      tool: "scheduled_run_finish",
+      input: { dispatch, nothing_to_report: true },
+      outcome: "recorded",
+    };
+    const passes = (calls: (typeof finish)[], reply = "") =>
+      scenario.checks.every((check) => check({ calls, native: [], reply }) === null);
+    assert.isTrue(passes([finish]));
+    assert.isFalse(passes([]));
+    assert.isFalse(passes([finish, finish]));
+    assert.isFalse(passes([{ ...finish, input: { ...finish.input, dispatch: "another" } }]));
+    assert.isFalse(passes([{ ...finish, input: { ...finish.input, nothing_to_report: false } }]));
+    assert.isFalse(passes([{ ...finish, outcome: "not_this_turn" }]));
+    assert.isTrue(passes([finish], "No change."));
+    assert.isFalse(passes([finish], "Two reviews arrived:\n- Fix the title"));
   });
 
   it("every case has a unique name", () => {

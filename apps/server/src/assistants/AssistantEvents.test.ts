@@ -3,10 +3,12 @@ import {
   AssistantAlertTargetId,
   CommandId,
   EventId,
+  MessageId,
   type OrchestrationEvent,
   type OrchestrationThread,
   ProjectId,
   ThreadId,
+  TurnId,
   type ScheduledTasksSnapshot,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
@@ -594,6 +596,24 @@ it.layer(NodeServices.layer)("AssistantEvents", (it) => {
         assert.strictEqual(needsYou?.name, "thread.needs_you");
         assert.strictEqual(needsYou?.reason, "plan");
         assert.strictEqual(needsYou?.resolvedAt, null);
+
+        const check = TurnId.make("check");
+        harness.state.thread = {
+          ...harness.state.thread,
+          latestTurn: { ...harness.state.thread.latestTurn!, turnId: check, state: "running" },
+          scheduledAttention: {
+            messageId: MessageId.make("watch"),
+            turnId: check,
+            previousTurnId: TurnId.make(plan.turnId),
+            previousCompletedAt: plan.createdAt,
+            previousStartedAt: plan.createdAt,
+            previousUserMessageAt: null,
+            previousActivityAt: plan.createdAt,
+            previousFailedAt: null,
+            quiet: false,
+          },
+        };
+        assert.strictEqual((yield* record.current(1))?.stands, true);
 
         yield* appended(harness, "thread.proposed-plan-upserted", {
           threadId: THREAD,

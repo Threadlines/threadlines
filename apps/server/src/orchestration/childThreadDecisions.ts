@@ -1835,11 +1835,17 @@ function separationEvents(
  */
 export function childHasLiveWork(
   thread: OrchestrationThread,
-  options: { readonly running?: boolean } = {},
+  options: {
+    readonly running?: boolean;
+    /** An earlier result can still alert while a scheduled check waits or runs. */
+    readonly ignoreScheduledFollowUps?: boolean;
+  } = {},
 ): boolean {
   const session = thread.session;
   const running = options.running === true;
   const latestTurnId = thread.latestTurn?.turnId ?? null;
+  const scheduled = options.ignoreScheduledFollowUps ? thread.scheduledAttention : undefined;
+  const queue = thread.queuedFollowUps ?? [];
   return (
     // Waiting on the user counts too: an approval, a question, a plan to act on.
     collectOpenPendingRequests(thread.activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
@@ -1851,12 +1857,15 @@ export function childHasLiveWork(
         plan.implementedAt === null &&
         plan.dismissedAt === null,
     ) ||
-    thread.latestTurn?.state === "running" ||
-    session?.status === "running" ||
-    session?.status === "starting" ||
+    (thread.latestTurn?.state === "running" && latestTurnId !== scheduled?.turnId) ||
+    ((session?.status === "running" || session?.status === "starting") &&
+      (!scheduled ||
+        (session.activeTurnId != null && session.activeTurnId !== scheduled.turnId))) ||
     hasBackgroundWork(session, running ? "room" : "awaited") ||
     (running && hasLiveCommandRun(thread.commandRuns)) ||
-    (thread.queuedFollowUps ?? []).length > 0 ||
+    (options.ignoreScheduledFollowUps
+      ? queue.some((item) => item.scheduledTaskId == null)
+      : queue.length > 0) ||
     hasLiveSideTurn(thread) ||
     isVerificationLive(thread.verification) ||
     thread.childRequests.open.length > 0

@@ -43,6 +43,7 @@ import { modelLabel } from "../threads/threadOperations.ts";
 import type { ScheduledTasksShape } from "../scheduled/ScheduledTasks.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
 import { callerModelSelection, reasoningSources } from "./threadToolHandlers.ts";
+import { QUIET_FINISH_DETAIL, scheduledDispatches } from "./scheduledDispatch.ts";
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import type { RoomToolName } from "./roomToolAccess.ts";
 import type {
@@ -528,6 +529,7 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
     scope: McpInvocationScope,
     input: {
       readonly nothing_to_report: boolean;
+      readonly dispatch?: string | undefined;
       readonly summary?: string | undefined;
       readonly problems?:
         | ReadonlyArray<{ readonly kind: ScheduledRunProblemKind; readonly detail: string }>
@@ -535,7 +537,7 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
     },
   ): Effect.Effect<ScheduledRunFinishResult> =>
     Effect.gen(function* () {
-      // Granted only to a scheduled run's thread; not gated by the setting.
+      // The scheduler verifies the actual run. Runtime grants alone are insufficient.
       if (!scope.roomTools.has("scheduled_run_finish") || scope.side !== undefined) {
         return {
           outcome: "not_allowed" as const,
@@ -561,11 +563,29 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
       if ("notYours" in latched) {
         return { outcome: "not_this_turn" as const, detail: "Only from the run's own turn." };
       }
+      const dispatchMessageId =
+        input.dispatch !== undefined
+          ? yield* scheduledDispatches.match(scope, latched.turnId, input.dispatch)
+          : undefined;
+      if (
+        input.dispatch !== undefined
+          ? dispatchMessageId === undefined
+          : scope.scheduledRun !== true || scope.participantId !== null
+      ) {
+        return {
+          outcome: "not_this_turn" as const,
+          detail:
+            "This dispatch does not match the active runtime and turn. Keep the result visible.",
+        };
+      }
       const summary = input.summary?.trim();
       const problems = sanitizeProblems(input.problems);
       const recorded = yield* service.recordFinish({
         threadId: scope.threadId,
         turnId: latched.turnId,
+        ...(dispatchMessageId !== undefined
+          ? { dispatchMessageId, participantId: scope.participantId }
+          : {}),
         nothingToReport: input.nothing_to_report,
         summary: summary !== undefined && summary.length > 0 ? summary : null,
         ...(problems !== undefined ? { problems } : {}),
@@ -575,7 +595,9 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
           return {
             outcome: "recorded" as const,
             detail: input.nothing_to_report
-              ? "Recorded. When your turn ends this thread is filed away as read."
+              ? dispatchMessageId !== undefined
+                ? QUIET_FINISH_DETAIL
+                : "Recorded. On a clean finish this new chat can be filed away as read."
               : "Recorded. The run ends with your turn.",
           };
         case "recorded_with_problems":
@@ -590,7 +612,7 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
           return {
             outcome: "not_this_turn" as const,
             detail:
-              "This turn isn't the run's own: the run already ended, or a later message started it.",
+              "No matching scheduled dispatch for this turn. A manual retry cannot finish another turn.",
           };
         case "already_ended":
           return { outcome: "already_ended" as const, detail: "The run already ended." };

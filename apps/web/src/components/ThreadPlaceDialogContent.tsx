@@ -4,6 +4,7 @@ import { MessageSquareIcon } from "lucide-react";
 import { useState } from "react";
 
 import { useInboxThreads } from "../hooks/useInboxThreads";
+import { threadRowActivityAt } from "../lib/threadSort";
 import { useServerKeybindings } from "../rpc/serverState";
 import { selectEnvironmentState, useStore } from "../store";
 import { parentKeyIn, placementCheck } from "../threadPlacement";
@@ -56,7 +57,7 @@ export function ThreadPlaceDialogContent({
       value: candidate.id,
       title: candidate.title,
       ...(sameProject ? {} : { whereLabel: project.name }),
-      timestampAt: candidate.latestUserMessageAt ?? candidate.updatedAt ?? candidate.createdAt,
+      timestampAt: threadRowActivityAt(candidate),
       icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
       searchTerms: [candidate.title, project.name],
       run: async () => {

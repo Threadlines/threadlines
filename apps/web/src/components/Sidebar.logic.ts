@@ -31,6 +31,7 @@ import { shortFamilyTitles } from "./familyTitles.logic";
 import { isHandedBackCompletion, type StillGoingInput } from "@threadlines/shared/childThreads";
 import { sortByChildOrder } from "@threadlines/shared/threadPlacement";
 import {
+  attentionFailureAt,
   hasUnseenCompletion as hasUnseenCompletionSince,
   hasUnseenSessionFailure as hasUnseenSessionFailureSince,
   threadLastActivityAt,
@@ -106,6 +107,7 @@ type ThreadStatusInput = Pick<
   | "hasBlockingUserInput"
   | "interactionMode"
   | "latestTurn"
+  | "scheduledAttention"
   | "session"
   | "sideTurns"
   | "pendingChildApproval"
@@ -208,7 +210,9 @@ export function useThreadJumpHintVisibility(): {
 }
 
 export function hasUnseenCompletion(
-  thread: Pick<SidebarThreadSummary, "latestTurn"> & { lastVisitedAt?: string | undefined },
+  thread: Pick<SidebarThreadSummary, "latestTurn" | "scheduledAttention"> & {
+    lastVisitedAt?: string | undefined;
+  },
 ): boolean {
   return hasUnseenCompletionSince(thread, thread.lastVisitedAt);
 }
@@ -467,7 +471,15 @@ export function resolveThreadStatusPill(input: {
     return WAITING_PILL;
   }
 
-  if (thread.session?.status === "error") {
+  // A late verification failure on the earlier turn outranks a saved session failure.
+  const newCheckFailure =
+    thread.verificationStatus === "failed" &&
+    thread.scheduledAttention &&
+    !thread.scheduledAttention.retainedFailedCheckId;
+  if (
+    attentionFailureAt(thread) !== null &&
+    (!newCheckFailure || thread.session?.status === "error")
+  ) {
     // Failed threads previously showed nothing -- indistinguishable from
     // healthy idle ones, which is the worst place for a failure to hide.
     return FAILED_PILL;
@@ -834,6 +846,7 @@ type InboxLifecycleInput = Pick<
   | "session"
   | "latestUserMessageAt"
   | "latestTurn"
+  | "scheduledAttention"
   | "pendingChildApproval"
   | "pendingScheduleApproval"
   | "pendingSettingsChange"
@@ -1062,6 +1075,7 @@ export function isThreadDone(
     isHandedBackCompletion({
       handedBackTurnId: thread.handedBackTurnId ?? null,
       latestTurn: thread.latestTurn,
+      scheduledAttention: thread.scheduledAttention,
     });
   return fileByFacts(
     {
@@ -1204,7 +1218,10 @@ function isFiledByPullRequest(
   const settledMs = Date.parse(settledAt);
   if (Number.isNaN(settledMs)) return false;
   if (override?.state === "active" && Date.parse(override.at) >= settledMs) return false;
-  const userSpokeAt = thread.latestUserMessageAt ?? thread.latestTurn?.requestedAt ?? null;
+  const userSpokeAt = thread.scheduledAttention
+    ? (thread.scheduledAttention.previousUserMessageAt ??
+      thread.scheduledAttention.previousStartedAt)
+    : (thread.latestUserMessageAt ?? thread.latestTurn?.requestedAt ?? null);
   if (userSpokeAt === null) return true;
   const userSpokeMs = Date.parse(userSpokeAt);
   return Number.isNaN(userSpokeMs) || userSpokeMs <= settledMs;
@@ -1347,17 +1364,18 @@ const FINISHED_WORK_LABELS: ReadonlySet<ThreadStatusPill["label"]> = new Set([
  * answer went back to the parent, or the parent was wrapped) needs no visit.
  */
 export function isUnreadFinishedWork(entry: {
-  readonly thread: Pick<SidebarThreadSummary, "latestTurn">;
+  readonly thread: Pick<SidebarThreadSummary, "latestTurn" | "scheduledAttention">;
   readonly status: ThreadStatusPill | null;
   readonly lastVisitedAt: string | undefined;
   readonly isDone: boolean;
 }): boolean {
   if (entry.isDone || entry.status === null) return false;
-  if (!FINISHED_WORK_LABELS.has(entry.status.label)) return false;
-  return hasUnseenCompletion({
-    latestTurn: entry.thread.latestTurn,
-    lastVisitedAt: entry.lastVisitedAt,
-  });
+  // A check in progress must not clear the badge for an earlier reply.
+  const checking =
+    entry.thread.scheduledAttention !== undefined &&
+    (entry.status.label === "Working" || entry.status.label === "Starting");
+  if (!checking && !FINISHED_WORK_LABELS.has(entry.status.label)) return false;
+  return hasUnseenCompletionSince(entry.thread, entry.lastVisitedAt);
 }
 
 /**
@@ -1581,7 +1599,7 @@ export function inboxCustomOrderPeers<
 
 type DoneSortInput = Pick<
   SidebarThreadSummary,
-  "latestUserMessageAt" | "latestTurn" | "updatedAt" | "createdAt"
+  "latestUserMessageAt" | "latestTurn" | "scheduledAttention" | "updatedAt" | "createdAt"
 >;
 
 /**

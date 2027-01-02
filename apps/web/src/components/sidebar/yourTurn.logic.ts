@@ -3,6 +3,7 @@
  * is. Pure, over the rows `buildInboxSections` already makes, so families,
  * scope and Wrapped follow the same rules here as in the inbox.
  */
+import { attentionCompletionAt, attentionFailureAt } from "@threadlines/shared/threadFiling";
 import { toSortableTimestamp } from "../../lib/threadSort";
 import type { SidebarThreadSummary } from "../../types";
 import { THREAD_STATUS_PRESENTATION } from "../chat/threadStatusGroups";
@@ -175,8 +176,8 @@ function waitingSince(entry: TurnEntry, status: ThreadStatusPill): string | null
   // Asked mid-turn, the question is the last thing that happened in it.
   if (isWaitingOnUserStatus(status)) return thread.updatedAt ?? entry.settledAt;
   // A session can fail with no turn to end.
-  if (status.label === "Failed") return thread.session?.updatedAt ?? entry.settledAt;
-  return thread.latestTurn?.completedAt ?? entry.settledAt;
+  if (status.label === "Failed") return attentionFailureAt(thread) ?? entry.settledAt;
+  return attentionCompletionAt(thread) ?? entry.settledAt;
 }
 
 /** Why it is the user's turn, for a row {@link inboxRowTurn} calls theirs. */
@@ -230,11 +231,14 @@ export function nextOpenTurn(
       : { threadKey: openThreadKey, wasWorking: false, held: null };
   if (entry === undefined) return known;
   const turn = ownTurn(entry);
-  // Read, a finished thread whose agent set itself to come back says so. It
-  // hasn't yet, so the result being read keeps its place.
-  if (known.held !== null && entry.status?.label === "Checking back") return known;
-  if (turn === "working")
-    return known.wasWorking ? known : { ...known, wasWorking: true, held: null };
+  // A future check-back puts the row under Working, but the current turn
+  // has already stopped. Hold its result just as if the status had cleared.
+  const checkingBack = entry.status?.label === "Checking back";
+  if (turn === "working" && !checkingBack) {
+    // A scheduled check can finish quietly. Keep the result the user is still reading.
+    const held = entry.thread.scheduledAttention ? known.held : null;
+    return known.wasWorking && known.held === held ? known : { ...known, wasWorking: true, held };
+  }
   if (turn === "yours") {
     const { status } = entry;
     if (status === null || !CLEARED_BY_READING.has(status.label)) {
@@ -243,15 +247,23 @@ export function nextOpenTurn(
         : known;
     }
     const since = waitingSince(entry, status);
-    return known.held?.status.label === status.label && known.held.since === since
+    return !known.wasWorking &&
+      known.held?.status.label === status.label &&
+      known.held.since === since
       ? known
       : { ...known, wasWorking: false, held: { status, since } };
+  }
+  if (entry.thread.scheduledAttention && entry.thread.session?.status !== "error") {
+    // The session can be ready before capture decides whether the check was quiet.
+    // Keep any earlier result held until a visible completion replaces it.
+    const wasWorking = !entry.thread.scheduledAttention.quiet;
+    return known.wasWorking === wasWorking ? known : { ...known, wasWorking };
   }
   if (!known.wasWorking) return known;
   // It stopped while the user watched: seen already, so its status is gone,
   // or is a failure that no longer counts. One they interrupted is just idle.
   const stopped =
-    entry.status !== null
+    entry.status !== null && !checkingBack
       ? CLEARED_BY_READING.has(entry.status.label)
         ? entry.status
         : null
@@ -340,8 +352,12 @@ const mayFoldAway = (row: InboxLiveRow<TurnEntry>) =>
 const lastActivityMs = (row: InboxLiveRow<TurnEntry>) =>
   Math.max(
     ...[row.entry, ...row.children].flatMap(({ thread }) => [
-      toSortableTimestamp(thread.latestUserMessageAt ?? thread.createdAt) ?? 0,
-      toSortableTimestamp(thread.latestTurn?.completedAt ?? undefined) ?? 0,
+      toSortableTimestamp(
+        thread.scheduledAttention?.previousActivityAt ??
+          thread.latestUserMessageAt ??
+          thread.createdAt,
+      ) ?? 0,
+      toSortableTimestamp(attentionCompletionAt(thread) ?? undefined) ?? 0,
     ]),
   );
 

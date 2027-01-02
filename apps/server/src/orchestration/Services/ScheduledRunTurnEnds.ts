@@ -11,6 +11,8 @@ import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
 export interface ScheduledRunTurnEndsShape {
+  /** Let ingestion finish flushing a reported check before its checkpoint commits. */
+  readonly beforeCaptureEnd: (threadId: ThreadId, turnId: TurnId) => Effect.Effect<void>;
   readonly onTurnEnd: (input: {
     readonly threadId: ThreadId;
     readonly turnId: TurnId;

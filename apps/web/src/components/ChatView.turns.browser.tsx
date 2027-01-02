@@ -10,6 +10,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type RetryAccountPick,
+  ScheduledTaskId,
   type ServerProviderAccountUsage,
   ThreadId,
   ThreadParticipantId,
@@ -3857,6 +3858,59 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await expect
         .element(page.getByText("Grok Bot and dots worked here."))
         .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("leaves scheduled prompts out of the composer when Stop cancels a check", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-watch" as MessageId,
+      targetText: "review the report",
+      sessionStatus: "running",
+      sessionActiveTurnId: "turn-watch" as TurnId,
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                queuedFollowUps: [
+                  {
+                    messageId: "watch-message" as MessageId,
+                    scheduledTaskId: ScheduledTaskId.make("watch"),
+                    text: "check for a new reply",
+                    attachments: [],
+                    runtimeMode: "full-access" as const,
+                    interactionMode: "default" as const,
+                    createdAt: NOW_ISO,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      await expect.element(page.getByText("check for a new reply")).toBeVisible();
+      await page.getByLabelText("Stop generation").click();
+      const dispatched = () =>
+        wsRequests.filter((request) => request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand);
+      // Older servers do not cancel scheduled messages on interrupt.
+      await vi.waitFor(() =>
+        expect(dispatched()).toContainEqual(
+          expect.objectContaining({ type: "thread.follow-up.unqueue", messageId: "watch-message" }),
+        ),
+      );
+      const order = dispatched().map((request) => request.type);
+      expect(order.indexOf("thread.turn.interrupt")).toBeGreaterThanOrEqual(0);
+      expect(order.indexOf("thread.turn.interrupt")).toBeLessThan(
+        order.indexOf("thread.follow-up.unqueue"),
+      );
+      expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.prompt ?? "").toBe("");
     } finally {
       await mounted.cleanup();
     }

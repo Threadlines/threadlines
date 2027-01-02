@@ -1,3 +1,4 @@
+import { attentionAfterSession, attentionAfterEnd } from "@threadlines/shared/scheduledAttention";
 import { liveSideTurns, withSideTurns } from "@threadlines/shared/sideTurns";
 import { clearPendingSwitch } from "@threadlines/shared/usageLimits";
 import { withRefusedMove } from "@threadlines/shared/usageBackupMove";
@@ -70,6 +71,7 @@ import {
 import { applyPeerMessageEvent, type PeerMessageEvent } from "@threadlines/shared/peerMessageState";
 import {
   applyVerificationEvent,
+  attentionAfterVerification,
   pruneVerificationRunsForRevert,
   type VerificationEvent,
 } from "@threadlines/shared/threadVerification";
@@ -291,7 +293,13 @@ function updateVerification(
   const verification = applyVerificationEvent(thread.verification, event);
   return verification === thread.verification
     ? base
-    : { ...base, threads: updateThread(base.threads, thread.id, { verification }) };
+    : {
+        ...base,
+        threads: updateThread(base.threads, thread.id, {
+          verification,
+          scheduledAttention: attentionAfterVerification(thread.scheduledAttention, verification),
+        }),
+      };
 }
 
 /** Folds one secret-request event into its thread's requests (shared reducer). */
@@ -1726,6 +1734,7 @@ export function projectEvent(
           ...nextBase,
           threads: updateThread(nextBase.threads, payload.threadId, {
             messages: cappedMessages,
+            ...(payload.role === "user" ? { scheduledAttention: payload.scheduledAttention } : {}),
             ...(madeOwn ? { stopsWithParent: undefined } : {}),
             updatedAt: event.occurredAt,
           }),
@@ -1745,6 +1754,7 @@ export function projectEvent(
             ...(payload.composer !== undefined || payload.sentFrom !== undefined
               ? { stopsWithParent: undefined }
               : {}),
+            scheduledAttention: undefined,
             updatedAt: payload.createdAt,
           }),
         })),
@@ -1808,6 +1818,7 @@ export function projectEvent(
           ...nextBase,
           threads: updateThread(nextBase.threads, payload.threadId, {
             messages: messages.slice(-MAX_THREAD_MESSAGES),
+            scheduledAttention: undefined,
             ...(payload.composer !== undefined || payload.sentFrom !== undefined
               ? { stopsWithParent: undefined }
               : {}),
@@ -2075,6 +2086,7 @@ export function projectEvent(
           threads: updateThread(withOwed.threads, payload.threadId, {
             session,
             latestTurn,
+            scheduledAttention: attentionAfterSession(thread.scheduledAttention, payload),
             ...(refusedMove !== undefined
               ? { messages: thread.messages.map((entry) => withRefusedMove(entry, refusedMove)) }
               : {}),
@@ -2557,6 +2569,9 @@ export function projectEvent(
           threads: updateThread(nextBase.threads, payload.threadId, {
             checkpoints,
             latestTurn,
+            ...(completesTurn
+              ? { scheduledAttention: attentionAfterEnd(thread.scheduledAttention, payload) }
+              : {}),
             updatedAt: event.occurredAt,
           }),
         };
@@ -2578,6 +2593,7 @@ export function projectEvent(
           return {
             ...nextBase,
             threads: updateThread(nextBase.threads, payload.threadId, {
+              scheduledAttention: attentionAfterEnd(thread.scheduledAttention, payload),
               latestTurn: {
                 ...thread.latestTurn,
                 state: payload.state,
@@ -2715,6 +2731,10 @@ export function projectEvent(
               subagents,
               ...(verification !== undefined ? { verification } : {}),
               latestTurn,
+              scheduledAttention:
+                latestTurn && latestTurn.turnId === thread.scheduledAttention?.turnId
+                  ? thread.scheduledAttention
+                  : undefined,
               // The send that gave a moved thread's agent the conversation
               // is undone: it is owed again.
               ...(revertOwesHistorySeed({

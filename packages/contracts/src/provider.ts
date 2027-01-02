@@ -256,8 +256,8 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   guideTools: Schema.optional(Schema.Boolean),
   /**
-   * With `roomTools`: the thread is a scheduled run's, so its main runtime
-   * also gets `scheduled_run_finish`.
+   * A thread created for a scheduled run can finish without the per-turn
+   * dispatch required for a follow-up in an existing thread.
    */
   scheduledRunTools: Schema.optional(Schema.Boolean),
   /**

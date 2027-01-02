@@ -212,11 +212,13 @@ export function pushAlertActionsForEvent(
       const { threadId, turnId, status, completesTurn } = event.payload;
       // Older events without the flag are past ALERT_EVENT_MAX_AGE_MS anyway.
       if (completesTurn !== true || status === "missing") return [];
+      if (status === "ready" && event.payload.quietFollowUp === true) return [];
       return turnEndAlert(event.occurredAt, threadId, turnId, status === "ready");
     }
     case "thread.turn-completed": {
       const { threadId, turnId, state } = event.payload;
       if (state === "interrupted") return [];
+      if (state === "completed" && event.payload.quietFollowUp === true) return [];
       return turnEndAlert(event.occurredAt, threadId, turnId, state === "completed");
     }
     case "thread.verification-finished": {

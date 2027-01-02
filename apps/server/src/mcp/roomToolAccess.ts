@@ -11,8 +11,8 @@
  * The thread tools (child threads) and the
  * schedule tools ride on the same endpoint and
  * are main-runtime only: a side runtime answers one question read-only and
- * never starts or steers other threads. `scheduled_run_finish` goes only to
- * the runtime of a thread a scheduled run started.
+ * never starts or steers other threads. Main runtimes can receive a scheduled
+ * follow-up without restarting. The finish handler verifies each dispatch.
  */
 
 /** The room endpoint's name, as each provider namespaces its tools. */
@@ -105,23 +105,25 @@ export const ROOM_TOOL_NAMES = [
   ...INVITE_TOOL_NAMES,
   ...THREAD_TOOL_NAMES,
   ...SCHEDULE_TOOL_NAMES,
+  SCHEDULED_RUN_TOOL_NAME,
   ...APP_TOOL_NAMES,
 ] as const;
-export type RoomToolName = (typeof ROOM_TOOL_NAMES)[number] | typeof SCHEDULED_RUN_TOOL_NAME;
+export type RoomToolName = (typeof ROOM_TOOL_NAMES)[number];
 
 /** What a main runtime keeps with rooms, invites and agent-started threads all off. */
-const GUIDE_ONLY_TOOL_NAMES = [...APP_TOOL_NAMES, ...CHAT_READ_TOOL_NAMES] as const;
-
-/** Scheduled runs may report completion but cannot request thread actions or task deletion. */
-const SCHEDULED_ROOM_TOOL_NAMES = [
-  ...ROOM_TOOL_NAMES.filter(
-    (tool) =>
-      tool !== "pr_watch" &&
-      tool !== "schedule_delete" &&
-      !THREAD_ACTION_TOOL_NAMES.some((name) => name === tool),
-  ),
+const GUIDE_ONLY_TOOL_NAMES = [
+  ...APP_TOOL_NAMES,
+  ...CHAT_READ_TOOL_NAMES,
   SCHEDULED_RUN_TOOL_NAME,
 ] as const;
+
+/** Scheduled runs may report completion but cannot request thread actions or task deletion. */
+const SCHEDULED_ROOM_TOOL_NAMES = ROOM_TOOL_NAMES.filter(
+  (tool) =>
+    tool !== "pr_watch" &&
+    tool !== "schedule_delete" &&
+    !THREAD_ACTION_TOOL_NAMES.some((name) => name === tool),
+);
 
 /** What kind of side runtime a credential belongs to. */
 export type RoomSideKind = "ask" | "review";
@@ -132,7 +134,7 @@ export type RoomSideKind = "ask" | "review";
  * With `guideOnly` (rooms, invites and agent-started threads all off)
  * it gets only the app's own tools, so it
  * can still explain why and still ask to change a setting, and those that
- * read chats. An answerer reads
+ * read chats, and finish a scheduled follow-up. An answerer reads
  * the room, the checkout and the guide, and changes nothing; an independent
  * reviewer reads only the checkout, never the conversation.
  */

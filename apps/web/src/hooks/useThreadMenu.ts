@@ -1,6 +1,7 @@
 import { EMPTY_CHILD_REQUEST_STATE, type ScopedThreadRef } from "@threadlines/contracts";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import { childAttachRefusal } from "@threadlines/shared/childThreads";
+import { attentionCompletionAt } from "@threadlines/shared/threadFiling";
 import { PLACEMENT_REFUSALS } from "@threadlines/shared/threadPlacement";
 import { useCallback, useMemo } from "react";
 
@@ -193,7 +194,7 @@ export function useThreadMenu() {
           }
           return;
         case "mark-unread":
-          markThreadUnreadByKey(threadKey, thread.latestTurn?.completedAt);
+          markThreadUnreadByKey(threadKey, attentionCompletionAt(thread));
           return;
         case "wrap-up":
           markThreadDoneByKey(threadKey);
@@ -390,7 +391,7 @@ export function useThreadMenu() {
       switch (clicked) {
         case "mark-unread":
           for (const { key, thread } of threads) {
-            markThreadUnreadByKey(key, thread.latestTurn?.completedAt);
+            markThreadUnreadByKey(key, attentionCompletionAt(thread));
           }
           break;
         case "pin":

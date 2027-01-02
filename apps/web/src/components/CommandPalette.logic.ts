@@ -7,7 +7,7 @@ import {
   type ParsedSearchQuery,
 } from "@threadlines/shared/searchRanking";
 import { type ReactNode } from "react";
-import { sortThreads } from "../lib/threadSort";
+import { sortThreads, threadRowActivityAt } from "../lib/threadSort";
 import { type Project, type SidebarThreadSummary, type Thread } from "../types";
 
 /** The opening list's recent threads. */
@@ -115,6 +115,7 @@ export type BuildThreadActionItemsThread = Pick<
   | "id"
   | "pinnedAt"
   | "projectId"
+  | "scheduledAttention"
   | "title"
 > & {
   updatedAt?: string | undefined;
@@ -163,7 +164,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
         title: thread.title,
         description: descriptionParts.join(` · `),
         ...(projectTitle ? { whereLabel: projectTitle } : {}),
-        timestampAt: thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt,
+        timestampAt: threadRowActivityAt(thread),
         icon: typeof input.icon === "function" ? input.icon(thread) : input.icon,
       },
       leadingContent ? { titleLeadingContent: leadingContent } : {},
