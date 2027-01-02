@@ -4626,6 +4626,36 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
       expect(revoke).toHaveBeenCalledWith({ grantId: "grant-1" });
     });
 
+    // What an agent here may read on another computer is listed too, and taken back there.
+    const laptopId = EnvironmentId.make("environment-laptop");
+    const revokeThere = vi.fn<ChatReadsClient["revoke"]>(async () => undefined);
+    __setChatReadsClientForTests(laptopId, { revoke: revokeThere } as unknown as ChatReadsClient);
+    const held = (grantId: string, from: EnvironmentId | null) => ({
+      grantId: ChatReadGrantId.make(grantId),
+      from:
+        from === null ? null : { deviceId: "device-here", environmentId: from, label: "Desktop" },
+      askerThreadId: ThreadId.make("asking-there"),
+      askerThreadTitle: "CSV retry",
+      agentName: "Claude",
+      providerName: "Anthropic",
+      chatCount: 1,
+      createdAt: "2026-12-29T10:00:00.000Z",
+      expiresAt: "2026-12-30T10:00:00.000Z",
+    });
+    receiveChatReads(laptopId, {
+      requests: [],
+      waiting: [],
+      grants: [held("grant-2", environmentId), held("grant-3", null)],
+    });
+    const there = page.getByTestId("chat-read-grant-grant-2");
+    await expect.element(there).toMatchTextContent('Claude in "CSV retry"');
+    await expect.element(there).toMatchTextContent("1 chat on another computer, until");
+    await expect.element(page.getByTestId("chat-read-grant-grant-3")).not.toBeInTheDocument();
+    await there.getByRole("button", { name: "Remove" }).click();
+    await vi.waitFor(() => {
+      expect(revokeThere).toHaveBeenCalledWith({ grantId: "grant-2" });
+    });
+
     await page.getByRole("combobox", { name: "Agents reading your other chats" }).click();
     await page.getByRole("option", { name: "Off", exact: true }).click();
     await vi.waitFor(() => {

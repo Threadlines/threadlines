@@ -64,17 +64,22 @@ Rules:
 1. A grant covers exact chats, for one asking chat and one AI provider, for 24 hours. A new
    chat, or a switch to another provider, asks again. New messages in a granted chat are
    included. The card says all of this.
-2. One open request per asking chat, provider and holder. Another call adds its chats to it.
+2. One open request per asking chat, provider and holder. Another call adds its chats to it, up
+   to 5,000. A chat the agent asked for by id goes first, so a full request still shows it.
 3. The answer carries the ids you ticked and the ids you were shown. Ticked ones are granted,
    the other shown ones are declined, and the request closes. Ids added after the card was
    drawn go on to a new request.
 4. Declined chats aren't asked about again until you next write in the asking chat. Only a
-   message you wrote counts, never the one that resumes the agent. The asker sends that time;
-   it affects only repeat cards, never access.
+   message you wrote counts, never the one that resumes the agent. A search needs more: it
+   leaves them out until the agent passes `askAgain`, for when your message asks for them, so a
+   follow-up about one chat doesn't bring the card back. Without it, the asker sends no time
+   at all, which every version reads as "still declined". Both affect only repeat cards, never
+   access. Your newest answer about a chat replaces an earlier no.
 5. Nothing about a protected chat leaves before you allow it. The holder doesn't run the
    search words, `since` or the project name against protected chats, so `waiting_for_user`
    says only that some exist. A project name just decides what the card has ticked, except that
-   an agent naming its own project asks only about that one. Titles inside a readable chat (its
+   an agent naming its own project asks only about that one. The answer then always says that
+   other projects with the name may be missing, whether or not there are any. Titles inside a readable chat (its
    parent, who wrote to it) are named only if they are readable. Opening a chat by id gives one
    answer for a chat that doesn't exist and one that can't be asked about, so ids can't be
    probed.
@@ -110,7 +115,7 @@ at most 10 times in a row (`carries`), so a faulty computer can't keep an agent 
 
 One new tool, `thread_search`, and `computer` on `thread_read`.
 
-`thread_search { query?, computer?, project?, since?, next? }`
+`thread_search { query?, computer?, project?, since?, next?, askAgain? }`
 
 - Asks every usable link and this computer at once, 10 s each. One that is offline or slow
   doesn't hold back the rest.
@@ -192,7 +197,8 @@ The app checks its own `chatReads` capability before it subscribes.
   answer. A request whose chat this app doesn't list gets a row of its own in the inbox.
 - **Fleet.** The link's controls get "Read chats" beside the one for starting work.
 - **Settings, Agent abilities.** "Agents reading your other chats", and the agents that can read
-  chats now, each with Remove.
+  chats now, each with Remove. Also lists what this computer's agents may read on other
+  computers the app is connected to, since approvals are kept there.
 
 ## Tests that must exist
 

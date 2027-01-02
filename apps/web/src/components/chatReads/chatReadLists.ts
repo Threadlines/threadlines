@@ -18,8 +18,8 @@ const SETTLE_MS = 700;
 export interface ChatReadList {
   /** Null until the first load. A reload keeps the last list. */
   readonly chats: readonly ChatReadRequestChat[] | null;
-  /** The request's chat count when this was last asked for. */
-  readonly forCount: number;
+  /** What the request covered when this was last asked for (coverageOf). */
+  readonly covers: string;
   readonly loading: boolean;
   readonly settling: boolean;
   readonly error: string | null;
@@ -32,12 +32,19 @@ export const useChatReadListStore = create<Readonly<Record<string, ChatReadList 
 
 const EMPTY: ChatReadList = {
   chats: null,
-  forCount: 0,
+  covers: "",
   loading: false,
   settling: false,
   error: null,
   ticks: undefined,
 };
+
+/** A full request keeps its count when a chat asked for by id takes another's place. */
+const coverageOf = ({ request }: OpenChatRead): string =>
+  JSON.stringify([
+    request.chatCount,
+    request.purposes.flatMap((purpose) => purpose.threadId ?? []),
+  ]);
 
 function patch(key: string, next: Partial<ChatReadList>): void {
   useChatReadListStore.setState((state) => ({ [key]: { ...(state[key] ?? EMPTY), ...next } }));
@@ -72,7 +79,7 @@ function dropClosed(): void {
 export async function loadChatReadList(open: OpenChatRead): Promise<void> {
   const key = chatReadKey(open);
   dropClosed();
-  patch(key, { loading: true, error: null, forCount: open.request.chatCount });
+  patch(key, { loading: true, error: null, covers: coverageOf(open) });
   try {
     const { chats } = await requireChatReadsClient(open.environmentId).chats({
       requestId: open.request.requestId,
@@ -97,7 +104,7 @@ export function useChatReadLists(
   useEffect(() => {
     for (const open of requests) {
       const list = lists[chatReadKey(open)];
-      if (list?.loading === true || list?.forCount === open.request.chatCount) continue;
+      if (list?.loading === true || list?.covers === coverageOf(open)) continue;
       void loadChatReadList(open);
     }
   }, [lists, requests]);

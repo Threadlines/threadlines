@@ -54,6 +54,8 @@ export interface ChatFindInput {
   readonly project?: string | undefined;
   readonly since?: string | undefined;
   readonly next?: string | undefined;
+  /** The user has since asked for chats they said no to. */
+  readonly askAgain?: boolean | undefined;
 }
 
 export interface ChatFinderShape {
@@ -134,6 +136,10 @@ const turnedOff = (computer: Computer) =>
 
 const WAIT_FOR_USER =
   "The user has a card asking whether you may read them, and you get a message once they allow any. Don't wait or ask again: say what you found so far and that the rest waits for their answer.";
+
+/** Said whenever it applies, also with no such project, so it gives none away. */
+const OWN_PROJECT_ONLY =
+  " `project` named this chat's own project, so the user isn't asked about any other. Chats in other projects whose names contain it are listed only if you may already read them. If the user wants the rest too, search without `project`.";
 
 const make = Effect.gen(function* () {
   const gate = yield* ChatReadGate;
@@ -379,7 +385,8 @@ const make = Effect.gen(function* () {
     if ("status" in answer) return { ...name, status: answer.status, reason: answer.reason };
     const { page } = answer;
     const through = { through: page.through };
-    const more = `${page.next !== undefined ? " It also has more pages." : ""}${first}`;
+    const notes = `${first}${page.ownProjectOnly === true ? OWN_PROJECT_ONLY : ""}`;
+    const more = `${page.next !== undefined ? " It also has more pages." : ""}${notes}`;
     switch (page.restricted) {
       case "waiting":
         return {
@@ -393,7 +400,7 @@ const make = Effect.gen(function* () {
           ...name,
           status: "declined",
           ...through,
-          reason: `The user said no to some chats, so those weren't checked.${more}`,
+          reason: `The user said no to some chats, so those weren't checked. Only if their newest message asks for them, search again with \`askAgain: true\`.${more}`,
         };
       case "off":
         return {
@@ -419,12 +426,12 @@ const make = Effect.gen(function* () {
           };
         }
         return page.next !== undefined
-          ? { ...name, status: "partly", ...through, reason: `It has more pages.${first}` }
+          ? { ...name, status: "partly", ...through, reason: `It has more pages.${notes}` }
           : {
               ...name,
-              status: "checked",
+              status: page.ownProjectOnly === true ? "partly" : "checked",
               ...through,
-              ...(first === "" ? {} : { reason: first.trim() }),
+              ...(notes === "" ? {} : { reason: notes.trim() }),
             };
     }
   };
@@ -483,13 +490,18 @@ const make = Effect.gen(function* () {
           : "at" in since
             ? { at: since.at }
             : since.computers[environmentId];
+      // Chats the user said no to stay out of a follow-up that isn't about them.
+      const asking: ChatReader =
+        input.askAgain === true
+          ? reader
+          : { ...reader, asker: { ...reader.asker, lastUserMessageAt: null } };
       const answered = yield* Effect.forEach(
         computers,
         (computer) =>
           Effect.gen(function* () {
             const from = sinceOn(computer.environmentId);
             const cursor = page?.more[computer.environmentId];
-            const answer = yield* ask(reader, computer, {
+            const answer = yield* ask(asking, computer, {
               limit,
               ...(query !== undefined ? { query } : {}),
               ...(project !== undefined ? { project } : {}),
@@ -543,13 +555,16 @@ const make = Effect.gen(function* () {
         page?.unread ?? (since === undefined || "at" in since ? [] : since.unread),
       );
       const outside = reader.here?.limit ?? null;
+      /** Every chat there could be read or asked about, apart from pages still to come. */
+      const coversAll = (found: Extract<ChatSearchPage, { readonly outcome: "ok" }>) =>
+        found.restricted === undefined && found.ownProjectOnly !== true && outside === null;
       const more: Record<string, string> = {};
       for (const { computer, answer } of answered) {
         if ("status" in answer) continue;
         if (answer.page.next !== undefined) more[computer.environmentId] = answer.page.next;
         else if (answer.page.restricted !== "waiting") {
           checked[computer.environmentId] = { change: answer.page.change, at: answer.page.through };
-          if (answer.page.restricted === undefined && outside === null) {
+          if (coversAll(answer.page)) {
             unread.delete(computer.environmentId);
           } else unread.add(computer.environmentId);
         }
@@ -565,8 +580,7 @@ const make = Effect.gen(function* () {
         page?.short === true ||
         answered.some(
           ({ answer }, index) =>
-            statuses[index]!.status !== "checked" &&
-            !("page" in answer && answer.page.restricted === undefined && outside === null),
+            statuses[index]!.status !== "checked" && !("page" in answer && coversAll(answer.page)),
         );
       const detail = [
         chats.length > 0

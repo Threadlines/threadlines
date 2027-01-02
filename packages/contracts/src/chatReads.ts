@@ -63,7 +63,8 @@ export const ChatReadAsker = Schema.Struct({
   providerName: TrimmedNonEmptyString,
   /**
    * When the user last wrote in the asking chat. Chats declined after it are
-   * not asked about again. Affects only repeat cards, never access.
+   * not asked about again. Null on a search the user hasn't asked to cover
+   * those: none are asked about then. Affects only repeat cards, never access.
    */
   lastUserMessageAt: Schema.NullOr(IsoDateTime),
   /**
@@ -162,6 +163,11 @@ export const ChatSearchPage = Schema.Union([
     rows: Schema.Array(ChatSearchRow),
     next: Schema.optional(TrimmedNonEmptyString),
     restricted: Schema.optional(ChatReadRestriction),
+    /**
+     * The search named the asker's own project, so nobody was asked about other
+     * projects. Says nothing about whether there are any by that name.
+     */
+    ownProjectOnly: Schema.optional(Schema.Literal(true)),
     requestId: Schema.optional(ChatReadRequestId),
     /** Readable chats whose reply is still being written. */
     stillWriting: NonNegativeInt,
