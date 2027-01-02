@@ -134,7 +134,7 @@ import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
 import { isLinkFenced } from "../orchestration/linkFence.ts";
-import { makeTaskDeletion, type DeleteProposal } from "./taskDeletion.ts";
+import { isScheduledTaskError, makeTaskDeletion, type DeleteProposal } from "./taskDeletion.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { SystemWake } from "../power/Services/SystemWake.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -1280,9 +1280,7 @@ const make = Effect.gen(function* () {
           )
           .pipe(
             Effect.mapError((error) =>
-              error instanceof ScheduledTaskError
-                ? error
-                : taskError("Couldn't record the request."),
+              isScheduledTaskError(error) ? error : taskError("Couldn't record the request."),
             ),
           );
       }

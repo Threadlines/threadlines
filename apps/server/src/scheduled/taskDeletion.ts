@@ -7,6 +7,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
 import { isLinkFenced } from "../orchestration/linkFence.ts";
@@ -31,6 +32,8 @@ export interface DeleteProposal {
 
 type Caller = Pick<ScheduledTaskRequestRow, "threadId" | "participantId">;
 type Deletion = Extract<ScheduledTaskRequestRow["payload"]["change"], { kind: "delete" }>;
+
+export const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const refuse = (detail: string) => new ScheduledTaskError({ detail });
 const changed =
   "The task, its run history or access changed. Nothing was deleted. Ask for a new review.";
@@ -178,7 +181,7 @@ export const makeTaskDeletion = Effect.gen(function* () {
       return { name: task.name, change };
     }).pipe(
       Effect.mapError((error) =>
-        error instanceof ScheduledTaskError
+        isScheduledTaskError(error)
           ? error
           : refuse("Couldn't verify the task and its history. Nothing was deleted."),
       ),
