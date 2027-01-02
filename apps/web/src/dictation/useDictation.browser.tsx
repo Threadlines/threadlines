@@ -95,7 +95,7 @@ function DictationHarness({
     <div>
       <output data-testid="status">{dictation.status}</output>
       <output data-testid="error">{dictation.error ?? ""}</output>
-      <button type="button" onClick={dictation.start}>
+      <button type="button" onClick={() => dictation.start()}>
         start
       </button>
       <button type="button" onClick={dictation.stop}>

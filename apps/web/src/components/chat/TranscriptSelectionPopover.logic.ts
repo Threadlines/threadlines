@@ -49,8 +49,8 @@ export function isSameTranscriptSelection(
 
 /**
  * The selection after the reader finishes a click, drag or key press in the
- * transcript, given what is selected now. A note with text in it stays until
- * it is added or cancelled; the actions and an empty note follow the page's
+ * transcript, given what is selected now. A note with text in it, or one being
+ * dictated into, stays until it is added or cancelled; the actions and an empty note follow the page's
  * selection, so a click elsewhere closes them and a new selection replaces
  * them. The same text reported again (a page that scrolled under it) keeps
  * what the popover shows and takes the text's new place.
@@ -58,11 +58,12 @@ export function isSameTranscriptSelection(
 export function nextTranscriptSelection(
   current: TranscriptSelection | null,
   selected: TranscriptSelection | null,
+  dictating = false,
 ): TranscriptSelection | null {
   if (current !== null && selected !== null && isSameTranscriptSelection(current, selected)) {
     return { ...current, anchor: selected.anchor };
   }
-  if (current?.mode === "note" && current.note.trim().length > 0) {
+  if (current?.mode === "note" && (dictating || current.note.trim().length > 0)) {
     return current;
   }
   return selected;

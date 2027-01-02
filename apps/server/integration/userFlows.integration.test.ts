@@ -162,10 +162,9 @@ const changeFilesInTurn = (
 const undoAllTurns = (harness: OrchestrationIntegrationHarness) =>
   Effect.gen(function* () {
     yield* harness.engine.dispatch({
-      type: "thread.checkpoint.revert",
       commandId: CommandId.make("undo"),
       threadId: THREAD,
-      turnCount: 0,
+      ...(yield* harness.selectAllFiles(THREAD, 0)),
       createdAt: AT,
     });
     const { activities } = yield* harness.waitForThread(
@@ -354,10 +353,9 @@ describe("user flows", () => {
       fs.writeFileSync(inProject("todo.txt"), "pick the tomatoes\n");
 
       yield* app.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("undo"),
         threadId: THREAD,
-        turnCount: 0,
+        ...(yield* app.selectAllFiles(THREAD, 0)),
         createdAt: AT,
       });
       yield* app.waitForThread(THREAD, (thread) => thread.checkpoints.length === 0, 10_000);
@@ -459,10 +457,9 @@ describe("user flows", () => {
         });
 
         yield* app.engine.dispatch({
-          type: "thread.checkpoint.revert",
           commandId: CommandId.make("undo"),
           threadId: THREAD,
-          turnCount,
+          ...(yield* app.selectAllFiles(THREAD, turnCount)),
           createdAt: AT,
         });
         const thread = yield* app.waitForThread(
@@ -756,10 +753,9 @@ describe("user flows", () => {
       });
       yield* reopened.waitForThread(THREAD, (entry) => entry.session?.status === "stopped");
       yield* reopened.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("undo-both"),
         threadId: THREAD,
-        turnCount: 0,
+        ...(yield* reopened.selectAllFiles(THREAD, 0)),
         createdAt: AT,
       });
       yield* reopened.waitForThread(THREAD, (entry) => entry.checkpoints.length === 0);

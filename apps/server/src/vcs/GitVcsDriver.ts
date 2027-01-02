@@ -2696,6 +2696,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               "--no-abbrev",
               "--no-renames",
               "--no-ext-diff",
+              // Files added with `git add -N`, and submodules whatever the settings say.
+              "--ita-visible-in-index",
+              "--ignore-submodules=none",
               "-z",
               ...(revision ? [revision] : []),
               "--",
@@ -2712,6 +2715,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           );
 
         const staged = yield* stagedChanges(null, []);
+        const unstaged: string[] = [];
         const created = new Set(input.created);
         const candidates = [...new Set(input.turns.flatMap(({ paths }) => paths))].filter((path) =>
           staged?.has(path),
@@ -2729,14 +2733,15 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             const different = yield* stagedChanges(revision, unknown);
             for (const path of unknown) if (different?.has(path) === false) theirs.add(path);
           }
-          if (theirs.size === 0) continue;
+          unstaged.push(...theirs);
+          if (theirs.size === 0 || input.dryRun) continue;
           yield* execute({
             operation,
             cwd,
             args: ["reset", "--quiet", "--", ...[...theirs].map(literalPathspec)],
-            allowNonZeroExit: true,
           });
         }
+        return { unstaged, staged: [...(staged?.keys() ?? [])] };
       },
     ),
 
@@ -2884,7 +2889,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             operation,
             cwd: toplevel,
             args: ["reset", "--quiet", "--", literalPathspec(input.path)],
-            allowNonZeroExit: true,
           });
         }
         return true;

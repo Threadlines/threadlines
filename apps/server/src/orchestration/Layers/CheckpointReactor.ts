@@ -190,12 +190,12 @@ function selectiveRevertSummary(outcome: SelectiveRevertOutcome): string {
     const suffix = overflow > 0 ? ` and ${overflow} more` : "";
     return `Reverted ${fileCount(outcome.revertedFileCount)}; left ${fileCount(
       outcome.conflicts.length,
-    )} with conflicting edits untouched: ${listed}${suffix}`;
+    )} alone: ${listed}${suffix}`;
   }
   if (outcome.revertedFileCount > 0) {
     return `Reverted ${fileCount(outcome.revertedFileCount)} for this thread`;
   }
-  return "No file changes to revert for this thread";
+  return "No files reverted for this thread";
 }
 
 const make = Effect.gen(function* () {
@@ -1622,6 +1622,14 @@ const make = Effect.gen(function* () {
       // Asked for twice (two windows): the first already undid it. Going on
       // would restore files over anything changed since.
       if (cut === null) return;
+      const confirmed =
+        context.mode === "selective"
+          ? yield* checkpointRevert.confirmFiles(context, event.payload)
+          : undefined;
+      if (confirmed && "refused" in confirmed) {
+        yield* failRevert(confirmed.refused);
+        return;
+      }
       const rolledBackTurns = cut.undoneTurnCount;
       const targetUserMessageId = targetUserMessageIdForCheckpointRewind({
         thread: context.thread,
@@ -1672,7 +1680,7 @@ const make = Effect.gen(function* () {
       const startedOver =
         stopped?._tag === "Success" ? stopped.success.conversationRolledBack : undefined;
 
-      const restored = yield* Effect.result(checkpointRevert.applyRevert(context));
+      const restored = yield* Effect.result(checkpointRevert.applyRevert(context, confirmed));
       const revertOutcome = restored._tag === "Success" ? restored.success : null;
       if (revertOutcome === null) {
         const filesDetail =

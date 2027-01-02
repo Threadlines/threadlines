@@ -27,7 +27,7 @@ import { openExternalUrl } from "../../lib/externalLinks";
 import {
   pullRequestReviewMutationOptions,
   pullRequestSetFileViewedMutationOptions,
-} from "../../lib/pullRequestsReactQuery";
+} from "../../lib/pullRequestWrites";
 import { cn } from "../../lib/utils";
 import { AnnotatedDiffView } from "../diffs/AnnotatedDiffView";
 import { DiffCommentDraft } from "../diffs/DiffCommentAnnotation";

@@ -13,6 +13,10 @@
  *
  * @module SelectiveRevert
  */
+import * as NodePath from "node:path";
+
+import type { OrchestrationThreadActivity } from "@threadlines/contracts";
+
 import type {
   CheckpointEntry,
   CheckpointRename,
@@ -63,6 +67,8 @@ export interface SelectiveRevertPlan {
   readonly conflicts: ReadonlyArray<SelectiveRevertConflict>;
   /** Changed between the snapshots but not attributed to the thread; left untouched. */
   readonly unattributedPaths: ReadonlyArray<string>;
+  /** New name to old name, renames that only changed upper and lower case included. */
+  readonly renamedFrom: ReadonlyMap<string, string>;
 }
 
 export interface BuildSelectiveRevertPlanInput {
@@ -93,6 +99,8 @@ export interface BuildSelectiveRevertPlanInput {
   readonly renamedFrom?: ReadonlyMap<string, string>;
   /** Paths put back from between the undone turns; see `versionBeforeTurns`. */
   readonly broughtBack?: ReadonlySet<string>;
+  /** The only paths that may change. Without it, every path may. */
+  readonly selectedPaths?: ReadonlySet<string> | undefined;
 }
 
 /** Whether the undone turns are known to have changed the entry's path. */
@@ -180,6 +188,9 @@ export function buildSelectiveRevertPlan(
       noopPaths.push(entry.path);
       continue;
     }
+    if (input.selectedPaths?.has(entry.path) === false) {
+      continue;
+    }
     if (input.contestedPaths.has(normalizedPath)) {
       // Interleaved edits inside the snapshot range cannot be undone with a
       // single range-level inverse: the thread's snapshot diff already
@@ -251,6 +262,7 @@ export function buildSelectiveRevertPlan(
     contestedCandidatePaths: contestedCandidatePaths.filter(canUndo),
     conflicts,
     unattributedPaths,
+    renamedFrom,
   };
 }
 
@@ -279,6 +291,63 @@ export function attributedPathsForTurnRange(input: {
     }
   }
   return paths;
+}
+
+const asRecord = (value: unknown): Record<string, unknown> =>
+  typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+
+/**
+ * The files an agent said it edited, relative to the checkout. Agents name them in
+ * different places of a finished edit: its `changes` (Codex nests them under `item`
+ * and has a rename's new name beside the kind), an ACP diff or location, or only
+ * the tool's own input. A command names none.
+ */
+export function pathsReportedEdited(
+  activities: ReadonlyArray<Pick<OrchestrationThreadActivity, "kind" | "payload">>,
+  /** Every path the checkout is known by. */
+  checkoutRoots: ReadonlyArray<string>,
+): ReadonlySet<string> {
+  const reported = new Set<string>();
+  for (const activity of activities) {
+    const { itemType, status, data: payloadData } = asRecord(activity.payload);
+    if (activity.kind !== "tool.completed" || itemType !== "file_change") continue;
+    if (status !== "completed") continue;
+    const data = asRecord(payloadData);
+    const named = [
+      data.input,
+      data.rawInput,
+      ...[data.changes, asRecord(data.item).changes, data.content, data.locations].flatMap((list) =>
+        Array.isArray(list) ? list : [],
+      ),
+    ].flatMap((value) => {
+      const { path, file_path, filePath, notebook_path, kind } = asRecord(value);
+      return [path, file_path, filePath, notebook_path, asRecord(kind).move_path];
+    });
+    for (const name of named) {
+      if (typeof name !== "string" || name === "") continue;
+      for (const root of checkoutRoots) {
+        const path = NodePath.relative(root, NodePath.resolve(root, name));
+        reported.add(path.replaceAll(NodePath.sep, "/"));
+      }
+    }
+  }
+  return reported;
+}
+
+/** Puts all names of a renamed file in one group. Each rename has the old name first. */
+export function groupRenamedPaths(
+  paths: ReadonlyArray<string>,
+  renames: ReadonlyArray<ReadonlyArray<string>>,
+): ReadonlyArray<ReadonlyArray<string>> {
+  const groups = new Map<string, ReadonlyArray<string>>();
+  for (const names of renames) {
+    const group = [...new Set(names.flatMap((name) => groups.get(name) ?? [name]))];
+    for (const name of group) groups.set(name, group);
+  }
+  const listed = new Set(paths);
+  return [...new Set(paths.map((path) => groups.get(path) ?? [path]))].map((group) =>
+    group.filter((path) => listed.has(path)),
+  );
 }
 
 /** What one turn did to a path, with the snapshots from right before and after it. */

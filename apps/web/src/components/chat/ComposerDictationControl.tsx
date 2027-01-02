@@ -13,7 +13,8 @@
  * control with it) for an approval.
  *
  * The recording state itself lives in `useDictation`, owned by `ChatComposer`,
- * because a failed clip is reported in the composer's notice dock.
+ * because a failed clip is reported in the composer's notice dock. Note fields
+ * share it and render this same control (`NoteDictation`).
  *
  * @module ComposerDictationControl
  */
@@ -89,6 +90,15 @@ const CHEVRON_CLASS_NAME =
 /** How a hold started: only the same input can end it. */
 type HoldSource = "pointer" | "keyboard";
 
+/** Key presses one field has acted on, so no other field acts on them too. */
+const claimedShortcutEvents = new WeakSet<KeyboardEvent>();
+
+function claimShortcutEvent(event: KeyboardEvent) {
+  event.preventDefault();
+  event.stopPropagation();
+  claimedShortcutEvents.add(event);
+}
+
 export function useDictationGestures(input: {
   environmentId: EnvironmentId | null | undefined;
   /** Dictation can't run right now (pending approval, blocking question, offline). */
@@ -99,6 +109,8 @@ export function useDictationGestures(input: {
   keybindings: ResolvedKeybindingsConfig;
   terminalOpen: boolean;
   modelPickerOpen: boolean;
+  /** Whether the shortcut means this field, where more than one can take it. */
+  takesShortcut?: () => boolean;
 }) {
   const { environmentId, disabled, micShown, dictation } = input;
   const status = useDictationStatus(environmentId);
@@ -224,11 +236,13 @@ export function useDictationGestures(input: {
       if (forgetKeyUp() || event.repeat) {
         // With a modifier already up, a repeat would otherwise type the letter
         // or run another shortcut.
-        event.preventDefault();
-        event.stopPropagation();
+        claimShortcutEvent(event);
         return;
       }
       claimedCodeRef.current = null;
+    }
+    if (claimedShortcutEvents.has(event)) {
+      return;
     }
     const command = resolveShortcutCommand(event, input.keybindings, {
       context: {
@@ -237,11 +251,10 @@ export function useDictationGestures(input: {
         modelPickerOpen: input.modelPickerOpen,
       },
     });
-    if (command !== "composer.dictate") {
+    if (command !== "composer.dictate" || input.takesShortcut?.() === false) {
       return;
     }
-    event.preventDefault();
-    event.stopPropagation();
+    claimShortcutEvent(event);
     claimedCodeRef.current = code;
     if (event.repeat || isKeyboardOwnedByDialog()) {
       return;

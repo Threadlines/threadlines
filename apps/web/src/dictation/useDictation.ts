@@ -15,7 +15,7 @@ import type {
   ScopedThreadRef,
 } from "@threadlines/contracts";
 import { DICTATION_MAX_CLIP_MS, DICTATION_SAMPLE_RATE } from "@threadlines/contracts";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from "react";
 
 import { readEnvironmentApi } from "../environmentApi";
 import { getClientSettings } from "../hooks/useSettings";
@@ -38,6 +38,57 @@ export interface DictationControl {
   readonly stop: () => void;
   readonly cancel: () => void;
   readonly clearError: () => void;
+}
+
+/** A field other than the chat's own composer that words can be dictated into. */
+export interface DictationTarget {
+  readonly onText: (text: string) => void;
+}
+
+/**
+ * The one dictation the composer and the note fields share. `owner` is the field
+ * the current recording, transcription or error belongs to; null is the composer.
+ */
+export interface DictationSession extends Omit<DictationControl, "start"> {
+  readonly owner: DictationTarget | null;
+  readonly start: (target?: DictationTarget) => void;
+  /** Read at call time, so a handler from an earlier render still asks correctly. */
+  readonly isOwner: (target: DictationTarget | null) => boolean;
+  readonly isBusy: () => boolean;
+  /** A field that is going away takes its recording, words and error with it. */
+  readonly discard: (target: DictationTarget) => void;
+}
+
+/** The session as one field sees it: idle while another field has it. */
+export function dictationControlFor(
+  session: DictationSession,
+  target: DictationTarget | null,
+): DictationControl {
+  const mine = session.owner === target;
+  return {
+    status: mine ? session.status : "idle",
+    elapsedMs: mine ? session.elapsedMs : 0,
+    error: mine ? session.error : null,
+    start: () => session.start(target ?? undefined),
+    stop: () => {
+      if (session.isOwner(target)) session.stop();
+    },
+    cancel: () => {
+      if (session.isOwner(target)) session.cancel();
+    },
+    clearError: () => {
+      if (session.isOwner(target)) session.clearError();
+    },
+  };
+}
+
+/** Dictated words placed at `cursor`, spaced only where a neighbouring character needs it. */
+export function spaceDictatedText(current: string, cursor: number, text: string): string {
+  const before = current.slice(0, cursor).slice(-1);
+  const after = current.slice(cursor).slice(0, 1);
+  const prefix = before !== "" && !/\s/.test(before) ? " " : "";
+  const suffix = after !== "" && !/\s/.test(after) ? " " : "";
+  return `${prefix}${text}${suffix}`;
 }
 
 /** The user-facing sentence for a failure the server reported. */
@@ -86,7 +137,7 @@ export function useDictation(input: {
   readonly chat: ScopedThreadRef;
   /** `leftChat` is the chat the words belong to once it is no longer on screen. */
   readonly onText: (text: string, leftChat: ScopedThreadRef | null) => void;
-}): DictationControl {
+}): DictationSession {
   const [status, setStatusState] = useState<DictationRecordingStatus>("idle");
   // What start and stop go by. A caller holding one from an earlier render, as a
   // key release can, would otherwise see "idle" and leave the mic recording.
@@ -97,6 +148,8 @@ export function useDictation(input: {
   }, []);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [owner, setOwnerState] = useState<DictationTarget | null>(null);
+  const ownerRef = useRef<DictationTarget | null>(null);
 
   const captureRef = useRef<RealtimeMicCapture | null>(null);
   const chunksRef = useRef<Int16Array[]>([]);
@@ -130,62 +183,67 @@ export function useDictation(input: {
 
   const clearError = useCallback(() => setError(null), []);
 
-  const start = useCallback(() => {
-    if (statusRef.current !== "idle" || !input.environmentId) {
-      return;
-    }
-    const api = readEnvironmentApi(input.environmentId);
-    if (!api) {
-      setError("This environment is not connected.");
-      return;
-    }
+  const start = useCallback(
+    (target?: DictationTarget) => {
+      if (statusRef.current !== "idle" || !input.environmentId) {
+        return;
+      }
+      ownerRef.current = target ?? null;
+      setOwnerState(ownerRef.current);
+      const api = readEnvironmentApi(input.environmentId);
+      if (!api) {
+        setError("This environment is not connected.");
+        return;
+      }
 
-    releaseCapture();
-    const generation = generationRef.current;
-    clipRef.current = { environmentId: input.environmentId, chat: input.chat };
-    chunksRef.current = [];
-    setError(null);
-    setElapsedMs(0);
-    setStatus("recording");
-    // Loading the model takes a second or two the first time; asking for it
-    // now means the transcribe after a short clip is not the one that waits.
-    void api.dictation.warmUp().catch(() => undefined);
+      releaseCapture();
+      const generation = generationRef.current;
+      clipRef.current = { environmentId: input.environmentId, chat: input.chat };
+      chunksRef.current = [];
+      setError(null);
+      setElapsedMs(0);
+      setStatus("recording");
+      // Loading the model takes a second or two the first time; asking for it
+      // now means the transcribe after a short clip is not the one that waits.
+      void api.dictation.warmUp().catch(() => undefined);
 
-    const startedAt = Date.now();
-    tickRef.current = setInterval(() => {
-      setElapsedMs(Date.now() - startedAt);
-    }, 1_000);
+      const startedAt = Date.now();
+      tickRef.current = setInterval(() => {
+        setElapsedMs(Date.now() - startedAt);
+      }, 1_000);
 
-    void RealtimeMicCapture.start(
-      (samples) => {
-        if (generationRef.current === generation) {
-          chunksRef.current.push(Int16Array.from(samples));
-        }
-      },
-      {
-        targetSampleRate: DICTATION_SAMPLE_RATE,
-        deviceId: getClientSettings().dictationMicrophoneDeviceId,
-      },
-    )
-      .then((capture) => {
-        if (generationRef.current !== generation) {
-          capture.stop();
-          return;
-        }
-        captureRef.current = capture;
-        capture.setEnabled(true);
-      })
-      .catch((cause: unknown) => {
-        if (generationRef.current !== generation) {
-          return;
-        }
-        releaseCapture();
-        chunksRef.current = [];
-        setStatus("idle");
-        setElapsedMs(0);
-        setError(describeMicrophoneError(cause));
-      });
-  }, [input.chat, input.environmentId, releaseCapture, setStatus]);
+      void RealtimeMicCapture.start(
+        (samples) => {
+          if (generationRef.current === generation) {
+            chunksRef.current.push(Int16Array.from(samples));
+          }
+        },
+        {
+          targetSampleRate: DICTATION_SAMPLE_RATE,
+          deviceId: getClientSettings().dictationMicrophoneDeviceId,
+        },
+      )
+        .then((capture) => {
+          if (generationRef.current !== generation) {
+            capture.stop();
+            return;
+          }
+          captureRef.current = capture;
+          capture.setEnabled(true);
+        })
+        .catch((cause: unknown) => {
+          if (generationRef.current !== generation) {
+            return;
+          }
+          releaseCapture();
+          chunksRef.current = [];
+          setStatus("idle");
+          setElapsedMs(0);
+          setError(describeMicrophoneError(cause));
+        });
+    },
+    [input.chat, input.environmentId, releaseCapture, setStatus],
+  );
 
   const cancel = useCallback(() => {
     releaseCapture();
@@ -221,6 +279,7 @@ export function useDictation(input: {
     }
 
     const generation = generationRef.current;
+    const target = ownerRef.current;
     setStatus("transcribing");
     void api.dictation
       .transcribe({
@@ -239,7 +298,12 @@ export function useDictation(input: {
           return;
         }
         const left = openChatRef.current?.threadId !== clip.chat.threadId;
-        onTextRef.current(text, left ? clip.chat : null);
+        if (!target) {
+          onTextRef.current(text, left ? clip.chat : null);
+        } else if (!left) {
+          // A note does not follow its chat out, and its words go nowhere else.
+          target.onText(text);
+        }
       })
       .catch((cause: unknown) => {
         if (generationRef.current !== generation) {
@@ -250,21 +314,60 @@ export function useDictation(input: {
       });
   }, [releaseCapture, setStatus]);
 
+  const isOwner = useCallback((target: DictationTarget | null) => ownerRef.current === target, []);
+  const isBusy = useCallback(() => statusRef.current !== "idle", []);
+  const discard = useCallback(
+    (target: DictationTarget) => {
+      if (ownerRef.current !== target) {
+        return;
+      }
+      cancel();
+      setError(null);
+      ownerRef.current = null;
+      setOwnerState(null);
+    },
+    [cancel],
+  );
+
+  // Leaving a chat sends the composer's words to its draft. A note's dictation is dropped.
+  const leaveChat = useCallback(() => {
+    if (ownerRef.current) {
+      cancel();
+    } else {
+      stop();
+    }
+  }, [cancel, stop]);
+
   const threadId = input.chat.threadId;
   useEffect(() => {
     if (clipRef.current?.chat.threadId !== threadId) {
-      stop();
+      leaveChat();
     }
-  }, [stop, threadId]);
+  }, [leaveChat, threadId]);
 
   // Opening a page without this composer, such as a new chat, leaves the chat too.
   useEffect(
     () => () => {
       openChatRef.current = null;
-      stop();
+      leaveChat();
     },
-    [stop],
+    [leaveChat],
   );
 
-  return { status, elapsedMs, error, start, stop, cancel, clearError };
+  return useMemo(
+    () => ({
+      status,
+      elapsedMs,
+      error,
+      owner,
+      start,
+      stop,
+      cancel,
+      clearError,
+      isOwner,
+      isBusy,
+      discard,
+    }),
+    [status, elapsedMs, error, owner, start, stop, cancel, clearError, isOwner, isBusy, discard],
+  );
 }

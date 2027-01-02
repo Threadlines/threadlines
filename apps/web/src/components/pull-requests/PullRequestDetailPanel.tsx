@@ -45,14 +45,16 @@ import { useRememberedMergeMethod } from "./useRememberedMergeMethod";
 import { openExternalUrl } from "../../lib/externalLinks";
 import { useSurfaceAttended } from "../../lib/pageAttention";
 import {
-  pullRequestActionMutationOptions,
   pullRequestActivityQueryOptions,
   pullRequestDetailQueryOptions,
   pullRequestDiffQueryOptions,
-  pullRequestUpdateMutationOptions,
   refreshPullRequest,
   usePullRequestDetailFollowingRecord,
 } from "../../lib/pullRequestsReactQuery";
+import {
+  pullRequestActionMutationOptions,
+  pullRequestUpdateMutationOptions,
+} from "../../lib/pullRequestWrites";
 import { cn, pluralize } from "../../lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import type { SidebarThreadSummary } from "../../types";

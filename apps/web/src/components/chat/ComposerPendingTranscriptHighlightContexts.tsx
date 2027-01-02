@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useId, useRef, useState } from "react";
 import { SquarePenIcon, Trash2Icon, XIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
@@ -11,6 +11,7 @@ import { COMPOSER_INLINE_CHIP_DISMISS_BUTTON_CLASS_NAME } from "../composerInlin
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Textarea } from "../ui/textarea";
+import { NoteDictationControl, NoteDictationError, useNoteDictation } from "./NoteDictation";
 import {
   handleTranscriptHighlightNoteFormSubmit,
   handleTranscriptHighlightNoteKeyDown,
@@ -68,6 +69,13 @@ function TranscriptHighlightChip({
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [open, setOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState(context.note);
+  const noteFormRef = useRef<HTMLFormElement | null>(null);
+  const dictation = useNoteDictation({
+    formRef: noteFormRef,
+    textareaRef: noteInputRef,
+    value: noteDraft,
+    onChange: setNoteDraft,
+  });
 
   const preview = formatTranscriptHighlightContextPreview(context);
   const roleWord = transcriptHighlightRoleWord(context.sourceRole);
@@ -94,27 +102,53 @@ function TranscriptHighlightChip({
     };
   }, [open]);
 
-  const handleOpenChange = (nextOpen: boolean) => {
+  // The popup stays mounted while it animates out, so closing ends the dictation here.
+  const close = () => {
+    dictation.discard();
+    setOpen(false);
+  };
+
+  const handleOpenChange: NonNullable<ComponentProps<typeof Popover>["onOpenChange"]> = (
+    nextOpen,
+    details,
+  ) => {
     if (nextOpen) {
       setNoteDraft(context.note);
+      setOpen(true);
+      return;
     }
-    setOpen(nextOpen);
+    // Focus or a click moving elsewhere must not throw away words on their way.
+    if (
+      dictation.pending &&
+      (details.reason === "outside-press" || details.reason === "focus-out")
+    ) {
+      details.cancel();
+      return;
+    }
+    // The first Escape ends only the dictation, wherever focus is by then.
+    if (dictation.pending && details.reason === "escape-key") {
+      details.cancel();
+      dictation.discard();
+      return;
+    }
+    close();
   };
 
   const trimmedDraft = noteDraft.trim();
-  const canSave = trimmedDraft.length > 0 && trimmedDraft !== context.note.trim();
+  const canSave =
+    !dictation.pending && trimmedDraft.length > 0 && trimmedDraft !== context.note.trim();
 
   const handleSave = () => {
     if (!canSave) {
       return;
     }
     onUpdateNote(context.id, noteDraft);
-    setOpen(false);
+    close();
   };
 
   const handleCancel = () => {
     setNoteDraft(context.note);
-    setOpen(false);
+    close();
   };
 
   return (
@@ -148,7 +182,9 @@ function TranscriptHighlightChip({
         className="w-72 max-w-[calc(100vw-2rem)]"
       >
         <form
+          ref={noteFormRef}
           className="w-full"
+          onKeyDownCapture={dictation.onKeyDownCapture}
           onSubmit={(event) => handleTranscriptHighlightNoteFormSubmit(event, handleSave)}
         >
           <TranscriptHighlightContextCard context={context}>
@@ -171,6 +207,7 @@ function TranscriptHighlightChip({
                   })
                 }
               />
+              <NoteDictationError dictation={dictation} />
             </div>
             <div className="flex items-center justify-between gap-2">
               <Button
@@ -181,9 +218,11 @@ function TranscriptHighlightChip({
                 className="text-muted-foreground hover:text-destructive-foreground"
               >
                 <Trash2Icon className="size-3.5" />
-                Remove
+                {/* The recording pill takes this label's room. */}
+                <span className={cn(dictation.pending && "sr-only")}>Remove</span>
               </Button>
               <div className="flex items-center gap-1.5">
+                <NoteDictationControl dictation={dictation} />
                 <Button type="button" variant="ghost" size="xs" onClick={handleCancel}>
                   Cancel
                 </Button>
