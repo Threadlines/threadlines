@@ -2146,6 +2146,15 @@ describe("ChatView (full app): composer", () => {
       await userEvent.keyboard("{Escape}");
       await expect.element(noteForm().getByRole("button", { name: "Dictate" })).toBeEnabled();
       expect(note()?.value).toBe("spoken note");
+      // The same with focus in the chat box: what was typed in the note stays too.
+      await userEvent.fill(note()!, "spoken note, edited");
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      document.querySelector<HTMLElement>('[data-testid="composer-editor"]')!.focus();
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(microphone.hear).toBeNull());
+      await nextFrames(2);
+      expect(note()?.value).toBe("spoken note, edited");
       await noteForm().getByRole("button", { name: "Dictate" }).click();
       await recording();
       await noteForm().getByRole("button", { name: "Cancel" }).click();

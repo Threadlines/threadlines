@@ -125,6 +125,12 @@ function TranscriptHighlightChip({
       details.cancel();
       return;
     }
+    // The first Escape ends only the dictation, wherever focus is by then.
+    if (dictation.pending && details.reason === "escape-key") {
+      details.cancel();
+      dictation.discard();
+      return;
+    }
     close();
   };
 
