@@ -145,6 +145,28 @@ const wireErrorToWorkerError = (method: string, error: CursorSdkWireError): Curs
     ...(error.rateLimit !== undefined ? { rateLimit: error.rateLimit } : {}),
   });
 
+const writeFrame = <M extends CursorSdkMethod>(
+  worker: ActiveWorkerProcess,
+  frame: {
+    readonly id: string;
+    readonly method: M;
+    readonly params: CursorSdkRequestMap[M]["params"];
+  },
+): void => {
+  const { child } = worker;
+  if (
+    !child.stdin ||
+    child.stdin.destroyed ||
+    !child.stdin.writable ||
+    child.exitCode !== null ||
+    child.signalCode !== null ||
+    worker.closed
+  ) {
+    throw new Error("Cursor SDK worker stdin is closed.");
+  }
+  child.stdin.write(`${JSON.stringify(frame)}\n`);
+};
+
 export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(function* (
   options: MakeCursorSdkWorkerClientOptions,
 ): Effect.fn.Return<CursorSdkWorkerClientShape, never, Scope.Scope> {
@@ -572,71 +594,75 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
         Effect.andThen(
           Effect.gen(function* () {
             const worker = yield* ensureWorker;
-            const id = `req_${++requestCounter}`;
-            const deferred = yield* Deferred.make<unknown, CursorSdkWorkerError>();
-            worker.pending.set(id, deferred);
+            // Only the wait can be interrupted: once sent, a request is always answered or ended.
+            return yield* Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                const id = `req_${++requestCounter}`;
+                const deferred = yield* Deferred.make<unknown, CursorSdkWorkerError>();
+                worker.pending.set(id, deferred);
 
-            const writeResult = yield* Effect.try({
-              try: () => {
-                if (
-                  !worker.child.stdin ||
-                  worker.child.stdin.destroyed ||
-                  !worker.child.stdin.writable ||
-                  worker.child.exitCode !== null ||
-                  worker.child.signalCode !== null ||
-                  worker.closed
-                ) {
-                  throw new Error("Cursor SDK worker stdin is closed.");
-                }
-                worker.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
-              },
-              catch: (cause) =>
-                new CursorSdkWorkerError({
-                  method,
-                  message: cause instanceof Error ? cause.message : String(cause),
-                  code: "write_failed",
-                  isRetryable: true,
-                  cause,
-                }),
-            }).pipe(Effect.result);
+                const writeResult = yield* Effect.try({
+                  try: () => writeFrame(worker, { id, method, params }),
+                  catch: (cause) =>
+                    new CursorSdkWorkerError({
+                      method,
+                      message: cause instanceof Error ? cause.message : String(cause),
+                      code: "write_failed",
+                      isRetryable: true,
+                      cause,
+                    }),
+                }).pipe(Effect.result);
 
-            if (writeResult._tag === "Failure") {
-              worker.pending.delete(id);
-              return yield* writeResult.failure;
-            }
-
-            requestOptions?.onRequestId?.(id);
-
-            const timeout = requestOptions?.timeout ?? DEFAULT_REQUEST_TIMEOUT;
-            const response = yield* Deferred.await(deferred).pipe(
-              Effect.timeoutOption(timeout),
-              Effect.onInterrupt(() =>
-                Effect.sync(() => {
+                if (writeResult._tag === "Failure") {
                   worker.pending.delete(id);
-                }),
-              ),
-              Effect.flatMap(
-                Option.match({
-                  onNone: () => {
-                    worker.pending.delete(id);
-                    return Effect.fail(
-                      new CursorSdkWorkerError({
-                        method,
-                        message: `Cursor SDK request '${method}' timed out.`,
-                        code: "timeout",
-                        isRetryable: true,
-                      }),
-                    );
-                  },
-                  onSome: Effect.succeed,
-                }),
-              ),
-              Effect.mapError((error) =>
-                error.method === "rpc" ? new CursorSdkWorkerError({ ...error, method }) : error,
-              ),
-            );
+                  return yield* writeResult.failure;
+                }
 
-            return response as CursorSdkRequestMap[typeof method]["result"];
+                requestOptions?.onRequestId?.(id);
+
+                // Nobody waits for the answer any more. A generation would keep
+                // running, and spending, in the shared worker, so it is ended there.
+                const abandon = () => {
+                  if (!worker.pending.delete(id) || method !== "textgen.run") return;
+                  try {
+                    writeFrame(worker, {
+                      id: `${id}_cancel`,
+                      method: "textgen.cancel",
+                      params: { requestId: id },
+                    });
+                  } catch {
+                    // The worker is gone, and the generation with it.
+                  }
+                };
+                const timeout = requestOptions?.timeout ?? DEFAULT_REQUEST_TIMEOUT;
+                const response = yield* restore(
+                  Deferred.await(deferred).pipe(Effect.timeoutOption(timeout)),
+                ).pipe(
+                  Effect.onInterrupt(() => Effect.sync(abandon)),
+                  Effect.flatMap(
+                    Option.match({
+                      onNone: () => {
+                        abandon();
+                        return Effect.fail(
+                          new CursorSdkWorkerError({
+                            method,
+                            message: `Cursor SDK request '${method}' timed out.`,
+                            code: "timeout",
+                            isRetryable: true,
+                          }),
+                        );
+                      },
+                      onSome: Effect.succeed,
+                    }),
+                  ),
+                  Effect.mapError((error) =>
+                    error.method === "rpc" ? new CursorSdkWorkerError({ ...error, method }) : error,
+                  ),
+                );
+
+                return response as CursorSdkRequestMap[typeof method]["result"];
+              }),
+            );
           }),
         ),
       ),

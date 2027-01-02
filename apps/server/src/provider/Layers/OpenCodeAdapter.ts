@@ -208,6 +208,11 @@ const PLAN_AGENT = "plan";
 const STOP_SETTLE_TIMEOUT = Duration.seconds(10);
 /** Maximum repeated stop checks before leaving an unresponsive turn open. */
 const STOP_SETTLE_MAX_CHECKS = 6;
+/** After a Stop: how often to look for subagents still running, and how many times to ask again. */
+const CHILD_STOP_CHECK_INTERVAL = Duration.seconds(1);
+const CHILD_STOP_MAX_CHECKS = 5;
+/** One call's limit there, so a subagent that hangs never holds up the agent's own stop. */
+const CHILD_STOP_CALL_TIMEOUT = Duration.seconds(2);
 /** Asking OpenCode whether stopped work ended: each call's limit, and how often to ask again. */
 const OPENCODE_CONFIRM_CALL_TIMEOUT = Duration.seconds(5);
 const OPENCODE_CONFIRM_RETRY = Duration.millis(500);
@@ -466,7 +471,10 @@ interface SessionContext {
   /** Subagents given their rules, or stopped because those could not reach them. */
   readonly supervisedChildren: Set<string>;
   readonly children: Map<string, ChildAgent>;
+  /** Subagents the user's Stop ended, until the agent puts one to work again. */
   readonly stoppedChildren: Set<string>;
+  /** Makes sure they did end; see `confirmChildrenStopped`. */
+  childStopFiber: Fiber.Fiber<void> | undefined;
   readonly tools: Map<string, ToolCall>;
   readonly blocks: Map<string, Block>;
   readonly approvals: Map<ApprovalRequestId, PendingApproval>;
@@ -846,6 +854,11 @@ function usedContextTokens(tokens: OpenCodeTokens): number {
       tokens.input + (tokens.cache?.read ?? 0) + (tokens.cache?.write ?? 0) + tokens.output,
     ),
   );
+}
+
+/** What a request cost. OpenCode leaves reasoning out of `output`; it is spent, but not kept in context. */
+function spentTokens(tokens: OpenCodeTokens): number {
+  return usedContextTokens(tokens) + Math.max(0, Math.round(tokens.reasoning ?? 0));
 }
 
 /**
@@ -2651,7 +2664,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (!child || child.callId === tool.callId) return;
         const input = isRecord(tool.input) ? tool.input : {};
         // A `subagent` call may continue an existing child: it now works for
-        // this call's turn, and the user has not stopped it.
+        // this call's turn, and the user has not stopped it. The call that
+        // started it can also be read late, after a Stop, which still holds.
+        const continued = child.callId !== undefined || child.turnId !== tool.turnId;
         child.callId = tool.callId;
         child.turnId = tool.turnId;
         yield* superviseChild(ctx, child);
@@ -2662,7 +2677,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         child.background =
           input.background === true || (child.background && child.status === "running");
         if (!ended) child.status = "running";
-        ctx.stoppedChildren.delete(child.sessionId);
+        if (continued) ctx.stoppedChildren.delete(child.sessionId);
         yield* emitSubagentMetadata(ctx, child, {
           callId: tool.callId,
           status: child.status,
@@ -2783,7 +2798,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           payload: {
             usage: {
               usedTokens: used,
-              lastUsedTokens: used,
+              lastUsedTokens: spentTokens(tokens),
               lastInputTokens: Math.round(tokens.input),
               lastCachedInputTokens: Math.round(tokens.cache?.read ?? 0),
               lastOutputTokens: Math.round(tokens.output),
@@ -2795,6 +2810,32 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               ...(contextCategories ? { contextCategories } : {}),
             },
           },
+        });
+      });
+
+    /**
+     * Reports what a subagent's request cost, for a goal's budget. It names the
+     * turn that started the subagent, through any subagents in between. The
+     * context in use is the root's, so this reading leaves it out (zero).
+     */
+    const emitChildSpend = (ctx: SessionContext, sessionId: string, tokens: OpenCodeTokens) =>
+      Effect.gen(function* () {
+        const spent = spentTokens(tokens);
+        let child = ctx.children.get(sessionId);
+        if (!child || spent <= 0) return;
+        const seen = new Set<string>();
+        for (
+          let parent = ctx.children.get(child.parentSessionId);
+          parent && !seen.has(parent.sessionId);
+          parent = ctx.children.get(parent.parentSessionId)
+        ) {
+          seen.add(parent.sessionId);
+          child = parent;
+        }
+        yield* emit({
+          type: "thread.token-usage.updated",
+          ...(yield* eventBase(ctx, sessionId, child.turnId)),
+          payload: { usage: { usedTokens: 0, lastUsedTokens: spent } },
         });
       });
 
@@ -2938,6 +2979,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             if (!tokens) return;
             if (sessionId !== undefined) {
               recordOpenCodeTokens(ctx, sessionId, tokens);
+              if (!isRoot) yield* emitChildSpend(ctx, sessionId, tokens);
             }
             if (!isRoot) return;
             yield* emitTokenUsage(ctx, tokens);
@@ -3166,6 +3208,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             const failed = event.type === "session.compaction.failed";
             if (!failed && sessionId !== undefined && event.data.tokens) {
               recordOpenCodeTokens(ctx, sessionId, event.data.tokens);
+              if (!isRoot) yield* emitChildSpend(ctx, sessionId, event.data.tokens);
             }
             if (!isRoot) return;
             const active = ctx.activeCompaction;
@@ -4720,6 +4763,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             supervisedChildren: new Set(),
             children: new Map(),
             stoppedChildren: new Set(),
+            childStopFiber: undefined,
             tools: new Map(),
             blocks: new Map(),
             approvals: new Map(),
@@ -5352,6 +5396,75 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         );
       });
 
+    const interruptChild = (ctx: SessionContext, child: ChildAgent) =>
+      runOpenCode("session.interrupt", (signal) =>
+        ctx.client.session.interrupt({ sessionID: child.sessionId }, { signal }),
+      ).pipe(Effect.timeout(CHILD_STOP_CALL_TIMEOUT), Effect.ignore);
+
+    /**
+     * Stopping a subagent can fail, and one in the background outlives the
+     * agent's own stop. Until each has ended, asks again, then tells the user
+     * which are left. They stay listed, each with its own Stop.
+     */
+    const confirmChildrenStopped = (
+      ctx: SessionContext,
+      turnId: TurnId | undefined,
+      asked: ReadonlySet<string>,
+    ) =>
+      Effect.gen(function* () {
+        if (ctx.childStopFiber) yield* Fiber.interrupt(ctx.childStopFiber);
+        // One that ended is done with, even if a later turn puts it to work again.
+        const waiting = new Set(asked);
+        const unfinished = () => {
+          const left: ChildAgent[] = [];
+          for (const sessionId of waiting) {
+            const child = ctx.children.get(sessionId);
+            if (child?.status === "running" && ctx.stoppedChildren.has(sessionId)) left.push(child);
+            else waiting.delete(sessionId);
+          }
+          return left;
+        };
+        ctx.childStopFiber = yield* Effect.gen(function* () {
+          for (let check = 1; check <= CHILD_STOP_MAX_CHECKS; check += 1) {
+            yield* Effect.sleep(CHILD_STOP_CHECK_INTERVAL);
+            if (ctx.stopped || unfinished().length === 0) return;
+            const active = yield* runOpenCode("session.active", (signal) =>
+              ctx.client.session.active({ signal }),
+            ).pipe(Effect.timeout(CHILD_STOP_CALL_TIMEOUT), Effect.option);
+            if (ctx.stopped) return;
+            const left = unfinished();
+            if (Option.isSome(active)) {
+              // Nothing of it runs, so no event is coming to end its row.
+              for (const child of left) {
+                if (child.sessionId in active.value) continue;
+                yield* childEnded(ctx, child, { kind: "interrupted", reason: "user" });
+              }
+            }
+            if (check < CHILD_STOP_MAX_CHECKS) {
+              yield* Effect.forEach(unfinished(), (child) => interruptChild(ctx, child), {
+                concurrency: "unbounded",
+                discard: true,
+              });
+            }
+          }
+          const left = unfinished();
+          if (ctx.stopped || left.length === 0) return;
+          const names = left
+            .map((child) => child.title?.trim() || child.agent?.trim() || "Unnamed")
+            .join(", ");
+          yield* emit({
+            type: "runtime.warning",
+            ...(yield* eventBase(ctx, ctx.rootSessionId, turnId)),
+            payload: {
+              message:
+                left.length === 1
+                  ? `A subagent may still be running after Stop: ${names}`
+                  : `${left.length} subagents may still be running after Stop: ${names}`,
+            },
+          } as ProviderRuntimeEvent);
+        }).pipe(Effect.forkIn(ctx.scope));
+      });
+
     /**
      * Stop means everything stops: input steered in but not yet read is
      * withdrawn, running subagents are interrupted (OpenCode stops only
@@ -5392,23 +5505,23 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (turn && ctx.activeTurn !== turn) return;
         // Loop until no newly started running children remain so a child
         // registered while earlier interrupts were in flight is also stopped.
+        // One an earlier Stop could not end is asked again.
+        const asked = new Set<string>();
         for (;;) {
           const runningChildren = [...ctx.children.values()].filter(
-            (child) => child.status === "running" && !ctx.stoppedChildren.has(child.sessionId),
+            (child) => child.status === "running" && !asked.has(child.sessionId),
           );
           if (runningChildren.length === 0) break;
           for (const child of runningChildren) {
+            asked.add(child.sessionId);
             ctx.stoppedChildren.add(child.sessionId);
           }
-          yield* Effect.forEach(
-            runningChildren,
-            (child) =>
-              runOpenCode("session.interrupt", (signal) =>
-                ctx.client.session.interrupt({ sessionID: child.sessionId }, { signal }),
-              ).pipe(Effect.ignore),
-            { concurrency: "unbounded", discard: true },
-          );
+          yield* Effect.forEach(runningChildren, (child) => interruptChild(ctx, child), {
+            concurrency: "unbounded",
+            discard: true,
+          });
         }
+        if (asked.size > 0) yield* confirmChildrenStopped(ctx, turn?.turnId, asked);
         yield* dropPendingRequests(ctx, undefined);
         const result = yield* runOpenCode("session.interrupt", (signal) =>
           ctx.client.session.interrupt({ sessionID: ctx.rootSessionId, resume: false }, { signal }),
@@ -5865,7 +5978,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         ctx.client.experimental.job.cancel({ id: jobId, quiet }, { signal }),
       );
 
-    const stopSessionContext = (ctx: SessionContext) =>
+    const stopSessionContext = (ctx: SessionContext, options?: { readonly warn: boolean }) =>
       Effect.gen(function* () {
         // Release OpenCode's claim on running executions, so the user's own
         // OpenCode service never resumes them later, and stop background work
@@ -5891,14 +6004,28 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             renderIds: sameGen ? [...new Set([...prev.renderIds, ...renderIds])] : renderIds,
           });
         }
-        yield* Effect.forEach(
+        const interrupted = yield* Effect.forEach(
           running,
           (sessionId) =>
             runOpenCode("session.interrupt", (signal) =>
               ctx.client.session.interrupt({ sessionID: sessionId }, { signal }),
-            ).pipe(Effect.ignore),
-          { discard: true, concurrency: "unbounded" },
+            ).pipe(
+              Effect.as(true),
+              Effect.catch((error) => Effect.succeed(openCodeErrorStatus(error) === 404)),
+            ),
+          { concurrency: "unbounded" },
         );
+        // OpenCode's server outlives this session, and so does work it never heard to stop.
+        if (options?.warn === true && interrupted.includes(false)) {
+          yield* emit({
+            type: "runtime.warning",
+            ...(yield* eventBase(ctx, ctx.rootSessionId, ctx.activeTurn?.turnId)),
+            payload: {
+              message:
+                "OpenCode didn't confirm that this chat's work stopped. It may still be running.",
+            },
+          } as ProviderRuntimeEvent);
+        }
         yield* Effect.forEach(
           [...ctx.backgroundShells.keys()],
           (shellId) =>
@@ -5921,7 +6048,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       Effect.gen(function* () {
         const ctx = sessions.get(threadId);
         if (!ctx) return;
-        yield* stopSessionContext(ctx);
+        yield* stopSessionContext(ctx, { warn: true });
       });
 
     // One background task: a shell left running (its id is the shell's), a

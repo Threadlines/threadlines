@@ -163,6 +163,7 @@ import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -715,6 +716,8 @@ const ANSWERED_APPROVAL_MAX = 1_000;
 const ANSWERED_APPROVAL_TTL = Duration.minutes(30);
 const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 const PROVIDER_INTERRUPT_ACK_TIMEOUT = Duration.seconds(10);
+/** How long ending the session of an agent that ignored Stop may take. OpenCode's own calls take up to 15 seconds. */
+const UNRESPONSIVE_SESSION_STOP_TIMEOUT = Duration.seconds(20);
 /** How long preparing a session for a turn (a restart included) may take. */
 const TURN_PREPARATION_TIMEOUT = Duration.seconds(90);
 /** How long a message may wait to hear which files changed since the agent's last reply. */
@@ -1576,6 +1579,8 @@ const make = Effect.gen(function* () {
     readonly refusedMove?: RefusedMove;
     readonly roomSwitchFrom?: ProviderInstanceId;
     readonly keepCurrentSession?: true;
+    /** Refuses the update when another agent holds the thread by now. */
+    readonly requireCurrentSession?: true;
     /** For a session read a while ago: tasks that ended since stay ended. */
     readonly keepBackgroundTasks?: true;
     readonly peerDelivery?: "failed" | "retried";
@@ -1593,6 +1598,7 @@ const make = Effect.gen(function* () {
         ? { sourceProposedPlan: input.sourceProposedPlan }
         : {}),
       ...(input.keepCurrentSession === true ? { keepCurrentSession: true as const } : {}),
+      ...(input.requireCurrentSession === true ? { requireCurrentSession: true as const } : {}),
       ...(input.keepBackgroundTasks === true ? { keepBackgroundTasks: true as const } : {}),
       // The stored error reaches the thread and phone alerts: no saved key in it.
       session:
@@ -7326,6 +7332,180 @@ const make = Effect.gen(function* () {
     });
   });
 
+  /** A session whose runtime is gone. It keeps its provider-side identity, which forks and resumes need. */
+  const stoppedSession = (
+    threadId: ThreadId,
+    session: OrchestrationSession | null,
+    updatedAt: string,
+  ): OrchestrationSession => ({
+    threadId,
+    status: "stopped",
+    providerName: session?.providerName ?? null,
+    ...(session?.providerInstanceId !== undefined
+      ? { providerInstanceId: session.providerInstanceId }
+      : {}),
+    providerSessionId: session?.providerSessionId ?? null,
+    providerThreadId: session?.providerThreadId ?? null,
+    runtimeMode: session?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+    checkoutCwd: session?.checkoutCwd ?? null,
+    activeTurnId: null,
+    lastError: session?.lastError ?? null,
+    updatedAt,
+  });
+
+  /**
+   * The agent did not answer Stop, so it may still be working, and spending.
+   * Its whole session ends, and any background work in it. The next message
+   * starts a new runtime from the saved conversation.
+   */
+  const endUnresponsiveSession = Effect.fn("endUnresponsiveSession")(function* (input: {
+    readonly thread: OrchestrationThread;
+    readonly session: OrchestrationSession;
+    readonly sessionKey: ThreadId;
+    readonly turnId: TurnId | null;
+    readonly goalPauseHung: boolean;
+    readonly createdAt: string;
+  }) {
+    const { thread, session, sessionKey, turnId, createdAt } = input;
+    const ownSlot = (current: OrchestrationSession) =>
+      sessionSlotParticipantId(current) === sessionSlotParticipantId(session);
+    const latest = yield* resolveThreadWithHistory(thread.id);
+    const before = latest?.session;
+    const turnEnded =
+      session.activeTurnId !== null
+        ? before?.activeTurnId !== session.activeTurnId
+        : before?.activeTurnId === null &&
+          before.status !== session.status &&
+          (before.status === "ready" ||
+            before.status === "interrupted" ||
+            before.status === "error");
+    // A goal that could not be paused starts the next turn by itself.
+    const goalRunsOn = input.goalPauseHung && latest?.goal?.status === "active";
+    // It ended by itself while we waited, or another agent took over: nothing is left to force.
+    if (!before || !ownSlot(before) || before.status === "stopped" || (turnEnded && !goalRunsOn)) {
+      return;
+    }
+
+    const settle = Effect.gen(function* () {
+      const settledAt = yield* nowIso;
+      const runtime = yield* resolveActiveSession(sessionKey);
+      const runtimeReplaced = runtime !== undefined && runtime.status !== "closed";
+      const settled = yield* resolveThreadWithHistory(thread.id);
+      const current = settled?.session;
+      if (!settled || !current) return;
+      // A message sent meanwhile may have given the thread to another agent,
+      // or to a new turn. Their session is not this one's to end.
+      const replaced =
+        runtimeReplaced ||
+        !ownSlot(current) ||
+        (current.activeTurnId !== null &&
+          current.activeTurnId !== session.activeTurnId &&
+          current.activeTurnId !== before.activeTurnId) ||
+        (current.status === "starting" &&
+          (session.status !== "starting" || current.updatedAt !== before.updatedAt));
+      if (!replaced) {
+        // Checked again as it is written: another agent can take the thread in between.
+        const written = yield* setThreadSession({
+          threadId: thread.id,
+          session: {
+            ...stoppedSession(thread.id, current, settledAt),
+            participantId: current.participantId ?? null,
+          },
+          requireCurrentSession: true,
+          createdAt: settledAt,
+        }).pipe(
+          Effect.as(true),
+          Effect.catchTag("OrchestrationCommandInvariantError", () => Effect.succeed(false)),
+        );
+        if (written) {
+          explicitlyStoppedThreads.add(thread.id);
+          yield* expireOpenPendingRequestsForInterruptedTurn({
+            threadId: thread.id,
+            activities: settled.activities,
+          });
+        }
+      }
+      if (!runtimeReplaced) {
+        // Its goal could not be paused either, if the agent never answered that.
+        const goal = settled.goal;
+        if (
+          goal?.status === "active" &&
+          goal.createdAt === thread.goal?.createdAt &&
+          (goal.participantId ?? sessionSlotParticipantId(session)) ===
+            sessionSlotParticipantId(session)
+        ) {
+          yield* orchestrationEngine.dispatch({
+            type: "thread.goal.state.set",
+            commandId: serverCommandId("unresponsive-session-goal-paused"),
+            threadId: thread.id,
+            goal: {
+              ...goal,
+              status: "paused",
+              lastCheck: "Paused when stopped",
+              updatedAt: settledAt,
+            },
+            createdAt: settledAt,
+          });
+        }
+      }
+      yield* orchestrationEngine.dispatch({
+        type: "thread.activity.append",
+        commandId: serverCommandId("unresponsive-session-ended"),
+        threadId: thread.id,
+        activity: {
+          id: EventId.make(crypto.randomUUID()),
+          tone: "info",
+          kind: "provider.turn.interrupt.session-ended",
+          summary: "The agent didn't respond to Stop, so its session was ended",
+          payload: {
+            detail:
+              "Any background work in it may have stopped too. Your next message continues the chat.",
+          },
+          turnId,
+          createdAt: settledAt,
+        },
+        createdAt: settledAt,
+      });
+    });
+
+    agentGitGuardLookup.clearSessionState(sessionKey);
+    // Forked: giving up on the wait must not leave the session half stopped.
+    const stopping = yield* providerService
+      .stopSession({ threadId: sessionKey })
+      .pipe(Effect.forkScoped);
+    const stopped = yield* Fiber.await(stopping).pipe(
+      Effect.timeoutOption(UNRESPONSIVE_SESSION_STOP_TIMEOUT),
+    );
+    if (Option.isSome(stopped) && Exit.isSuccess(stopped.value)) {
+      return yield* settle;
+    }
+    yield* appendProviderFailureActivity({
+      threadId: thread.id,
+      kind: "provider.turn.interrupt.failed",
+      summary: "The agent couldn't be stopped",
+      detail: Option.match(stopped, {
+        onNone: () =>
+          "It didn't respond to Stop, and its session didn't shut down in time. It may still be running.",
+        onSome: (exit) =>
+          `It didn't respond to Stop, and its session couldn't be shut down: ${
+            Exit.isFailure(exit) ? formatFailureDetail(exit.cause) : ""
+          }`,
+      }),
+      turnId,
+      createdAt,
+    });
+    if (Option.isSome(stopped)) return;
+    // It may still shut down later. The thread then catches up, in its own order.
+    yield* Fiber.await(stopping).pipe(
+      Effect.flatMap((exit) =>
+        Exit.isSuccess(exit)
+          ? worker.enqueue(String(thread.id), { type: "continue", run: settle })
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    );
+  });
+
   const processTurnInterruptRequested = Effect.fn("processTurnInterruptRequested")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.turn-interrupt-requested" }>,
   ) {
@@ -7353,12 +7533,13 @@ const make = Effect.gen(function* () {
     // Pause an active goal (targeting its actual owner in a room) before
     // interrupting or early-returning so a Codex goal cannot start another turn
     // after the user pressed Stop.
+    let goalPauseHung = false;
     if (thread.goal?.status === "active") {
       const goalOwnerKey = participantSessionKey(
         thread.id,
         thread.goal.participantId ?? sessionSlotParticipantId(session),
       );
-      yield* pauseActiveThreadGoalForStop({
+      const paused = yield* pauseActiveThreadGoalForStop({
         threadId: goalOwnerKey,
         projectionSnapshotQuery,
         providerService,
@@ -7370,7 +7551,12 @@ const make = Effect.gen(function* () {
             cause: Cause.pretty(cause),
           }),
         ),
+        Effect.timeoutOption(PROVIDER_INTERRUPT_ACK_TIMEOUT),
       );
+      // The agent holding the turn already ignored us for as long as a Stop may take.
+      goalPauseHung =
+        Option.isNone(paused) &&
+        goalOwnerKey === participantSessionKey(thread.id, sessionSlotParticipantId(session));
     }
 
     if (cancelledLaunch || (session.status === "interrupted" && session.activeTurnId === null)) {
@@ -7383,20 +7569,37 @@ const make = Effect.gen(function* () {
 
     // Orchestration turn ids are not provider turn ids, so interrupt by session.
     const interruptSessionKey = yield* resolveSlotSessionKey(event.payload.threadId);
-    const interruptOutcome = yield* providerService
-      .interruptTurn({ threadId: interruptSessionKey })
-      .pipe(
-        Effect.as({ _tag: "success" as const }),
-        Effect.catchCause((cause) => Effect.succeed({ _tag: "failure" as const, cause })),
-        Effect.timeoutOption(PROVIDER_INTERRUPT_ACK_TIMEOUT),
-      );
+    const interruptOutcome = goalPauseHung
+      ? Option.none()
+      : yield* providerService.interruptTurn({ threadId: interruptSessionKey }).pipe(
+          Effect.as({ _tag: "success" as const }),
+          Effect.catchCause((cause) => Effect.succeed({ _tag: "failure" as const, cause })),
+          Effect.timeoutOption(PROVIDER_INTERRUPT_ACK_TIMEOUT),
+        );
 
     if (Option.isNone(interruptOutcome)) {
-      return yield* appendProviderFailureActivity({
-        threadId: event.payload.threadId,
-        kind: "provider.turn.interrupt.failed",
-        summary: "Provider turn interrupt failed",
-        detail: `Timed out waiting ${Duration.toMillis(PROVIDER_INTERRUPT_ACK_TIMEOUT) / 1000} seconds for the provider to acknowledge the interrupt.`,
+      const askedTurnId = event.payload.turnId;
+      if (
+        askedTurnId !== undefined &&
+        session.activeTurnId !== null &&
+        askedTurnId !== session.activeTurnId
+      ) {
+        // This Stop was for an earlier turn. What runs now, perhaps another
+        // agent's, is not ended by force for it.
+        return yield* appendProviderFailureActivity({
+          threadId: event.payload.threadId,
+          kind: "provider.turn.interrupt.failed",
+          summary: "The agent couldn't be stopped",
+          detail: "It didn't respond to Stop. It may still be running.",
+          turnId: session.activeTurnId,
+          createdAt: event.payload.createdAt,
+        });
+      }
+      return yield* endUnresponsiveSession({
+        thread,
+        session,
+        sessionKey: interruptSessionKey,
+        goalPauseHung,
         turnId: event.payload.turnId ?? session.activeTurnId ?? null,
         createdAt: event.payload.createdAt,
       });
@@ -9136,24 +9339,7 @@ const make = Effect.gen(function* () {
 
     yield* setThreadSession({
       threadId: thread.id,
-      session: {
-        threadId: thread.id,
-        status: "stopped",
-        providerName: thread.session?.providerName ?? null,
-        ...(thread.session?.providerInstanceId !== undefined
-          ? { providerInstanceId: thread.session.providerInstanceId }
-          : {}),
-        providerSessionId: thread.session?.providerSessionId ?? null,
-        // Keep the provider-side thread identity on stopped sessions: native
-        // forks and resumes of this thread still need it after the runtime
-        // is gone.
-        providerThreadId: thread.session?.providerThreadId ?? null,
-        runtimeMode: thread.session?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
-        checkoutCwd: thread.session?.checkoutCwd ?? null,
-        activeTurnId: null,
-        lastError: thread.session?.lastError ?? null,
-        updatedAt: now,
-      },
+      session: stoppedSession(thread.id, thread.session, now),
       createdAt: now,
     });
   });

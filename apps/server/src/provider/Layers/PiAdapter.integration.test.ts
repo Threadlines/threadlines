@@ -357,6 +357,47 @@ describe.skipIf(!piCli)("PiAdapter with a real Pi", () => {
   );
 
   it.live(
+    "reports what a compaction cost, not the size it left behind",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const { adapter, model, home, nextEvent, turnEnd, start, send } = yield* setup;
+          writeFileSync(
+            join(home.agentDir, "settings.json"),
+            JSON.stringify({
+              defaultProvider: "test",
+              defaultModel: "test-model",
+              compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 1 },
+            }),
+          );
+          const threadId = ThreadId.make("pi-compact-cost");
+          yield* start(threadId);
+          for (const text of ["first question", "second question"]) {
+            yield* send(threadId, text);
+            yield* turnEnd(threadId);
+          }
+          const requestsBefore = model.requests.length;
+          yield* adapter.compactContext!(threadId).pipe(Effect.forkScoped);
+          const done = yield* nextEvent((event) => event.type === "item.completed");
+          expect(done.payload).toMatchObject({
+            itemType: "context_compaction",
+            status: "completed",
+          });
+          const reading = yield* nextEvent((event) => event.type === "thread.token-usage.updated");
+          const left = (done.payload as { data: { postTokens: number } }).data.postTokens;
+          // The test model server bills every request 110 tokens.
+          const spent = (model.requests.length - requestsBefore) * 110;
+          expect(spent).toBeGreaterThan(0);
+          expect(reading.payload).toMatchObject({
+            usage: { usedTokens: left, lastUsedTokens: spent },
+          });
+          expect(left).not.toBe(spent);
+        }),
+      ),
+    60_000,
+  );
+
+  it.live(
     "ends Threadlines' instructions to Pi with the project's brief",
     () =>
       run(

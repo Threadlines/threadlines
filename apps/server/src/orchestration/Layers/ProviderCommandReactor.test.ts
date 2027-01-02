@@ -13310,6 +13310,184 @@ describe("ProviderCommandReactor", () => {
     expect(harness.startSession).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    "ends",
+    "ends with its goal",
+    "ends with its goal, after its turn",
+    "ends late",
+    "ends under another turn",
+    "fails to end",
+    "is left alone",
+    "is left alone: the Stop was for an earlier turn",
+  ] as const)("an agent that ignores Stop for 10 seconds: its session %s", async (outcome) => {
+    const clockScope = await Effect.runPromise(Scope.make());
+    onTestFinished(() => Effect.runPromise(Scope.close(clockScope, Exit.void)));
+    const clock = await Effect.runPromise(TestClock.make().pipe(Scope.provide(clockScope)));
+    await Effect.runPromise(clock.setTime(Date.now()));
+    const harness = await createHarness({
+      queueClock: clock,
+      interruptTurn: () => Effect.never,
+    });
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-hung");
+    const closing = await Effect.runPromise(Deferred.make<void>());
+    const now = "2026-01-01T00:00:00.000Z";
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+    const setSession = (name: string, session: Partial<OrchestrationSession>) =>
+      dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make(`cmd-hung-${name}`),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: now,
+          ...session,
+        },
+        createdAt: now,
+      });
+    const thread = async () =>
+      (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    const activity = async (kind: string) =>
+      (await thread())?.activities.find((entry) => entry.kind === kind);
+    await setSession("running", { pendingBackgroundTaskCount: 1 });
+    await dispatch({
+      type: "thread.activity.append",
+      commandId: CommandId.make("cmd-hung-approval"),
+      threadId,
+      activity: {
+        id: EventId.make("activity-hung-approval"),
+        tone: "approval",
+        kind: "approval.requested",
+        summary: "Command approval requested",
+        payload: { requestId: "approval-hung", requestKind: "command" },
+        turnId,
+        createdAt: now,
+      },
+      createdAt: now,
+    });
+    if (outcome === "fails to end") {
+      harness.stopSession.mockImplementationOnce(() => Effect.die("the process is stuck"));
+    }
+    if (outcome === "ends late" || outcome === "ends under another turn") {
+      harness.stopSession.mockImplementationOnce(() => Deferred.await(closing));
+    }
+    const withGoal =
+      outcome === "ends with its goal" || outcome === "ends with its goal, after its turn";
+    if (withGoal) {
+      await dispatch({
+        type: "thread.goal.state.set",
+        commandId: CommandId.make("cmd-hung-goal"),
+        threadId,
+        goal: {
+          threadId,
+          objective: "Keep the suite green",
+          status: "active",
+          tokenBudget: null,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      });
+      harness.pauseThreadGoalForStop.mockImplementationOnce(() => Effect.never);
+    }
+
+    await dispatch({
+      type: "thread.turn.interrupt",
+      commandId: CommandId.make("cmd-hung-stop"),
+      threadId,
+      ...(outcome === "is left alone: the Stop was for an earlier turn"
+        ? { turnId: asTurnId("turn-earlier") }
+        : {}),
+      createdAt: now,
+    });
+    // One that hangs on pausing its goal gets no second wait.
+    const asked = withGoal ? harness.pauseThreadGoalForStop : harness.interruptTurn;
+    await waitFor(() => asked.mock.calls.length === 1);
+    expect(harness.stopSession).not.toHaveBeenCalled();
+    // The turn ends by itself before the wait does.
+    if (outcome === "is left alone" || outcome === "ends with its goal, after its turn") {
+      await setSession("ready", { status: "ready", activeTurnId: null });
+    }
+    // A little at a time: a wait can start just after the call it is for.
+    const passTimeUntil = async (done: () => boolean | Promise<boolean>) => {
+      await waitFor(async () => {
+        if (await done()) return true;
+        await Effect.runPromise(clock.adjust("5 seconds"));
+        return false;
+      });
+    };
+    if (outcome === "ends late" || outcome === "ends under another turn") {
+      await passTimeUntil(
+        async () => (await activity("provider.turn.interrupt.failed")) !== undefined,
+      );
+      expect((await thread())?.session?.status).toBe("running");
+      if (outcome === "ends under another turn") {
+        await setSession("newer", { activeTurnId: asTurnId("turn-newer") });
+      }
+      await Effect.runPromise(Deferred.succeed(closing, undefined));
+      await waitFor(
+        async () => (await activity("provider.turn.interrupt.session-ended")) !== undefined,
+      );
+    }
+    let drained = false;
+    void harness.drain().then(() => (drained = true));
+    await passTimeUntil(() => drained);
+
+    if (outcome === "ends under another turn") {
+      expect((await thread())?.session).toMatchObject({
+        status: "running",
+        activeTurnId: "turn-newer",
+      });
+      return;
+    }
+    if (outcome === "is left alone") {
+      expect(harness.stopSession).not.toHaveBeenCalled();
+      expect((await thread())?.session?.status).toBe("ready");
+      return;
+    }
+    if (outcome === "is left alone: the Stop was for an earlier turn") {
+      expect(harness.stopSession).not.toHaveBeenCalled();
+      expect((await thread())?.session?.activeTurnId).toBe(turnId);
+      expect(await activity("provider.turn.interrupt.failed")).toBeDefined();
+      return;
+    }
+    expect(harness.stopSession.mock.calls).toEqual([[{ threadId }]]);
+    if (outcome === "fails to end") {
+      expect(await activity("provider.turn.interrupt.failed")).toMatchObject({
+        payload: { detail: expect.stringContaining("the process is stuck") },
+      });
+      expect((await thread())?.session).toMatchObject({
+        status: "running",
+        activeTurnId: turnId,
+      });
+      return;
+    }
+    const stopped = await thread();
+    expect(stopped?.session).toMatchObject({ status: "stopped", activeTurnId: null });
+    expect(stopped?.session?.pendingBackgroundTaskCount ?? 0).toBe(0);
+    if (outcome !== "ends with its goal, after its turn") {
+      expect(stopped?.latestTurn?.state).toBe("interrupted");
+    }
+    expect(await activity("approval.resolved")).toBeDefined();
+    expect(await activity("provider.turn.interrupt.session-ended")).toBeDefined();
+    if (withGoal) {
+      expect(harness.interruptTurn).not.toHaveBeenCalled();
+      expect(stopped?.goal?.status).toBe("paused");
+    }
+    if (outcome !== "ends late") {
+      expect(await activity("provider.turn.interrupt.failed")).toBeUndefined();
+    }
+  });
+
   it("pauses an active goal when interrupting a turn so it cannot start another turn", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

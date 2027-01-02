@@ -1022,6 +1022,8 @@ const waitForLastStart = async (state, waitMs) => {
 };
 
 const activeLogins = new Map();
+// Generations still going, by request id, so one nobody waits for any more can be ended.
+const activeTextGenerations = new Map();
 
 const makeConnectionListener = (sessionKey) => (state) => {
   if (!state || typeof state !== "object") return;
@@ -1555,21 +1557,30 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
     }
 
     case "textgen.run": {
-      const apiKey = await requireApiKey();
-      const ephemeralPlatform = await getEphemeralPlatform();
-      const agent = await ephemeralPlatform.createAgent({
-        model: params.model,
-        apiKey,
-        ...(teamId !== undefined ? { teamId } : {}),
-        tools: [],
-        local: {
-          fs: sdk.tempFs({}),
-          store: ephemeralStore,
-          settingSources: [],
-          enableAgentRetries: true,
-        },
-      });
+      const generation = { cancelled: false, cancel: null };
+      activeTextGenerations.set(id, generation);
+      let agent;
       try {
+        const throwIfCancelled = () => {
+          if (!generation.cancelled) return;
+          throw Object.assign(new Error("Text generation was cancelled."), { code: "cancelled" });
+        };
+        const apiKey = await requireApiKey();
+        const ephemeralPlatform = await getEphemeralPlatform();
+        throwIfCancelled();
+        agent = await ephemeralPlatform.createAgent({
+          model: params.model,
+          apiKey,
+          ...(teamId !== undefined ? { teamId } : {}),
+          tools: [],
+          local: {
+            fs: sdk.tempFs({}),
+            store: ephemeralStore,
+            settingSources: [],
+            enableAgentRetries: true,
+          },
+        });
+        throwIfCancelled();
         let collected = "";
         let endedTurnsUsage = null;
         let openTurnModelCalls = [];
@@ -1623,6 +1634,12 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
             }
           },
         });
+        // The SDK can't cut a start short, so a cancel that came during it lands here.
+        // Closing the agent is the way left to end a run that refuses it.
+        generation.cancel = async () => {
+          try { await run.cancel(); } catch { agent.close(); }
+        };
+        if (generation.cancelled) await generation.cancel().catch(() => {});
         let streamError = null;
         const streamTask =
           typeof run.stream === "function"
@@ -1660,11 +1677,22 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
           ...(usage ? { usage } : {}),
         };
       } finally {
-        try { agent.close(); } catch {}
-        await ephemeralStore.runs.delete({ filter: { agentIds: [agent.agentId] } }).catch(() => {});
-        await ephemeralStore.checkpoints.delete({ filter: { agentIds: [agent.agentId] } }).catch(() => {});
-        await ephemeralStore.agents.delete({ filter: { agentIds: [agent.agentId] } }).catch(() => {});
+        activeTextGenerations.delete(id);
+        if (agent) {
+          try { agent.close(); } catch {}
+          await ephemeralStore.runs.delete({ filter: { agentIds: [agent.agentId] } }).catch(() => {});
+          await ephemeralStore.checkpoints.delete({ filter: { agentIds: [agent.agentId] } }).catch(() => {});
+          await ephemeralStore.agents.delete({ filter: { agentIds: [agent.agentId] } }).catch(() => {});
+        }
       }
+    }
+
+    case "textgen.cancel": {
+      const generation = activeTextGenerations.get(params.requestId);
+      if (!generation) return { cancelled: false };
+      generation.cancelled = true;
+      if (generation.cancel) await generation.cancel();
+      return { cancelled: true };
     }
 
     case "shutdown": {
