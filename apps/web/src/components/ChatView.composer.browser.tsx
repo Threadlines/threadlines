@@ -679,6 +679,12 @@ describe("ChatView (full app): composer", () => {
         expect(document.activeElement).not.toBe(instructions.element());
         await userEvent.keyboard("{End}");
         await expect.element(card.getByTestId("more-task-details")).not.toBeInTheDocument();
+        // macOS animates this scroll and ignores Home until it ends.
+        const viewport = document.activeElement as HTMLElement;
+        await expect
+          .poll(() => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop)
+          .toBeLessThan(1);
+        await waitForLayout();
         await userEvent.keyboard("{Home}");
         await expect.element(card.getByTestId("more-task-details")).toBeVisible();
         await expect
