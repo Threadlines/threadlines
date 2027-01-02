@@ -11998,6 +11998,21 @@ describe("ProviderCommandReactor", () => {
     await waitFor(() => harness.sendTurn.mock.calls.length === 2);
     expect(harness.startSession.mock.calls.length).toBe(1);
 
+    // A background task holds the restart back. The message still asks for the picked model.
+    harness.runtimeSessions[0] = {
+      ...live,
+      model: "gpt-5-older",
+      activeTurnId: undefined,
+      refusedModel: "gpt-5-codex",
+      pendingBackgroundTaskCount: 1,
+    };
+    await startTurn("turn-waiting");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 3);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+    expect(harness.sendTurn.mock.calls[2]?.[0]).toMatchObject({
+      modelSelection: { model: "gpt-5-codex" },
+    });
+
     harness.runtimeSessions[0] = { ...live, activeTurnId: undefined, refusedModel: "gpt-5-codex" };
     await Effect.runPromise(
       harness.engine.dispatch({
@@ -12018,7 +12033,7 @@ describe("ProviderCommandReactor", () => {
       }),
     );
     await startTurn("turn-3");
-    await waitFor(() => harness.sendTurn.mock.calls.length === 3);
+    await waitFor(() => harness.sendTurn.mock.calls.length === 4);
     expect(harness.startSession.mock.calls.length).toBe(2);
     expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
       resumeCursor: { opaque: "resume-1" },

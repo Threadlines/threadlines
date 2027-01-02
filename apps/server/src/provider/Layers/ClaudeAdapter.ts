@@ -974,6 +974,8 @@ interface ClaudeSessionContext {
   // context seed (no native resume).
   pendingContextSeedText: string | undefined;
   sessionPersistenceDisabledWarningEmitted: boolean;
+  /** Claude said it couldn't save some of this conversation, for now or for good. */
+  persistenceWarned: boolean;
   stopped: boolean;
   /** This runtime's MCP credential (McpSessionRegistry), revoked when it stops. */
   readonly mcpCredentialGeneration: number | undefined;
@@ -9896,6 +9898,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
           return;
         }
+        if (isPersistenceWarning) context.persistenceWarned = true;
         if (isClaudeDisabledSessionPersistenceWarning(content)) {
           context.sessionPersistenceDisabledWarningEmitted = true;
         }
@@ -12632,6 +12635,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               )
             : undefined,
         sessionPersistenceDisabledWarningEmitted: false,
+        persistenceWarned: false,
         stopped: false,
         mcpCredentialGeneration: credential?.generation,
       };
@@ -12849,12 +12853,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           // refuse every retry. The next send starts another.
           Effect.tapError(() =>
             Effect.sync(() => {
+              // Another process couldn't reopen a conversation this one can't save.
+              if (context.persistenceWarned) return;
               context.session = { ...context.session, refusedModel: modelSelection.model };
             }),
           ),
         );
-        const { refusedModel: _refusedModel, ...acceptedSession } = context.session;
-        context.session = acceptedSession;
+        if (context.session.refusedModel === modelSelection.model) {
+          const { refusedModel: _refusedModel, ...acceptedSession } = context.session;
+          context.session = acceptedSession;
+        }
         context.currentApiModelId = apiModelId;
         context.modelEpoch += 1;
         // Switching API models (e.g. 1M -> 200k) invalidates the remembered

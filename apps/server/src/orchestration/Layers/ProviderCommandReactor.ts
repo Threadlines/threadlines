@@ -4606,9 +4606,13 @@ const make = Effect.gen(function* () {
         forkSeedOutcome = Effect.void;
       }
     }
+    // While a restart for a refused model waits, its message isn't sent on the old one.
+    const modelRefused =
+      activeSession?.refusedModel !== undefined &&
+      activeSession.refusedModel === requestedModelSelection?.model;
     const modelForTurn =
       input.modelSelection ??
-      (activeSession?.model !== undefined
+      (activeSession?.model !== undefined && !modelRefused
         ? {
             ...requestedModelSelection,
             model: activeSession.model,

@@ -1174,6 +1174,45 @@ describe("ClaudeAdapterLive", () => {
       assert.equal((yield* adapter.listSessions())[0]?.refusedModel, "claude-opus-4-6");
       harness.query.setModelFailure = undefined;
       yield* send("claude-sonnet-4-6");
+      assert.equal((yield* adapter.listSessions())[0]?.refusedModel, "claude-opus-4-6");
+      yield* send("claude-opus-4-6");
+      assert.isUndefined((yield* adapter.listSessions())[0]?.refusedModel);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("doesn't ask to restart a refused model once Claude couldn't save the chat", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const warned = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.type === "runtime.warning"),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* adapter.startSession({ ...fresh, provider: ProviderDriverKind.make("claudeAgent") });
+      harness.query.emit({
+        type: "system",
+        subtype: "informational",
+        content:
+          "Transcript writes are failing (disk full); recent messages may not be saved for resume",
+        level: "warning",
+        session_id: "sdk-session-refused-unsaved",
+        uuid: "refused-unsaved-1",
+      } as unknown as SDKMessage);
+      yield* Fiber.join(warned);
+      harness.query.setModelFailure = new Error("Model is not available for your account.");
+      const sent = yield* adapter
+        .sendTurn({
+          threadId: THREAD_ID,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-4-6",
+          },
+          input: "hello",
+          attachments: [],
+        })
+        .pipe(Effect.result);
+      assert.equal(sent._tag, "Failure");
       assert.isUndefined((yield* adapter.listSessions())[0]?.refusedModel);
     }).pipe(Effect.provide(harness.layer));
   });
