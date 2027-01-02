@@ -39,7 +39,7 @@ import {
   pullRequestCommentUpdateMutationOptions,
   pullRequestReviewMutationOptions,
   pullRequestUpdateMutationOptions,
-} from "../../lib/pullRequestsReactQuery";
+} from "../../lib/pullRequestWrites";
 import { useCiEnvironments } from "../../lib/ciReactQuery";
 import { openExternalUrl } from "../../lib/externalLinks";
 import { cn, pluralize } from "../../lib/utils";

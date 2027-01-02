@@ -18,7 +18,7 @@ import { useMemo, useState } from "react";
 import {
   pullRequestReviewerCandidatesQueryOptions,
   pullRequestReviewerRequestMutationOptions,
-} from "../../lib/pullRequestsReactQuery";
+} from "../../lib/pullRequestWrites";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";

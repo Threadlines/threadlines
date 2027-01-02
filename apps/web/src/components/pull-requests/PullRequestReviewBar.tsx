@@ -12,7 +12,7 @@ import type {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { pullRequestReviewMutationOptions } from "../../lib/pullRequestsReactQuery";
+import { pullRequestReviewMutationOptions } from "../../lib/pullRequestWrites";
 import { pluralize } from "../../lib/utils";
 import {
   AlertDialog,
