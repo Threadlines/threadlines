@@ -2046,10 +2046,10 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
       const resume = yield* Deferred.make<void>();
       const service = yield* computer.boot({
         settings: { agentThreads: "auto" },
-        listWorkingRuns: Effect.gen(function* () {
+        listWorkingRunRefs: Effect.gen(function* () {
           yield* Deferred.succeed(refreshing, undefined);
           yield* Deferred.await(resume);
-          return yield* computer.repo.listWorkingRuns;
+          return yield* computer.repo.listWorkingRunRefs;
         }),
       });
       const seen: Array<[number, number]> = [];

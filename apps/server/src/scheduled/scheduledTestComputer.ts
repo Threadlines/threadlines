@@ -330,7 +330,7 @@ export const makeComputer = Effect.gen(function* () {
       /** A second client can have read a waiting request before the first one answers. */
       readonly getRequest?: typeof repo.getRequest;
       /** Hold the refresh after a commit while the responding client disconnects. */
-      readonly listWorkingRuns?: typeof repo.listWorkingRuns;
+      readonly listWorkingRunRefs?: typeof repo.listWorkingRunRefs;
       readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
       /** The agents the server reports; Codex, signed in, otherwise. */
       readonly providers?: ReadonlyArray<ServerProvider>;
@@ -346,7 +346,7 @@ export const makeComputer = Effect.gen(function* () {
             Layer.succeed(ScheduledTaskRepository, {
               ...repo,
               getRequest: patch.getRequest ?? repo.getRequest,
-              listWorkingRuns: patch.listWorkingRuns ?? repo.listWorkingRuns,
+              listWorkingRunRefs: patch.listWorkingRunRefs ?? repo.listWorkingRunRefs,
             }),
             Layer.mock(ProviderRegistry)({
               getProviders: Effect.succeed(patch.providers ?? [PROVIDER]),
