@@ -267,11 +267,8 @@ const make = Effect.gen(function* () {
    * What the reader may read of `chats`. Same-project chats on this computer
    * need no asking while agents' threads are on, as thread_read always had it;
    * nor does a chat the asking chat itself started here over its link.
-   *
-   * Chats the user declined are left alone until they write in the asking chat
-   * again, and with `askAgain` false also after that.
    */
-  const standingOf = (reader: ChatReader, chats: ReadonlyArray<HeldChat>, askAgain = true) =>
+  const standingOf = (reader: ChatReader, chats: ReadonlyArray<HeldChat>) =>
     Effect.gen(function* () {
       const at = yield* now;
       const access = yield* accessOf(reader.link);
@@ -321,11 +318,12 @@ const make = Effect.gen(function* () {
       if (shared) {
         return { readable, askable: [], restricted: "cannot_ask" } satisfies Standing;
       }
+      // Declined since the user last wrote in the asking chat: not asked again.
       const declined = idsIn(
         yield* sql<{ readonly ids: string }>`
           SELECT declined_ids_json AS "ids" FROM chat_read_requests
           WHERE ${mine(reader)} AND answered_at IS NOT NULL
-            AND answered_at > ${askAgain ? (reader.asker.lastUserMessageAt ?? "") : ""}
+            AND answered_at > ${reader.asker.lastUserMessageAt ?? ""}
         `,
       );
       // On the card already, so the user is deciding about them again.
@@ -394,11 +392,10 @@ const make = Effect.gen(function* () {
     reader: ChatReader,
     chats: ReadonlyArray<HeldChat>,
     purpose: ChatReadPurpose,
-    askAgain?: boolean,
   ): Effect.Effect<ChatReadRequestId | undefined, ChatReadError> =>
     lock.withPermit(
       Effect.gen(function* () {
-        const { askable } = yield* standingOf(reader, chats, askAgain);
+        const { askable } = yield* standingOf(reader, chats);
         if (askable.length === 0) return undefined;
         yield* expireRequests;
         const asker: ChatReadAsker = {
@@ -430,14 +427,17 @@ const make = Effect.gen(function* () {
           yield* PubSub.publish(changed, undefined);
           return requestId;
         }
-        const listed = new Set<string>(open.threadIds);
-        const added = wanted.filter((id) => !listed.has(id));
-        // A chat asked for by id goes first, so a full request still has room for it.
-        const threadIds = (
-          purpose.kind === "read" ? [...added, ...open.threadIds] : [...open.threadIds, ...added]
-        ).slice(0, CHAT_READ_REQUEST_MAX_CHATS);
+        // A chat asked for by id goes first, so a full request has room for it and keeps it.
+        const threadIds = [
+          ...new Set(
+            purpose.kind === "read"
+              ? [...wanted, ...open.threadIds]
+              : [...open.threadIds, ...wanted],
+          ),
+        ].slice(0, CHAT_READ_REQUEST_MAX_CHATS);
         const known = open.purposes.some((entry) => samePurpose(entry, purpose));
-        if (known && threadIds.every((id) => listed.has(id))) return open.requestId;
+        if (known && threadIds.every((id, index) => id === open.threadIds[index]))
+          return open.requestId;
         yield* sql`
           UPDATE chat_read_requests SET
             asker_json = ${encodeAsker(asker)},
@@ -487,22 +487,17 @@ const make = Effect.gen(function* () {
       );
       const about = onlyOwn ? others.filter((chat) => chat.projectId === here?.projectId) : others;
       const ownProjectOnly = onlyOwn && (yield* accessOf(reader.link)) !== "allowed";
-      let standing = yield* standingOf(reader, about, request.askAgain);
+      let standing = yield* standingOf(reader, about);
       const requestId =
         standing.askable.length > 0 && cursor === undefined
-          ? yield* askUser(
-              reader,
-              standing.askable,
-              {
-                kind: "search",
-                ...(request.query !== undefined ? { query: request.query } : {}),
-                ...(project !== undefined ? { project } : {}),
-              },
-              request.askAgain,
-            )
+          ? yield* askUser(reader, standing.askable, {
+              kind: "search",
+              ...(request.query !== undefined ? { query: request.query } : {}),
+              ...(project !== undefined ? { project } : {}),
+            })
           : undefined;
       if (standing.askable.length > 0 && cursor === undefined && requestId === undefined) {
-        standing = yield* standingOf(reader, about, request.askAgain);
+        standing = yield* standingOf(reader, about);
       }
       const { readable: readableNow } = onlyOwn ? yield* standingOf(reader, others) : standing;
       const chats =
@@ -844,8 +839,8 @@ const make = Effect.gen(function* () {
             const allowed = request.threadIds.filter(
               (id) => seen.has(id) && ticked.has(id) && there.has(id),
             );
-            const granted = new Set<string>(allowed);
-            const declined = request.threadIds.filter((id) => seen.has(id) && !granted.has(id));
+            // Also one a chat asked for by id has since pushed off a full request.
+            const declined = [...seen].filter((id) => !ticked.has(id) && there.has(id));
             const unseen = request.threadIds.filter((id) => !seen.has(id) && there.has(id));
             if (allowed.length > 0) {
               const access = yield* accessOf(

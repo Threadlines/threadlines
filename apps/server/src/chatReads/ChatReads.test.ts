@@ -593,22 +593,39 @@ suite("agents reading other chats", (it) => {
       const mac = yield* makeComputer({ id: "env-mac", label: "Mac" });
       yield* mac.chat(ASKING, "Ship the release", HOME);
       yield* mac.chat("chat-deploy", "Deploy notes", OTHER, "The canary went to 5%.");
+      yield* mac.chat("chat-old", "Old plan", OTHER, "Last year.");
+      yield* mac.chat("chat-pay", "Salary review", OTHER, "Private.");
       yield* mac.gate.search(reader(), {});
       const [request] = (yield* mac.gate.snapshot).requests;
-      const full = Array.from(
-        { length: CHAT_READ_REQUEST_MAX_CHATS },
-        (_, index) => `chat-${index}`,
-      );
+      const full = [
+        ...Array.from({ length: CHAT_READ_REQUEST_MAX_CHATS - 2 }, (_, index) => `chat-${index}`),
+        "chat-pay",
+        "chat-old",
+      ];
       yield* mac.sql`UPDATE chat_read_requests SET thread_ids_json = ${JSON.stringify(full)}`;
-      const threadId = ThreadId.make("chat-deploy");
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const read = yield* mac.gate.read(reader(), { threadId });
+      // One it lists already keeps its place when the next takes another's.
+      for (const id of ["chat-old", "chat-deploy"]) {
+        const read = yield* mac.gate.read(reader(), { threadId: ThreadId.make(id) });
         assert.deepInclude(read, { found: true, requestId: request!.requestId });
       }
       assert.equal((yield* mac.gate.snapshot).requests[0]?.chatCount, CHAT_READ_REQUEST_MAX_CHATS);
       assert.deepEqual(
-        (yield* mac.gate.requestChats(request!.requestId)).map((chat) => chat.threadId),
-        [threadId],
+        (yield* mac.gate.requestChats(request!.requestId))
+          .map((chat) => chat.threadId as string)
+          .toSorted(),
+        ["chat-deploy", "chat-old"],
+      );
+      // A no from a card drawn before that still counts for the chat it lost.
+      yield* mac.gate.respond({
+        requestId: request!.requestId,
+        seenIds: [ThreadId.make("chat-pay"), ThreadId.make("chat-old")],
+        allowedIds: [],
+      });
+      yield* mac.gate.search(reader(), {});
+      const [next] = (yield* mac.gate.snapshot).requests;
+      assert.deepEqual(
+        (yield* mac.gate.requestChats(next!.requestId)).map((chat) => chat.threadId as string),
+        ["chat-deploy"],
       );
     }),
   );
@@ -985,12 +1002,21 @@ suite("agents reading other chats", (it) => {
         finder.search(reader(), { query: "canary", project: "website" }),
         (found) => ({
           chats: found.chats.map((chat) => chat.threadId as string).toSorted(),
+          status: found.computers[0]?.status,
           reason: found.computers[0]?.reason,
+          checkpoint: found.checkpoint,
         }),
       );
       const own = yield* find;
       assert.deepEqual(own.chats, ["chat-near"]);
-      assert.include(own.reason, "only that one was fully checked");
+      assert.equal(own.status, "partly");
+      assert.include(own.reason, "the user isn't asked about any other");
+      // The next look at what's new says older messages elsewhere weren't covered.
+      const since = yield* finder.search(reader(), {
+        project: "website",
+        since: own.checkpoint!,
+      });
+      assert.include(since.computers[0]?.reason, "The check before couldn't read every chat");
       assert.deepEqual((yield* mac.gate.snapshot).requests, []);
       // The same words when no other project has the name, so they give none away.
       const pc = yield* makeComputer({ id: "env-pc", label: "Mac" });
@@ -1001,7 +1027,11 @@ suite("agents reading other chats", (it) => {
       });
       assert.equal(alone.computers[0]?.reason, own.reason);
       yield* mac.settings.updateSettings({ agentChatReading: "allowed" });
-      assert.deepEqual(yield* find, { chats: ["chat-docs", "chat-near"], reason: undefined });
+      assert.deepInclude(yield* find, {
+        chats: ["chat-docs", "chat-near"],
+        status: "checked",
+        reason: undefined,
+      });
     }),
   );
 });

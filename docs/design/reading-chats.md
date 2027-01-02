@@ -72,8 +72,9 @@ Rules:
 4. Declined chats aren't asked about again until you next write in the asking chat. Only a
    message you wrote counts, never the one that resumes the agent. A search needs more: it
    leaves them out until the agent passes `askAgain`, for when your message asks for them, so a
-   follow-up about one chat doesn't bring the card back. The asker sends both; they affect only
-   repeat cards, never access. Your newest answer about a chat replaces an earlier no.
+   follow-up about one chat doesn't bring the card back. Without it, the asker sends no time
+   at all, which every version reads as "still declined". Both affect only repeat cards, never
+   access. Your newest answer about a chat replaces an earlier no.
 5. Nothing about a protected chat leaves before you allow it. The holder doesn't run the
    search words, `since` or the project name against protected chats, so `waiting_for_user`
    says only that some exist. A project name just decides what the card has ticked, except that

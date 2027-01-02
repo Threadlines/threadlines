@@ -63,7 +63,8 @@ export const ChatReadAsker = Schema.Struct({
   providerName: TrimmedNonEmptyString,
   /**
    * When the user last wrote in the asking chat. Chats declined after it are
-   * not asked about again. Affects only repeat cards, never access.
+   * not asked about again. Null on a search the user hasn't asked to cover
+   * those: none are asked about then. Affects only repeat cards, never access.
    */
   lastUserMessageAt: Schema.NullOr(IsoDateTime),
   /**
@@ -98,11 +99,6 @@ export const ChatSearchRequest = Schema.Struct({
   limit: Schema.optional(PositiveInt),
   /** The page after this one, as this computer gave it. */
   cursor: Schema.optional(TrimmedNonEmptyString),
-  /**
-   * The user has since asked for chats they said no to, so they may be asked
-   * about again. Absent: from a version that asks again once the user writes.
-   */
-  askAgain: Schema.optional(Schema.Boolean),
 });
 export type ChatSearchRequest = typeof ChatSearchRequest.Type;
 
