@@ -1498,6 +1498,61 @@ describe("ProviderCommandReactor", () => {
     expect(harness.startSession.mock.calls.length).toBe(0);
   });
 
+  // An agent made a second worktree for a side job, edited a file there (which
+  // moves the thread to it), then removed it. The thread's own worktree was
+  // fine, yet the thread said its folder was gone.
+  it("returns a thread to its own worktree when a temporary one it moved to is removed", async () => {
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const now = "2026-01-01T00:00:00.000Z";
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-own-worktree-"));
+    createdBaseDirs.add(baseDir);
+    const ownWorktree = path.join(baseDir, "own");
+    const removedWorktree = path.join(baseDir, "side-job");
+    fs.mkdirSync(ownWorktree);
+    const readThread = async () =>
+      (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    const warnings = async () =>
+      ((await readThread())?.activities ?? []).filter(
+        (activity) => activity.kind === "thread.checkout.missing",
+      );
+    const moveToRemovedWorktree = (commandId: string) =>
+      Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.effective-cwd.set",
+          commandId: CommandId.make(commandId),
+          threadId,
+          effectiveCwd: removedWorktree,
+          createdAt: now,
+        }),
+      );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("cmd-thread-own-worktree"),
+        threadId,
+        branch: "feature/own",
+        worktreePath: ownWorktree,
+      }),
+    );
+    await moveToRemovedWorktree("cmd-moved-to-side-job");
+    await Effect.runPromise(Queue.offer(harness.missingCheckouts, { cwd: removedWorktree }));
+
+    await waitFor(async () => (await readThread())?.effectiveCwd === null);
+    expect((await readThread())?.worktreePath).toBe(ownWorktree);
+
+    // With its own worktree gone too, there is nowhere to return to. Signals
+    // are handled in order, so one warning also means the first made none.
+    await moveToRemovedWorktree("cmd-moved-to-side-job-again");
+    fs.rmdirSync(ownWorktree);
+    await Effect.runPromise(Queue.offer(harness.missingCheckouts, { cwd: removedWorktree }));
+
+    await waitFor(async () => (await warnings()).length > 0);
+    expect(await warnings()).toHaveLength(1);
+    expect((await readThread())?.effectiveCwd).toBe(removedWorktree);
+  });
+
   it("reacts to thread.turn.start by ensuring session and sending provider turn", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

@@ -11578,6 +11578,11 @@ const make = Effect.gen(function* () {
    * record: the recovery actions (move to the project root, recreate the
    * worktree) are per-thread. Threads already reported for this same path are
    * skipped by `noteCheckoutMissing`, so a repeated signal is harmless.
+   *
+   * A thread that had only moved into the deleted folder goes back to its own
+   * checkout instead: agents make worktrees for a side job and remove them when
+   * it is done, and the thread has lost nothing. Its next turn starts in its
+   * own checkout either way.
    */
   const announceMissingCheckoutToThreads = Effect.fnUntraced(function* (observation: {
     readonly cwd: string;
@@ -11607,6 +11612,22 @@ const make = Effect.gen(function* () {
       const threadCwd = thread.effectiveCwd ?? thread.worktreePath;
       if (threadCwd === null || !areFilesystemPathsEqual(threadCwd, observation.cwd)) {
         continue;
+      }
+      if (thread.effectiveCwd !== null) {
+        const ownCwd = resolveThreadWorkspaceCwd({ thread, projects: snapshot.projects });
+        if (ownCwd !== undefined && (yield* checkoutPresenceFor(ownCwd)) !== "missing") {
+          reportedMissingCheckouts.delete(thread.id);
+          yield* orchestrationEngine
+            .dispatch({
+              type: "thread.effective-cwd.set",
+              commandId: serverCommandId("thread-checkout-return"),
+              threadId: thread.id,
+              effectiveCwd: null,
+              createdAt,
+            })
+            .pipe(Effect.ignoreCause({ log: true }));
+          continue;
+        }
       }
       const projectCwd =
         snapshot.projects.find((project) => project.id === thread.projectId)?.workspaceRoot ?? null;
