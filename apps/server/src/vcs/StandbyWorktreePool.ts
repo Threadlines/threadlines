@@ -308,6 +308,17 @@ async function normalizePathKey(targetPath: string): Promise<string> {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+/**
+ * The keys of many paths, in order. Starts every lookup at once: each waits for
+ * turns of the event loop, so on a busy server 1,400 chats' folders one after
+ * another took over a minute, and 32 at a time up to 18 seconds. A lookup holds
+ * no file open.
+ */
+const normalizePathKeys = (paths: ReadonlyArray<string>) =>
+  Effect.forEach(paths, (path) => Effect.promise(() => normalizePathKey(path)), {
+    concurrency: "unbounded",
+  });
+
 async function readFolderIdentity(folderPath: string): Promise<string | null> {
   try {
     const stat = await NodeFs.lstat(folderPath);
@@ -491,13 +502,10 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           const targetPrefix = targetKey.endsWith(NodePath.sep)
             ? targetKey
             : `${targetKey}${NodePath.sep}`;
-          const allPaths = yield* snapshots.listActiveThreadWorkspacePaths();
-          for (const activePath of allPaths) {
-            const activeKey = yield* Effect.promise(() => normalizePathKey(activePath));
-            if (activeKey === targetKey || activeKey.startsWith(targetPrefix)) {
-              return true;
-            }
-          }
+          const activeKeys = yield* normalizePathKeys(
+            yield* snapshots.listActiveThreadWorkspacePaths(),
+          );
+          return activeKeys.some((key) => key === targetKey || key.startsWith(targetPrefix));
         }
         return false;
       }).pipe(
@@ -856,13 +864,8 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
               missingListResult !== null && missingListResult.exitCode === 0
                 ? parseWorktreeRegistrations(missingListResult.stdout)
                 : [];
-            let missingReg: ParsedWorktreeRegistration | undefined;
-            for (const candidate of missingRegs) {
-              if ((yield* Effect.promise(() => normalizePathKey(candidate.path))) === targetKey) {
-                missingReg = candidate;
-                break;
-              }
-            }
+            const missingKeys = yield* normalizePathKeys(missingRegs.map((entry) => entry.path));
+            const missingReg = missingRegs[missingKeys.indexOf(targetKey)];
             return {
               kind: "missing",
               hasExactOurLock: missingReg?.lockReason === record.lockReason,
@@ -963,13 +966,8 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           return { kind: "disown", hasExactOurLock: false, reason: "list-failed" } as const;
         }
         const registrations = parseWorktreeRegistrations(listResult.stdout);
-        let registration: ParsedWorktreeRegistration | undefined;
-        for (const candidate of registrations) {
-          if ((yield* Effect.promise(() => normalizePathKey(candidate.path))) === targetKey) {
-            registration = candidate;
-            break;
-          }
-        }
+        const registrationKeys = yield* normalizePathKeys(registrations.map((entry) => entry.path));
+        const registration = registrations[registrationKeys.indexOf(targetKey)];
         if (registration === undefined) {
           return { kind: "disown", hasExactOurLock: false, reason: "not-registered" } as const;
         }

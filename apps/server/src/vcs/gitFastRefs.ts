@@ -132,6 +132,13 @@ const normalizeCacheDirKey = (dir: string): string => {
     : trimmed;
 };
 
+/**
+ * Each read waits for a turn of the event loop, so on a busy server 340
+ * worktrees at 32 a time took 12 seconds. Still limited, because each one
+ * holds a file open while it is read.
+ */
+const WORKTREE_HEAD_READ_CONCURRENCY = 256;
+
 export const makeGitFastRefs = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -649,7 +656,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
               .pipe(Effect.orElseSucceed(() => null));
             return refText !== null && HEX_OID_PATTERN.test(stripLineEnding(refText));
           }),
-        { concurrency: 32 },
+        { concurrency: WORKTREE_HEAD_READ_CONCURRENCY },
       );
       return checks.every(Boolean);
     });
