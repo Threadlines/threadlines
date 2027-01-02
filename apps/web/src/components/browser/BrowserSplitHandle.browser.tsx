@@ -40,6 +40,10 @@ type MouseType = "mouseMoved" | "mousePressed" | "mouseReleased";
 const mouse = (type: MouseType, point: Point, button: "left" | "right" | "none", buttons: number) =>
   cdp().send("Input.dispatchMouseEvent", { ...point, type, button, buttons, clickCount: 1 });
 
+/** The drag's cover over the window goes in the next render, which a click sent at once can beat. */
+const dragCoverGone = () =>
+  expect.poll(() => document.querySelector(".fixed.inset-0.cursor-col-resize")).toBeNull();
+
 async function click(point: Point) {
   await mouse("mouseMoved", point, "none", 0);
   await mouse("mousePressed", point, "left", 1);
@@ -57,6 +61,7 @@ describe("BrowserSplitHandle", () => {
     await mouse("mousePressed", grip, "left", 1);
     // The next thing the page hears is a move with the button already up.
     await mouse("mouseMoved", target, "none", 0);
+    await dragCoverGone();
     await click(target);
     await expect.poll(() => onClick.mock.calls.length).toBe(1);
     await screen.unmount();
@@ -70,6 +75,7 @@ describe("BrowserSplitHandle", () => {
     handle.dispatchEvent(
       new PointerEvent("pointermove", { bubbles: true, pointerId: 1, buttons: 0 }),
     );
+    await dragCoverGone();
     await click(target);
     await expect.poll(() => onClick.mock.calls.length).toBe(1);
     await screen.unmount();
@@ -94,6 +100,7 @@ describe("BrowserSplitHandle", () => {
     await touch("touchMove", [{ x: grip.x + 80, y: grip.y }]);
     await touch("touchEnd", []);
     await expect.poll(() => onChange.mock.lastCall?.[0]).toBeGreaterThan(0.65);
+    await dragCoverGone();
     await click(target);
     await expect.poll(() => onClick.mock.calls.length).toBe(1);
     await screen.unmount();
