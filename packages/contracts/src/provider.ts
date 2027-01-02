@@ -82,6 +82,11 @@ export const ProviderSession = Schema.Struct({
    */
   extensionsStale: Schema.optional(Schema.Boolean),
   /**
+   * The model this runtime last refused to switch to. Its list of the account's
+   * models can be old, so the next idle turn on that model restarts it with resume.
+   */
+  refusedModel: Schema.optional(TrimmedNonEmptyString),
+  /**
    * A resume was asked for but the provider could not reopen that
    * conversation, so this session starts without it. The next turn carries
    * the thread's history (see ProviderCommandReactor).
