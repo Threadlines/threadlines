@@ -288,6 +288,7 @@ import { cn, randomUUID } from "~/lib/utils";
 import { CommandRunActionsContext } from "./chat/CommandRuns";
 import { useCommandRunActions } from "./chat/useCommandRunActions";
 import { markThreadSeen, selectThreadSeenAt } from "~/lib/threadInboxSync";
+import { DictationHostProvider } from "./chat/dictationHost";
 import { isPageInUse, onPageUseChange, SurfaceShownContext } from "~/lib/pageAttention";
 import {
   keepThreadTurnRows,
@@ -1351,6 +1352,15 @@ const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDra
 const NEW_THREAD_UPSTREAM_MAX_AGE_MS = 30_000;
 
 export default function ChatView(props: ChatViewProps) {
+  // Above the composer and the timeline, so their note fields share its dictation.
+  return (
+    <DictationHostProvider>
+      <ChatViewContent {...props} />
+    </DictationHostProvider>
+  );
+}
+
+function ChatViewContent(props: ChatViewProps) {
   const { environmentId, threadId, routeKind, onDiffPanelOpen, composerFocusRequest = 0 } = props;
   const composerPullRequests =
     routeKind === "server"

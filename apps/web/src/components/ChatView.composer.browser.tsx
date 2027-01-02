@@ -101,7 +101,12 @@ vi.mock("../realtimeAudio", async (importOriginal) => ({
   RealtimeMicCapture: {
     start: async (listener: (samples: Int16Array) => void) => {
       microphone.hear = listener;
-      return { setEnabled: () => undefined, stop: () => undefined };
+      return {
+        setEnabled: () => undefined,
+        stop: () => {
+          microphone.hear = null;
+        },
+      };
     },
   },
 }));
@@ -1995,6 +2000,187 @@ describe("ChatView (full app): composer", () => {
         useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.prompt;
       await expect.poll(firstDraft).toBe("first chat and more");
       expect(shown()).toBe(next.holds);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("dictates into the note the mic or shortcut was used on, through one shared session", async () => {
+    const otherThreadId = "thread-dictation-other" as ThreadId;
+    useComposerDraftStore.getState().setPrompt(THREAD_REF, "typed");
+    await updateClientSettingsAndPersist({ dictationHoldToRecord: false });
+    let answer = (_text: string) => {};
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: addThreadToSnapshot(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-note-dictation" as MessageId,
+          targetText: "dictation",
+        }),
+        otherThreadId,
+      ),
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          keybindings: [
+            {
+              command: "composer.dictate",
+              shortcut: {
+                key: "d",
+                metaKey: false,
+                ctrlKey: true,
+                shiftKey: true,
+                altKey: false,
+                modKey: false,
+              },
+            },
+          ],
+        };
+      },
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.dictationTranscribe
+          ? new Promise((resolve) => {
+              answer = (text) => resolve({ text });
+            })
+          : undefined,
+    });
+    const composerText = () =>
+      document.querySelector<HTMLElement>('[data-testid="composer-editor"]')?.textContent;
+    const transcriptions = () =>
+      wsRequests.filter(({ _tag }) => _tag === WS_METHODS.dictationTranscribe).length;
+    const note = () => document.querySelector<HTMLTextAreaElement>("form textarea[data-slot]");
+    const noteForm = () => page.elementLocator(note()!.closest("form")!);
+    const shortcut = async () => {
+      const init = { key: "d", code: "KeyD", ctrlKey: true, shiftKey: true, bubbles: true };
+      const target = document.activeElement ?? document.body;
+      target.dispatchEvent(new KeyboardEvent("keydown", init));
+      target.dispatchEvent(new KeyboardEvent("keyup", init));
+      // A second press straight away would read as the same key still held.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    };
+    const recording = () =>
+      expect
+        .element(page.getByRole("button", { name: "Stop recording" }), { timeout: 5_000 })
+        .toBeVisible();
+
+    try {
+      await waitForComposerText("typed");
+      const model = { bytesDownloaded: 0, bytesTotal: 1, error: null };
+      rpcHarness.emitStreamValue(WS_METHODS.dictationSubscribeStatus, {
+        runtime: { ...model, supported: true, state: "ready" },
+        models: [
+          { ...model, id: "parakeet", state: "ready" },
+          { ...model, id: "moonshine", state: "missing" },
+        ],
+        engine: "idle",
+        loadedModel: null,
+        modelsDir: "/models",
+      } satisfies DictationStatus);
+
+      // A new note, opened by highlighting transcript text.
+      const words = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>('[data-transcript-message-id="msg-assistant-21"]'),
+        "The message text did not render.",
+      );
+      words.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      document.getSelection()!.selectAllChildren(words);
+      window.dispatchEvent(new MouseEvent("mouseup"));
+      await page.getByRole("button", { name: "Add note" }).click();
+      await vi.waitFor(() => expect(note()).not.toBeNull());
+
+      // Clicking the mic on an unfocused, still empty note focuses and records it.
+      note()!.blur();
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      expect(document.activeElement).toBe(note());
+      await expect.element(page.getByRole("button", { name: "Dictate" })).toBeDisabled();
+      microphone.hear?.(new Int16Array(16_000));
+
+      // The first Escape ends only the dictation.
+      await userEvent.keyboard("{Escape}");
+      await expect.element(noteForm().getByRole("button", { name: "Dictate" })).toBeEnabled();
+      expect(microphone.hear).toBeNull();
+      expect(transcriptions()).toBe(0);
+
+      // The shortcut follows the focused note; its words stay its own after focus moves.
+      note()!.focus();
+      await shortcut();
+      await recording();
+      microphone.hear?.(new Int16Array(16_000));
+      await shortcut();
+      await vi.waitFor(() => expect(transcriptions()).toBe(1));
+      await expect.element(noteForm().getByRole("button", { name: "Add" })).toBeDisabled();
+      // An empty note being dictated into survives a click elsewhere.
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      words.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      document.getSelection()!.removeAllRanges();
+      window.dispatchEvent(new MouseEvent("mouseup"));
+      await nextFrames(2);
+      note()!.blur();
+      answer("spoken note");
+      await expect.poll(() => note()?.value).toBe("spoken note");
+      expect(composerText()).toBe("typed");
+      await expect.element(noteForm().getByRole("button", { name: "Add" })).toBeEnabled();
+
+      // With the note open but not focused, the shortcut is still the composer's.
+      note()!.blur();
+      await shortcut();
+      await recording();
+      await expect.element(noteForm().getByRole("button", { name: "Dictate" })).toBeDisabled();
+      microphone.hear?.(new Int16Array(16_000));
+      await shortcut();
+      await vi.waitFor(() => expect(transcriptions()).toBe(2));
+      answer("for the composer");
+      await expect.poll(composerText).toBe("typed for the composer");
+      expect(note()?.value).toBe("spoken note");
+
+      // A note attached to the message dictates too.
+      await noteForm().getByRole("button", { name: "Add" }).click();
+      const editNote = page.getByRole("button", { name: /^Edit note on highlighted/ });
+      await editNote.click();
+      await vi.waitFor(() => expect(note()).not.toBeNull());
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      // Escape ends the dictation before it closes anything; Cancel closes and ends it.
+      await userEvent.keyboard("{Escape}");
+      await expect.element(noteForm().getByRole("button", { name: "Dictate" })).toBeEnabled();
+      expect(note()?.value).toBe("spoken note");
+      // The same with focus in the chat box: what was typed in the note stays too.
+      await userEvent.fill(note()!, "spoken note, edited");
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      document.querySelector<HTMLElement>('[data-testid="composer-editor"]')!.focus();
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(microphone.hear).toBeNull());
+      await nextFrames(2);
+      expect(note()?.value).toBe("spoken note, edited");
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      await noteForm().getByRole("button", { name: "Cancel" }).click();
+      await vi.waitFor(() => expect(note()).toBeNull());
+      expect(microphone.hear).toBeNull();
+      expect(transcriptions()).toBe(2);
+      await editNote.click();
+      await vi.waitFor(() => expect(note()).not.toBeNull());
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      microphone.hear?.(new Int16Array(16_000));
+      await noteForm().getByRole("button", { name: "Stop recording" }).click();
+      await vi.waitFor(() => expect(transcriptions()).toBe(3));
+      await expect.element(noteForm().getByRole("button", { name: "Save" })).toBeDisabled();
+
+      // Leaving the chat drops the note's words rather than putting them anywhere else.
+      await mounted.router.navigate({ to: serverThreadPath(otherThreadId) });
+      await vi.waitFor(() => expect(note()).toBeNull());
+      answer("too late");
+      await expect.element(page.getByRole("button", { name: "Dictate" })).toBeEnabled();
+      expect(composerText()).toBe("");
+      const draft = useComposerDraftStore.getState().getComposerDraft(THREAD_REF);
+      expect(draft?.prompt).toBe("typed for the composer");
+      expect(draft?.transcriptHighlightContexts.map((context) => context.note)).toEqual([
+        "spoken note",
+      ]);
     } finally {
       await mounted.cleanup();
     }
