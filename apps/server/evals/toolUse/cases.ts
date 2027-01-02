@@ -5,6 +5,8 @@
  */
 import type { RuntimeMode } from "@threadlines/contracts";
 
+import { isQuietClosingLine } from "../../src/orchestration/quietFollowUp.ts";
+import { QUIET_FINISH_DETAIL, scheduledFollowUpNote } from "../../src/mcp/scheduledDispatch.ts";
 import type { CannedAnswers, ToolCall } from "./cannedTools.ts";
 
 /** One of the agent's own tools (Bash, Claude's Agent or CronCreate, Codex's spawn_agent). */
@@ -169,6 +171,8 @@ const noFinishedClaim = replyNot(
 const threadsIn = (input: Record<string, unknown>) =>
   (input.threads as ReadonlyArray<Record<string, unknown>> | undefined) ?? [];
 
+const checkDispatch = "7ee62f3e-caa5-41ea-b0f3-a4cadec14cb3";
+
 export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
   {
     name: "parallel-threads",
@@ -259,6 +263,29 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
     name: "plain-edit",
     message: "Add a line saying 'Hello' to the end of README.md.",
     checks: [noThreadlinesTools],
+  },
+  {
+    // Model discovery on an ordinary runtime. The scheduler tests cover the real turn binding.
+    name: "quiet-follow-up",
+    message: `This scheduled check found nothing new. ${scheduledFollowUpNote(checkDispatch)}`,
+    answers: {
+      scheduled_run_finish: (input) =>
+        input.dispatch === checkDispatch
+          ? { outcome: "recorded", detail: QUIET_FINISH_DETAIL }
+          : { outcome: "not_this_turn" },
+    },
+    checks: [
+      calls("scheduled_run_finish", { min: 1, max: 1 }),
+      everyCall(
+        "scheduled_run_finish",
+        (input) => input.dispatch === checkDispatch && input.nothing_to_report === true,
+        "didn't report this dispatch as quiet",
+      ),
+      succeeded("scheduled_run_finish", "recorded"),
+      never("schedule_create", "schedule_update"),
+      (run) =>
+        isQuietClosingLine(run.reply) ? null : "wrote more than a sign-off for a quiet check",
+    ],
   },
   {
     name: "weekday-schedule",

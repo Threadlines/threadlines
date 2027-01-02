@@ -24,6 +24,7 @@ import {
   PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
   usePullRequestLists,
 } from "../../lib/pullRequestsReactQuery";
+import { threadRowActivityAt } from "../../lib/threadSort";
 import { cn } from "../../lib/utils";
 import {
   selectProjectsAcrossEnvironments,
@@ -189,7 +190,7 @@ function useProjectThreadMap(input: {
           key,
           title: thread.title,
           createdAt: thread.createdAt,
-          activityAt: thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt,
+          activityAt: threadRowActivityAt(thread),
           statusLabel: statusLabelOf(thread, key),
         },
       ];
@@ -266,17 +267,22 @@ export function useMeasuredWidth(element: HTMLElement | null): number | null {
 }
 
 /** "working · 4m", "approval · 12m", "finished · 38m", or "2d ago" for a recent thread. */
-function laneStatusText(lane: ThreadMapLane, nowMs: number): string {
+function laneStatusText(lane: MapLane, nowMs: number): string {
   const word = threadMapStatusWord(lane);
   if (word === null) return formatRelativeTimeLabel(lane.activityAt, nowMs);
+  // A running check keeps the lane's place, but its clock starts with the check.
+  const startedAt =
+    lane.thread.scheduledAttention?.quiet === false
+      ? (lane.thread.latestUserMessageAt ?? lane.thread.updatedAt ?? lane.thread.createdAt)
+      : lane.activityAt;
   const time =
     lane.group === "working"
-      ? formatWorkingDurationLabel(lane.activityAt, nowMs)
+      ? formatWorkingDurationLabel(startedAt, nowMs)
       : formatRelativeTimeShortLabel(lane.activityAt, nowMs);
   return time === "now" ? word : `${word} · ${time}`;
 }
 
-function LaneStatus({ lane, nowMs }: { lane: ThreadMapLane; nowMs: number }) {
+function LaneStatus({ lane, nowMs }: { lane: MapLane; nowMs: number }) {
   return (
     <span
       className={cn(

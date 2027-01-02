@@ -5,8 +5,8 @@
  * house rules (roomTools.ts): every decision is an `outcome`, never an
  * error. "Agents can start threads" must be on to list or change tasks.
  * Automatic applies creates and updates. Deletion always needs the user's
- * confirmation in this thread. `scheduled_run_finish` is a
- * scheduled run's own: only its thread's runtime gets it.
+ * confirmation in this thread. `scheduled_run_finish` is a scheduled run's
+ * own: the handler checks the runtime and dispatch.
  */
 import {
   ScheduledRunProblem,
@@ -23,7 +23,7 @@ import { Tool, Toolkit } from "effect/ai";
 
 import { reasoningParameter, ROOM_REASONING } from "./threadTools.ts";
 import { DEFERRED_TOOL_CALL_NAME, DEFERRED_TOOL_HELP_NAME } from "./deferredToolDispatch.ts";
-import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
+import { loadedOnDemand } from "./toolLoading.ts";
 
 export const AgentScheduledTask = Schema.Struct({
   id: Schema.String,
@@ -248,13 +248,21 @@ const ScheduledRunProblemInput = Schema.Struct({
   detail: Schema.String.annotate({ description: "Short, specific description." }),
 });
 
-export const ScheduledRunFinishTool = loadedUpFront(
+// Both schedule launch paths name the tool when needed. Keep the definition
+// out of the initial context of every ordinary chat.
+export const ScheduledRunFinishTool = loadedOnDemand(
   changesSchedules(
     Tool.make("scheduled_run_finish", {
       description:
-        "Finish this scheduled run: set `nothing_to_report: true` to file it away as read when no problems were reported, add a one-line `summary`, and pass `problems` when unclear instructions, environment, credentials, or tool failures got in the way (keeps the run visible).",
+        "Current scheduled run only. For follow-ups include the dispatch and skip progress messages or the check stays visible. For no news set nothing_to_report: true and leave the reply empty only if recorded. Only new chats can be filed away as read. Report instruction, setup, credential or tool problems and keep actionable results visible.",
       parameters: Schema.Struct({
         nothing_to_report: Schema.Boolean,
+        dispatch: Schema.optionalKey(
+          Schema.String.annotate({
+            description:
+              "Exact value from this scheduled follow-up only. Never reuse a previous value.",
+          }),
+        ),
         summary: Schema.optionalKey(
           Schema.String.annotate({ description: "One-line summary for task history." }),
         ),

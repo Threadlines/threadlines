@@ -35,11 +35,7 @@ import { COMPUTER_MCP_SERVER_NAME, COMPUTER_TOOLS } from "../../mcp/computerTool
 import { DEVICE_MCP_SERVER_NAME, DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
 import { PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
-import {
-  ROOM_MCP_SERVER_NAME,
-  ROOM_TOOL_NAMES,
-  SCHEDULED_RUN_TOOL_NAME,
-} from "../../mcp/roomToolAccess.ts";
+import { ROOM_MCP_SERVER_NAME, ROOM_TOOL_NAMES } from "../../mcp/roomToolAccess.ts";
 import {
   THEME_FIND_VSCODE_TOOL_NAME,
   THEME_PREVIEW_TOOL_NAME,
@@ -395,11 +391,7 @@ const DIRECT_THREADLINES_MCP_TITLES: ReadonlyMap<
       entries.set(`${DIRECT_MCP_TITLE_PREFIX}${server}_${tool}`, { server, tool });
     }
   };
-  register(ROOM_MCP_SERVER_NAME, [
-    ...ROOM_TOOL_NAMES,
-    SCHEDULED_RUN_TOOL_NAME,
-    ...DEFERRED_DISPATCH_TOOL_NAMES,
-  ]);
+  register(ROOM_MCP_SERVER_NAME, [...ROOM_TOOL_NAMES, ...DEFERRED_DISPATCH_TOOL_NAMES]);
   register(PAGES_MCP_SERVER_NAME, [
     AGENT_PAGE_SHOW_TOOL_NAME,
     AGENT_PAGE_PREVIEW_TOOL_NAME,

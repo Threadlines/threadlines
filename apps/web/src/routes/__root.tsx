@@ -1,6 +1,7 @@
 import {
   type DesktopTaskbarStatusInput,
   type DesktopTaskbarThreadSummary,
+  type ScheduledAttention,
   type ScopedThreadRef,
   type ServerLifecycleWelcomePayload,
 } from "@threadlines/contracts";
@@ -97,7 +98,9 @@ import { InboxThreadsProvider, useInboxThreads } from "../hooks/useInboxThreads"
 import { useUnreachableComputers } from "../lib/unreachableComputers";
 import { useSettings } from "../hooks/useSettings";
 import { isUnreadFinishedWork } from "../components/Sidebar.logic";
+import { attentionCompletionAt } from "@threadlines/shared/threadFiling";
 import { toSortableTimestamp } from "../lib/threadSort";
+import { createTaskbarWork, taskbarThreadKey } from "../lib/taskbarStatus";
 import type { SidebarThreadSummary } from "../types";
 import {
   deriveLogicalProjectKeyFromSettings,
@@ -439,12 +442,6 @@ const TASKBAR_MENU_THREAD_LIMIT = 20;
 // "completed" flash in that gap would be a false alarm.
 const TASKBAR_COMPLETION_SETTLE_MS = 1_500;
 
-function taskbarThreadKey(
-  thread: Pick<DesktopTaskbarThreadSummary, "environmentId" | "threadId">,
-): string {
-  return `${thread.environmentId}:${thread.threadId}`;
-}
-
 /** The threads at work, leaving out what a computer out of reach was last doing. */
 function selectRunningTaskbarThreads(
   state: AppState,
@@ -471,8 +468,8 @@ function selectRunningTaskbarThreads(
 /** Most recently finished first, so the menu leads with what just landed. */
 function compareByCompletion(left: SidebarThreadSummary, right: SidebarThreadSummary): number {
   return (
-    (toSortableTimestamp(right.latestTurn?.completedAt ?? undefined) ?? 0) -
-    (toSortableTimestamp(left.latestTurn?.completedAt ?? undefined) ?? 0)
+    (toSortableTimestamp(attentionCompletionAt(right) ?? undefined) ?? 0) -
+    (toSortableTimestamp(attentionCompletionAt(left) ?? undefined) ?? 0)
   );
 }
 
@@ -496,7 +493,15 @@ function DesktopTaskbarStatusSync() {
       )
       .join("|"),
   );
-  const { entries, generalChatEntries } = useInboxThreads();
+  const { entries, generalChatEntries, sidebarThreads } = useInboxThreads();
+  // Capture can change the result without changing a single title or badge count.
+  const checks = new Map<string, ScheduledAttention>();
+  for (const thread of sidebarThreads) {
+    if (thread.scheduledAttention) checks.set(taskbarThreadKey(thread), thread.scheduledAttention);
+  }
+  const checksSignature = [...checks]
+    .map(([key, check]) => `${key}:${check.previousCompletedAt}:${check.quiet}`)
+    .join("|");
   const unreadThreads = [...entries, ...generalChatEntries]
     .filter((entry) => isUnreadFinishedWork({ isDone: false, ...entry }))
     .map((entry) => entry.thread)
@@ -531,6 +536,7 @@ function DesktopTaskbarStatusSync() {
     (state) => selectBusyTerminals(state, primaryEnvironmentId).length,
   );
   const hadRunningThreadRef = useRef(false);
+  const [work] = useState(createTaskbarWork);
   const lastStatusInputRef = useRef<DesktopTaskbarStatusInput | null>(null);
   const completionSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastStatusKeyRef = useRef<string | null>(null);
@@ -552,7 +558,7 @@ function DesktopTaskbarStatusSync() {
           `${taskbarThreadKey(thread)}:${thread.state}:${thread.waitingOn ?? ""}:${thread.title}`,
       )
       .join("|");
-    const statusKey = `${input.status}:${input.description ?? ""}:${input.runningThreadCount ?? ""}:${input.localRunningThreadCount ?? ""}:${input.localBusyTerminalCount ?? ""}:${input.completedThreadCount ?? ""}:${input.activeScheduledTaskCount ?? ""}:${input.workingScheduledRunCount ?? ""}:${threadsKey}`;
+    const statusKey = `${input.status}:${input.notifyCompletion ?? ""}:${input.checkingOnly ?? ""}:${input.description ?? ""}:${input.runningThreadCount ?? ""}:${input.localRunningThreadCount ?? ""}:${input.localBusyTerminalCount ?? ""}:${input.completedThreadCount ?? ""}:${input.activeScheduledTaskCount ?? ""}:${input.workingScheduledRunCount ?? ""}:${threadsKey}`;
     lastStatusInputRef.current = input;
     if (lastStatusKeyRef.current === statusKey) {
       return;
@@ -565,8 +571,6 @@ function DesktopTaskbarStatusSync() {
 
   const syncTaskbarStatus = useEffectEvent(() => {
     const runningThreads = selectRunningTaskbarThreads(useStore.getState(), unreachableComputers);
-    const runningKeys = new Set(runningThreads.map(taskbarThreadKey));
-    const unread = unreadThreads.filter((thread) => !runningKeys.has(taskbarThreadKey(thread)));
 
     if (runningThreads.length > 0) {
       if (completionSettleTimerRef.current !== null) {
@@ -574,16 +578,18 @@ function DesktopTaskbarStatusSync() {
         completionSettleTimerRef.current = null;
       }
       hadRunningThreadRef.current = true;
+      const menu = work.working(unreadThreads, runningThreads, checks);
       setTaskbarStatus({
         status: "working",
+        checkingOnly: menu.checkingOnly,
         runningThreadCount: runningThreads.length,
         localRunningThreadCount: runningThreads.filter((thread) =>
           isThreadOnPrimaryEnvironment(thread, primaryEnvironmentId),
         ).length,
         localBusyTerminalCount,
-        completedThreadCount: unread.length,
+        completedThreadCount: menu.completedThreadCount,
         description: describeWorking(runningThreads.length),
-        threads: [...unread, ...runningThreads].slice(0, TASKBAR_MENU_THREAD_LIMIT),
+        threads: menu.threads.slice(0, TASKBAR_MENU_THREAD_LIMIT),
       });
       return;
     }
@@ -611,7 +617,8 @@ function DesktopTaskbarStatusSync() {
       return;
     }
 
-    if (unread.length === 0) {
+    const completion = work.settled(checks);
+    if (unreadThreads.length === 0) {
       setTaskbarStatus({
         status: "idle",
         description: "No threads are working",
@@ -622,10 +629,11 @@ function DesktopTaskbarStatusSync() {
     }
     setTaskbarStatus({
       status: "completed",
+      ...completion,
       localBusyTerminalCount,
-      completedThreadCount: unread.length,
-      description: describeCompleted(unread.length),
-      threads: unread.slice(0, TASKBAR_MENU_THREAD_LIMIT),
+      completedThreadCount: unreadThreads.length,
+      description: describeCompleted(unreadThreads.length),
+      threads: unreadThreads.slice(0, TASKBAR_MENU_THREAD_LIMIT),
     });
   });
 
@@ -641,6 +649,7 @@ function DesktopTaskbarStatusSync() {
     syncTaskbarStatus();
   }, [
     activeScheduledTaskCount,
+    checksSignature,
     localBusyTerminalCount,
     primaryEnvironmentId,
     runningThreadsSignature,

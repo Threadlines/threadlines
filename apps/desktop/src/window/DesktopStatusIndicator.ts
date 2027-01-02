@@ -110,6 +110,23 @@ function normalizeCompletedThreadCount(input: DesktopTaskbarStatusInput): number
   return Math.max(1, normalizeUnreadThreadCount(input));
 }
 
+/** A scheduled check can restore an old badge or report a finding after the session stops. */
+export function shouldAlertOnCompletion(
+  previous: DesktopTaskbarStatusInput,
+  input: DesktopTaskbarStatusInput,
+): boolean {
+  return input.status === "completed" && (input.notifyCompletion ?? previous.status === "working");
+}
+
+/** A scheduled check can leave an existing flash or bounce alone until the reply is read. */
+export function shouldKeepCompletionAlert(input: DesktopTaskbarStatusInput): boolean {
+  return (
+    input.status === "working" &&
+    input.checkingOnly === true &&
+    normalizeUnreadThreadCount(input) > 0
+  );
+}
+
 function resolveStatusDescription(input: DesktopTaskbarStatusInput): string {
   const description = input.description?.trim();
   if (description) {
@@ -709,10 +726,10 @@ const make = Effect.gen(function* () {
         : input.status === "completed"
           ? normalizeCompletedThreadCount(input)
           : 0;
-    // Exclude changing description text from the taskbar COM diff key: the
-    // overlay icon and progress state only depend on status + count, so
-    // skipping redundant COM calls to explorer.exe avoids unnecessary UI stalls.
-    const taskbarKey = `${input.status}\0${count}`;
+    // A read on another device or a handover to ordinary work can end a flash
+    // without changing the running count. Ignore title changes to spare Explorer.
+    const keepAlert = shouldKeepCompletionAlert(input);
+    const taskbarKey = `${input.status}\0${count}\0${keepAlert}`;
     const shouldFlash = input.status === "completed" && workJustFinished && !window.isFocused();
     if (!shouldFlash && windowsAppliedTaskbarKey.get(window) === taskbarKey) {
       return;
@@ -726,7 +743,7 @@ const make = Effect.gen(function* () {
             ? yield* getTaskbarOverlayIcon({ kind: "running", count })
             : Option.none<Electron.NativeImage>();
         yield* Effect.sync(() => {
-          window.flashFrame(false);
+          if (!keepAlert) window.flashFrame(false);
           window.setOverlayIcon(
             Option.getOrNull(overlay),
             Option.isSome(overlay) ? description : "",
@@ -784,7 +801,7 @@ const make = Effect.gen(function* () {
     // count: it holds while other work runs and drops as each one is opened.
     switch (input.status) {
       case "working": {
-        yield* cancelMacDockBounce;
+        if (!shouldKeepCompletionAlert(input)) yield* cancelMacDockBounce;
         const unreadCount = normalizeUnreadThreadCount(input);
         yield* electronApp.setDockBadge(unreadCount > 0 ? formatThreadCount(unreadCount) : "");
         return;
@@ -834,9 +851,7 @@ const make = Effect.gen(function* () {
     configure,
     setBackgroundTray,
     setStatus: Effect.fn("desktop.status.setStatus")(function* (input) {
-      // Completed also stands for unread work at rest; only the step out of
-      // working is the moment worth a bounce or a flash.
-      const workJustFinished = currentStatus.status === "working" && input.status === "completed";
+      const workJustFinished = shouldAlertOnCompletion(currentStatus, input);
       currentStatus = input;
       yield* Ref.set(state.localRunningThreadCount, normalizeLocalRunningThreadCount(input));
       yield* Ref.set(state.localBusyTerminalCount, normalizeLocalBusyTerminalCount(input));

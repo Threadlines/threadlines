@@ -20,6 +20,7 @@ import {
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
 import { goalEndedByLimit } from "@threadlines/shared/threadGoal";
+import { attentionCompletionAt } from "@threadlines/shared/threadFiling";
 import {
   isVerificationLive,
   undecidedTestsRun,
@@ -70,12 +71,22 @@ export interface ScheduleRequestsSeen {
   readonly waiting: ReadonlySet<string>;
 }
 
-/** The latest turn ended with its goal stopped at a limit, so the work isn't done. A later turn just finishes. */
-const turnStoppedGoal = ({ goal, latestTurn }: OrchestrationThread): boolean =>
-  goal != null &&
-  latestTurn != null &&
-  goalEndedByLimit(goal) &&
-  Date.parse(goal.updatedAt) >= Date.parse(latestTurn.startedAt ?? latestTurn.requestedAt);
+/** A scheduled check leaves the previous turn's alert on its original clock. */
+export const alertTurnId = (thread: OrchestrationThread) =>
+  thread.scheduledAttention ? thread.scheduledAttention.previousTurnId : thread.latestTurn?.turnId;
+
+/** A turn whose goal stopped at a limit gets a distinct alert. */
+function turnStoppedGoal({ goal, latestTurn, scheduledAttention }: OrchestrationThread): boolean {
+  const start = scheduledAttention
+    ? scheduledAttention.previousStartedAt
+    : (latestTurn?.startedAt ?? latestTurn?.requestedAt);
+  return (
+    goal != null &&
+    start != null &&
+    goalEndedByLimit(goal) &&
+    Date.parse(goal.updatedAt) >= Date.parse(start)
+  );
+}
 
 /** A finished turn whose thread still has work going is looked at again after this. */
 export const LIVE_WORK_RECHECK_MS = 10_000;
@@ -134,11 +145,11 @@ function actionablePlanOf(thread: OrchestrationThread, turnId: string) {
   );
 }
 
-/** Whether `turn` was still going at `at`, or still is. */
-function endsAfter(turn: OrchestrationThread["latestTurn"], at: string): boolean {
-  if (turn === null) return false;
-  if (turn.state === "running") return true;
-  return turn.completedAt !== null && Date.parse(turn.completedAt) >= Date.parse(at);
+/** Whether the turn that can alert for a side answer outlasted it. */
+function endsAfter(thread: OrchestrationThread, at: string): boolean {
+  if (!thread.scheduledAttention && thread.latestTurn?.state === "running") return true;
+  const completedAt = attentionCompletionAt(thread);
+  return completedAt != null && Date.parse(completedAt) >= Date.parse(at);
 }
 
 export const makeAlertChecks = Effect.gen(function* () {
@@ -235,7 +246,7 @@ export const makeAlertChecks = Effect.gen(function* () {
         case "plan": {
           // A plan alert that waits for a retry still needs its plan open, on the latest turn.
           const plan =
-            thread.latestTurn?.turnId === alert.subjectId
+            alertTurnId(thread) === alert.subjectId
               ? actionablePlanOf(thread, alert.subjectId)
               : undefined;
           return plan !== undefined ? send("needs_you", "plan", plan.id) : DROP;
@@ -248,11 +259,9 @@ export const makeAlertChecks = Effect.gen(function* () {
         case "goal-stopped": {
           if (alert.alertId.startsWith("turn:")) {
             // A newer turn took over: that one alerts for itself.
-            if (thread.latestTurn?.turnId !== alert.subjectId) return DROP;
-            const verificationRun = verificationRunForTurn(
-              thread.verification,
-              thread.latestTurn.turnId,
-            );
+            const turnId = alertTurnId(thread);
+            if (turnId !== alert.subjectId) return DROP;
+            const verificationRun = verificationRunForTurn(thread.verification, turnId);
             if (
               verificationRun?.status === "failed" &&
               verificationRun.willRetry !== true &&
@@ -263,7 +272,7 @@ export const makeAlertChecks = Effect.gen(function* () {
             }
             const plan = actionablePlanOf(thread, alert.subjectId);
             if (plan !== undefined) return send("needs_you", "plan", plan.id);
-          } else if (endsAfter(thread.latestTurn, alert.occurredAt)) {
+          } else if (endsAfter(thread, alert.occurredAt)) {
             // A side answer the thread's turn outlasted: that turn alerts for both.
             return DROP;
           }
@@ -278,7 +287,7 @@ export const makeAlertChecks = Effect.gen(function* () {
           }
           // More work going (a queued message, a side answer, awaited tasks, a
           // request): not finished yet. Looked at again until it expires.
-          if (childHasLiveWork(thread)) {
+          if (childHasLiveWork(thread, { ignoreScheduledFollowUps: true })) {
             return { type: "defer", untilMs: now + LIVE_WORK_RECHECK_MS } satisfies AlertVerdict;
           }
           // A side answer is its own news, whatever the turn before it did.
@@ -299,7 +308,7 @@ export const makeAlertChecks = Effect.gen(function* () {
     projections.getThreadDetailById(threadId).pipe(
       Effect.map((found) => {
         if (Option.isNone(found)) return false;
-        const turnId = found.value.latestTurn?.turnId;
+        const turnId = alertTurnId(found.value);
         return turnId != null && actionablePlanOf(found.value, turnId) !== undefined;
       }),
       Effect.orElseSucceed(() => false),

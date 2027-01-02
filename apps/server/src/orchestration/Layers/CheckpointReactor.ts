@@ -40,6 +40,7 @@ import {
   type SnapshotWaitError,
   SnapshotWaitLimits,
 } from "../snapshotWait.ts";
+import { ScheduledRunTurnEnds } from "../Services/ScheduledRunTurnEnds.ts";
 import { readLastAssistantMessageId, readThreadState } from "../threadState.ts";
 import { makeKeyedDrainableWorker } from "@threadlines/shared/DrainableWorker";
 import { normalizeWorkspacePath } from "@threadlines/shared/path";
@@ -201,6 +202,7 @@ function selectiveRevertSummary(outcome: SelectiveRevertOutcome): string {
 const make = Effect.gen(function* () {
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+  const scheduled = yield* ScheduledRunTurnEnds;
   const projectionTurns = yield* ProjectionTurnRepository;
   const providerService = yield* ProviderService;
   const checkpointStore = yield* CheckpointStore;
@@ -655,6 +657,7 @@ const make = Effect.gen(function* () {
       readonly turnId: TurnId;
       readonly thread: {
         readonly checkpoints: ReadonlyArray<OrchestrationCheckpointSummary>;
+        readonly scheduledAttention?: { readonly turnId: TurnId | null } | undefined;
         readonly diffStatBaselineTurnCount: number;
       };
       readonly cwd: string;
@@ -750,6 +753,7 @@ const make = Effect.gen(function* () {
         turnWindowStartIso: input.turnWindowStartIso,
         turnWindowEndIso: input.asOf,
       });
+      let confirmedEmptyDiff = false;
       const files = yield* checkpointStore
         .diffCheckpoints({
           cwd: input.cwd,
@@ -759,9 +763,11 @@ const make = Effect.gen(function* () {
           ignoreWhitespace: false,
         })
         .pipe(
-          Effect.map((diff) =>
-            parseTurnDiffFilesFromUnifiedDiff(diff).map(checkpointFileFromParsedDiff),
-          ),
+          Effect.map((diff) => {
+            // Never infer this from a filtered or fallback summary.
+            confirmedEmptyDiff = diff.trim() === "" && !input.providerSummaryFiles?.length;
+            return parseTurnDiffFilesFromUnifiedDiff(diff).map(checkpointFileFromParsedDiff);
+          }),
           Effect.flatMap((diffFiles) =>
             withoutHeadMovementFiles({
               threadId: input.threadId,
@@ -812,6 +818,7 @@ const make = Effect.gen(function* () {
             }).pipe(Effect.as(cloneCheckpointFiles(input.providerSummaryFiles) ?? []));
           }),
           Effect.catch((error) => {
+            confirmedEmptyDiff = false;
             const fallbackFiles = cloneCheckpointFiles(input.providerSummaryFiles);
             if (fallbackFiles !== undefined) {
               return Effect.logWarning("failed to derive checkpoint file summary", {
@@ -857,10 +864,20 @@ const make = Effect.gen(function* () {
           })
         : undefined;
 
+      if (
+        input.turnEnd === "completed" &&
+        confirmedEmptyDiff &&
+        input.thread.scheduledAttention?.turnId === input.turnId
+      ) {
+        yield* scheduled.beforeCaptureEnd(input.threadId, input.turnId);
+      }
       const status = input.turnEnd === "error" ? "error" : "ready";
       yield* orchestrationEngine.dispatch({
         type: "thread.turn.diff.complete",
         commandId: serverCommandId("checkpoint-turn-diff-complete"),
+        ...(confirmedEmptyDiff && input.thread.scheduledAttention?.turnId === input.turnId
+          ? { confirmedEmptyDiff: true as const }
+          : {}),
         threadId: input.threadId,
         turnId: input.turnId,
         completedAt: input.createdAt,
@@ -951,6 +968,7 @@ const make = Effect.gen(function* () {
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.turn.complete",
+      checkpointFallback: true,
       commandId: serverCommandId("turn-complete-without-checkpoint"),
       threadId: input.threadId,
       turnId: input.turnId,
@@ -1900,9 +1918,6 @@ const make = Effect.gen(function* () {
           (event.participantId ?? null) === room.holderId ? "main" : "rejected",
         )) !== "main"
       ) {
-        if (event.type === "turn.completed") {
-          yield* checkpointHandover.finalCaptureFinished(event.threadId, event.turnId);
-        }
         return;
       }
     }
@@ -1940,12 +1955,6 @@ const make = Effect.gen(function* () {
             ),
           ),
         ),
-        // Captured, skipped or failed: the turn's final capture is over.
-        Effect.ensuring(
-          event.turnId
-            ? checkpointHandover.finalCaptureFinished(event.threadId, event.turnId)
-            : Effect.void,
-        ),
       );
       return;
     }
@@ -1966,8 +1975,15 @@ const make = Effect.gen(function* () {
     switch (input.source) {
       case "domain":
         return processDomainEvent(input.event);
-      case "runtime":
-        return processRuntimeEvent(input.event);
+      case "runtime": {
+        const { event } = input;
+        const work = processRuntimeEvent(event);
+        if (event.type !== "turn.completed" || !event.turnId) return work;
+        // Capture is due before admission and Git refresh, even if either fails.
+        return work.pipe(
+          Effect.ensuring(checkpointHandover.finalCaptureFinished(event.threadId, event.turnId)),
+        );
+      }
       case "restart": {
         const { threadId, turnId } = input.turn;
         return captureCheckpointOfCutTurn(input.turn).pipe(

@@ -1014,6 +1014,68 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
+  it.each(["reply", "failed start"] as const)(
+    "records the earlier %s as read while a scheduled check is still running",
+    async (previous) => {
+      const turnId = "turn-running-check" as TurnId;
+      const messageId = MessageId.make("msg-running-check");
+      const previousCompletedAt = previous === "reply" ? isoAt(-60) : null;
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: messageId,
+        targetText: "check again",
+        sessionStatus: "running",
+        sessionActiveTurnId: turnId,
+      });
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: {
+          ...snapshot,
+          threads: snapshot.threads.map((thread) => ({
+            ...thread,
+            lastSeenAt: isoAt(-120),
+            latestTurn: {
+              turnId,
+              state: "running",
+              requestedAt: NOW_ISO,
+              startedAt: NOW_ISO,
+              completedAt: null,
+              assistantMessageId: null,
+            },
+            scheduledAttention: {
+              messageId,
+              turnId,
+              previousTurnId: "turn-earlier" as TurnId,
+              previousStartedAt: isoAt(-90),
+              previousUserMessageAt: isoAt(-90),
+              previousCompletedAt,
+              previousActivityAt: isoAt(-60),
+              previousFailedAt: previous === "failed start" ? isoAt(-60) : null,
+              quiet: false,
+            },
+          })),
+        },
+      });
+
+      try {
+        await vi.waitFor(
+          () => {
+            expect(wsRequests).toContainEqual(
+              expect.objectContaining({
+                _tag: ORCHESTRATION_WS_METHODS.dispatchCommand,
+                type: "thread.seen.set",
+                threadId: THREAD_ID,
+                at: isoAt(-60),
+              }),
+            );
+          },
+          { timeout: 8_000, interval: 16 },
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
   it("does not keep sending a visit the server will not take", async () => {
     // A computer that went to sleep fails every command at once. The failed
     // visit used to un-mark the thread, which sent the visit again: about 85

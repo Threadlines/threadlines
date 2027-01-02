@@ -5,6 +5,7 @@ import {
   type ComputerLinkPendingRequest,
   EnvironmentId,
   EventId,
+  MessageId,
   OutsideAgentConnectionId,
   ProjectId,
   ProviderDriverKind,
@@ -29,6 +30,7 @@ vi.mock("../ProjectFavicon", () => ({ ProjectFavicon: () => null }));
 
 import { render } from "vitest-browser-react";
 
+import { useGeneralChatGroups } from "../chats/useGeneralChats";
 import type { ThreadPullRequest } from "../pull-requests/pullRequests.logic";
 import type { SidebarThreadSummary } from "../../types";
 import {
@@ -173,6 +175,66 @@ const REMOTE_FILING = {
 };
 
 describe("inbox relative times", () => {
+  // A scheduled message arrives just after local midnight, a week after the user wrote.
+  const now = new Date(2026, 8, 10, 0, 5);
+  const messageAt = new Date(2026, 8, 10, 0, 1).toISOString();
+  const wroteAt = new Date(2026, 8, 2, 12).toISOString();
+  const finishedAt = new Date(2026, 8, 9, 23, 55).toISOString();
+  const attention = {
+    messageId: MessageId.make("scheduled-message"),
+    turnId: TurnId.make("scheduled-turn"),
+    previousTurnId: TurnId.make("prior-turn"),
+    previousUserMessageAt: wroteAt,
+    previousStartedAt: wroteAt,
+    previousCompletedAt: finishedAt,
+    previousActivityAt: finishedAt,
+    previousFailedAt: null,
+    quiet: true,
+  };
+  const ordinary = { ...THREAD, lastSeenAt: finishedAt, latestUserMessageAt: messageAt };
+  const checked = { ...ordinary, scheduledAttention: attention };
+
+  it("keeps a chat checked after midnight in Earlier while a new message goes in Today", async () => {
+    const threads = [checked, { ...ordinary, id: ThreadId.make("new-chat"), title: "New chat" }];
+    function ChatGroups() {
+      return useGeneralChatGroups(threads).map(({ id, chats }) => (
+        <section key={id} data-testid={id}>
+          {chats.map((chat) => chat.title)}
+        </section>
+      ));
+    }
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now);
+      render(<ChatGroups />);
+
+      await expect.element(page.getByTestId("earlier")).toHaveTextContent(THREAD.title);
+      await expect.element(page.getByTestId("today")).toMatchTextContent(/^New chat$/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { scenario: "a quiet check", thread: checked, age: "7d" },
+    {
+      scenario: "a quiet check with no prior user message",
+      thread: { ...checked, scheduledAttention: { ...attention, previousUserMessageAt: null } },
+      age: "10m",
+    },
+    { scenario: "an ordinary message", thread: ordinary, age: "4m" },
+  ])("shows the right inbox age after $scenario", async ({ thread, age }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now);
+      renderRow(null, [], thread);
+
+      await expect.element(page.getByTestId(`thread-meta-${THREAD_ID}`)).toHaveTextContent(age);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps an unchanged row's age current as minutes and hours pass", async () => {
     // The row's age runs on the shared clock (useSharedTimeTick.ts), a timeout a tick.
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });

@@ -1,3 +1,4 @@
+import { attentionAfterSession, attentionAfterEnd } from "@threadlines/shared/scheduledAttention";
 import { replaceAgentCheckBacks } from "@threadlines/shared/checkBacks";
 import {
   applyLinkedPullRequestSwitches,
@@ -23,6 +24,7 @@ import { applySettingsChangeEvent } from "@threadlines/shared/settingsChangeStat
 import { applyPeerMessageEvent } from "@threadlines/shared/peerMessageState";
 import {
   applyVerificationEvent,
+  attentionAfterVerification,
   pruneVerificationRunsForRevert,
 } from "@threadlines/shared/threadVerification";
 import { applySecretRequestEvent } from "@threadlines/shared/secretRequestState";
@@ -1051,7 +1053,12 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           if (Option.isSome(row)) {
             const verification = applyVerificationEvent(row.value.verification, event);
             if (verification !== row.value.verification) {
-              yield* projectionThreadRepository.upsert({ ...row.value, verification });
+              yield* projectionThreadRepository.upsert({
+                ...row.value,
+                verification,
+                scheduledAttention:
+                  attentionAfterVerification(row.value.scheduledAttention, verification) ?? null,
+              });
             }
           }
           return;
@@ -1556,6 +1563,13 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           yield* projectionThreadRepository.upsert({
             ...existingRow.value,
             ...(madeOwn ? { stopsWithParent: null } : {}),
+            ...(event.type === "thread.follow-up-submitted" ||
+            event.type === "thread.follow-up-accepted"
+              ? { scheduledAttention: null }
+              : {}),
+            ...(event.type === "thread.message-sent" && event.payload.role === "user"
+              ? { scheduledAttention: event.payload.scheduledAttention ?? null }
+              : {}),
             updatedAt: event.occurredAt,
             // An outside answer marks the agent that asked (see the projector).
             ...(event.type === "thread.user-input-response-requested" &&
@@ -1606,6 +1620,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           yield* projectionThreadRepository.upsert({
             ...existingRow.value,
             latestTurnId: nextLatestTurnId,
+            scheduledAttention:
+              attentionAfterSession(existingRow.value.scheduledAttention, event.payload) ?? null,
             // See the in-memory projector: a provider-started turn's report,
             // and the turn claiming its message's report.
             ...(event.payload.owedReport !== undefined ||
@@ -1654,6 +1670,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           yield* projectionThreadRepository.upsert({
             ...existingRow.value,
             latestTurnId: event.payload.turnId,
+            scheduledAttention:
+              attentionAfterEnd(existingRow.value.scheduledAttention, event.payload) ?? null,
             updatedAt: event.occurredAt,
           });
           yield* refreshThreadShellSummary(event.payload.threadId);
@@ -1672,6 +1690,13 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             existingRow.value.latestTurnId !== event.payload.turnId
           ) {
             return;
+          }
+          if (existingRow.value.scheduledAttention) {
+            yield* projectionThreadRepository.upsert({
+              ...existingRow.value,
+              scheduledAttention:
+                attentionAfterEnd(existingRow.value.scheduledAttention, event.payload) ?? null,
+            });
           }
           yield* refreshThreadShellSummary(event.payload.threadId);
           return;
@@ -1755,6 +1780,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           yield* projectionThreadRepository.upsert({
             ...existingRow.value,
             latestTurnId,
+            scheduledAttention:
+              latestTurnId && latestTurnId === existingRow.value.scheduledAttention?.turnId
+                ? existingRow.value.scheduledAttention
+                : null,
             ...(verification !== undefined ? { verification } : {}),
             ...(owesSeed ? { historySeedOwed: 1, historySeedMessageId: null } : {}),
             updatedAt: event.occurredAt,

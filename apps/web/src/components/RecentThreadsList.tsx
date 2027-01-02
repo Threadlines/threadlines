@@ -6,7 +6,11 @@ import { type ReactNode, useCallback, useId, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
-import { getThreadInFlightStatus, selectActiveAndRecentThreads } from "../lib/threadSort";
+import {
+  getThreadInFlightStatus,
+  selectActiveAndRecentThreads,
+  threadRowActivityAt,
+} from "../lib/threadSort";
 import { cn } from "../lib/utils";
 import {
   selectProjectsAcrossEnvironments,
@@ -234,9 +238,7 @@ export function RecentThreadsList({
               ) : null}
               <ThreadEnvironmentBadge thread={thread} />
               <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                <RelativeTimeLabel
-                  at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
-                />
+                <RelativeTimeLabel at={threadRowActivityAt(thread)} />
               </span>
             </button>
           );

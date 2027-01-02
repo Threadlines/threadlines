@@ -1452,15 +1452,43 @@ const make = Effect.gen(function* () {
     readonly thread: {
       readonly id: ThreadId;
       readonly session?: { readonly activeTurnId?: TurnId | null } | null;
+      readonly scheduledAttention?: { readonly turnId: TurnId | null } | null | undefined;
     };
     readonly turnId: TurnId;
     readonly files: ReadonlyArray<OrchestrationCheckpointFile>;
     readonly now: string;
   }) {
+    const recordChanges = (checkpointTurnCount: number) => {
+      const activity = checkpointFileChangeActivity({
+        threadId: input.thread.id,
+        turnId: input.turnId,
+        checkpointTurnCount,
+        files: input.files,
+        createdAt: input.now,
+      });
+      if (!activity) return Effect.void;
+      return orchestrationEngine
+        .dispatch({
+          type: "thread.activity.append",
+          commandId: providerCommandId(input.event, "thread-turn-diff-file-change-activity"),
+          threadId: input.thread.id,
+          activity,
+          createdAt: activity.createdAt,
+        })
+        .pipe(Effect.asVoid);
+    };
     const checkpointContext = yield* projectionSnapshotQuery
       .getThreadCheckpointContext(input.thread.id)
       .pipe(Effect.map(Option.getOrUndefined));
     if (!checkpointContext || !checkoutEndsTurnsWithCheckpoints(checkpointContext)) {
+      // A provider can report a diff without a file tool. Keep that evidence
+      // for this check even when there will be no Git checkpoint to inspect.
+      if (
+        input.event.type === "turn.diff.updated" &&
+        input.thread.scheduledAttention?.turnId === input.turnId
+      ) {
+        yield* recordChanges(0);
+      }
       return;
     }
 
@@ -1509,22 +1537,7 @@ const make = Effect.gen(function* () {
       completesTurn: false,
       createdAt: input.now,
     });
-    const activity = checkpointFileChangeActivity({
-      threadId: input.thread.id,
-      turnId: input.turnId,
-      checkpointTurnCount,
-      files: input.files,
-      createdAt: input.now,
-    });
-    if (activity) {
-      yield* orchestrationEngine.dispatch({
-        type: "thread.activity.append",
-        commandId: providerCommandId(input.event, "thread-turn-diff-file-change-activity"),
-        threadId: input.thread.id,
-        activity,
-        createdAt: activity.createdAt,
-      });
-    }
+    yield* recordChanges(checkpointTurnCount);
   });
 
   const rememberAssistantMessageId = (threadId: ThreadId, turnId: TurnId, messageId: MessageId) => {
@@ -5685,22 +5698,6 @@ const make = Effect.gen(function* () {
             createdAt: now,
             preloadedDetail: detailedThread,
           });
-          // And a scheduled task's run that this turn's message started.
-          if (Option.isSome(scheduledRunTurnEnds)) {
-            const endedTurn = yield* projectionTurnRepository
-              .getByTurnId({ threadId: thread.id, turnId })
-              .pipe(
-                Effect.map(Option.getOrUndefined),
-                Effect.orElseSucceed(() => undefined),
-              );
-            yield* scheduledRunTurnEnds.value.onTurnEnd({
-              threadId: thread.id,
-              turnId,
-              outcome: turnOutcome,
-              error: turnError,
-              pendingMessageId: endedTurn?.pendingMessageId ?? null,
-            });
-          }
           // A moved thread's carried session proves itself by its first turn,
           // and so does each room agent's
           // own (Part 3f, (i)).
@@ -5737,6 +5734,22 @@ const make = Effect.gen(function* () {
           });
           if (shouldCleanUpTurn) {
             yield* sealSubagentResultState(thread.id, `${thread.id}:${turnId}:`);
+          }
+          // And a scheduled task's run that this turn's message started.
+          if (Option.isSome(scheduledRunTurnEnds)) {
+            const endedTurn = yield* projectionTurnRepository
+              .getByTurnId({ threadId: thread.id, turnId })
+              .pipe(
+                Effect.map(Option.getOrUndefined),
+                Effect.orElseSucceed(() => undefined),
+              );
+            yield* scheduledRunTurnEnds.value.onTurnEnd({
+              threadId: thread.id,
+              turnId,
+              outcome: turnOutcome,
+              error: turnError,
+              pendingMessageId: endedTurn?.pendingMessageId ?? null,
+            });
           }
           if (endState !== null && (endsWithoutCheckpoint || stopped)) {
             yield* orchestrationEngine.dispatch({

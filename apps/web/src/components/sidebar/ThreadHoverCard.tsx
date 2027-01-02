@@ -47,6 +47,7 @@ import { LEAD_MENU_SUBLABEL, projectLeadRef } from "../../leadChat";
 import { useThreadTitle } from "../../hooks/useThreadTitle";
 import { lendingThreadId } from "../../worktreeOrigin";
 import { useGitStatus } from "../../lib/gitStatusState";
+import { threadRowActivityAt } from "../../lib/threadSort";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { createThreadSelectorByRef } from "../../storeSelectors";
 import { formatRelativeTimeLabel } from "../../timestampFormat";
@@ -308,7 +309,7 @@ function ThreadHoverCardContent({ thread, status, lineage }: ThreadHoverCardPayl
       : null;
   // The run's task, which the row's top line marks with a glyph alone.
   const scheduledRunLabel = useScheduledRunLabel(thread.environmentId, thread.scheduledRun);
-  const activityAt = thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt;
+  const activityAt = threadRowActivityAt(thread);
   // A worktree is the more specific fact when present: it implies the branch
   // and tells you the checkout is isolated.
   const worktreeName = thread.worktreePath ? thread.worktreePath.split("/").pop() : null;

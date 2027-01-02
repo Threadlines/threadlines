@@ -41,7 +41,7 @@ import { useScheduledRunLabel } from "../../lib/scheduledTasksState";
 import { ScheduledRunIcon } from "../scheduled/ScheduledRunIcon";
 import { outsideOriginDescription } from "../../environments/outsideAgents/outsideAgents.logic";
 import { OutsideOriginMark } from "../outsideAgents/AssistantMark";
-import { isThreadSessionStarting } from "../../lib/threadSort";
+import { isThreadSessionStarting, threadRowActivityAt } from "../../lib/threadSort";
 import { isSidebarThreadRunning, selectProjectByRef, useStore } from "../../store";
 import { useWatchPullRequestsWhileShown } from "../../lib/pullRequestWatch";
 import {
@@ -886,12 +886,7 @@ export function ThreadStatusText({
           hasPendingInput={status?.hasPendingInput}
         />
       ) : (
-        (resting ?? (
-          <RelativeTimeLabel
-            at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
-            compact
-          />
-        ))
+        (resting ?? <RelativeTimeLabel at={threadRowActivityAt(thread)} compact />)
       )}
     </span>
   );
@@ -1645,10 +1640,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                 />
               </>
             ) : (
-              <RelativeTimeLabel
-                at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
-                compact
-              />
+              <RelativeTimeLabel at={threadRowActivityAt(thread)} compact />
             )}
           </span>
           {wrapUpAction}
@@ -1816,10 +1808,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
               ) : isLive ? (
                 liveWord
               ) : (
-                <RelativeTimeLabel
-                  at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}
-                  compact
-                />
+                <RelativeTimeLabel at={threadRowActivityAt(thread)} compact />
               )}
             </span>
           )}

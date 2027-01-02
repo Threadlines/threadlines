@@ -64,13 +64,16 @@ import {
 import {
   ChildRequestId,
   EnvironmentId,
+  MessageId,
   OrchestrationLatestTurn,
   ProjectId,
   ProviderInstanceId,
   type RemoteThreadFiling,
   ThreadId,
   TurnId,
+  VerificationRunId,
 } from "@threadlines/contracts";
+import { attentionAfterVerification } from "@threadlines/shared/threadVerification";
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import {
   DEFAULT_INTERACTION_MODE,
@@ -2711,6 +2714,155 @@ describe("unread finished work", () => {
       ...overrides,
     };
   }
+
+  const earlierAt = "2026-07-27T11:30:00.000Z";
+  const readAt = "2026-07-28T11:15:00.000Z";
+  const filedAt = "2026-07-28T10:45:00.000Z";
+  const scheduledAttention = {
+    messageId: MessageId.make("message-check"),
+    turnId: finishedTurn.turnId,
+    previousTurnId: TurnId.make("turn-earlier"),
+    previousStartedAt: earlierAt,
+    previousUserMessageAt: earlierAt,
+    previousCompletedAt: earlierAt,
+    previousActivityAt: earlierAt,
+    previousFailedAt: null,
+    quiet: true,
+  };
+
+  it("keeps only the earlier unread work in the inbox and taskbar after a quiet check", () => {
+    const threads = [
+      summary("unread", { scheduledAttention }),
+      summary("read-during-check", { scheduledAttention, lastSeenAt: readAt }),
+      summary("no-earlier-reply", {
+        scheduledAttention: {
+          ...scheduledAttention,
+          previousCompletedAt: null,
+          previousTurnId: null,
+        },
+      }),
+      summary("working", {
+        scheduledAttention: { ...scheduledAttention, quiet: false },
+        latestTurn: { ...finishedTurn, state: "running", completedAt: null },
+        session: { status: "running", orchestrationStatus: "running" } as never,
+      }),
+    ];
+
+    const filed = fileInboxThreads({
+      threads,
+      seenSources: { seenThreadOverlays: {}, threadSeedVisitedAtById: {} },
+      doneOverlays: {},
+      now: NOW,
+      wrapUpChildThreadsOnFinish: true,
+      wrapUpIdleThreads: true,
+      pullRequestSettledAt: () => null,
+    });
+
+    expect(filed.map((entry) => entry.status?.label)).toEqual([
+      "Completed",
+      undefined,
+      undefined,
+      "Working",
+    ]);
+    expect(filed.filter(isUnreadFinishedWork).map((entry) => entry.thread.title)).toEqual([
+      "unread",
+      "working",
+    ]);
+  });
+
+  it("keeps a failure visible when a quiet check replaces its session", () => {
+    const thread = summary("failed", {
+      scheduledAttention: { ...scheduledAttention, previousFailedAt: earlierAt },
+    });
+
+    expect(resolveThreadStatusPill({ thread })?.label).toBe("Failed");
+  });
+
+  it("reopens a read, wrapped thread for a new failed check and leaves a retained failure wrapped", () => {
+    const old = { ...scheduledAttention, retainedFailedCheckId: "old" };
+    const wrapped = {
+      lastSeenAt: readAt,
+      doneOverride: { state: "done", at: filedAt },
+      verificationStatus: "failed",
+    } as const;
+    const failure = {
+      runId: VerificationRunId.make("new"),
+      turnId: finishedTurn.turnId,
+      rootTurnId: finishedTurn.turnId,
+      scriptId: "verify",
+      scriptName: "Test",
+      command: "pnpm test",
+      trigger: "auto",
+      status: "failed",
+      attempt: 0,
+      maxRetries: 0,
+      startedAt: finishedTurn.completedAt,
+      finishedAt: "2026-07-28T11:40:00.000Z",
+    } as const;
+    const current = attentionAfterVerification(old, { paused: false, runs: [failure] });
+    const earlier = attentionAfterVerification(
+      { ...old, previousFailedAt: earlierAt },
+      { paused: false, runs: [{ ...failure, turnId: old.previousTurnId }] },
+    );
+    const threads = [
+      summary("old", { ...wrapped, scheduledAttention: old }),
+      summary("new", { ...wrapped, scheduledAttention: current }),
+      summary("late", {
+        ...wrapped,
+        scheduledAttention: earlier,
+        lastSeenAt: "2026-07-28T11:35:00.000Z",
+      }),
+    ];
+
+    const filed = fileInboxThreads({
+      threads,
+      seenSources: { seenThreadOverlays: {}, threadSeedVisitedAtById: {} },
+      doneOverlays: {},
+      now: NOW,
+      wrapUpChildThreadsOnFinish: true,
+      wrapUpIdleThreads: true,
+      pullRequestSettledAt: () => null,
+    });
+
+    expect(filed.map((entry) => [entry.status?.label, entry.isDone])).toEqual([
+      ["Checks Failed", true],
+      ["Checks Failed", false],
+      ["Checks Failed", false],
+    ]);
+    expect(filed.filter(isUnreadFinishedWork).map((entry) => entry.thread.title)).toEqual([
+      "new",
+      "late",
+    ]);
+  });
+
+  it("keeps recent threads ordered by the message before a quiet check", () => {
+    const checked = summary("checked", {
+      scheduledAttention,
+      latestUserMessageAt: finishedTurn.requestedAt,
+    });
+    const newer = summary("newer", { latestUserMessageAt: filedAt });
+
+    expect(sortInboxThreads([checked, newer])).toEqual([newer, checked]);
+  });
+
+  it.each([
+    ["manual wrap-up", { state: "done" as const, at: filedAt }, null],
+    ["pull request", null, filedAt],
+  ] as const)("keeps a thread filed by %s after a quiet check", (_, override, settledAt) => {
+    const thread = summary("wrapped", {
+      scheduledAttention,
+      latestUserMessageAt: finishedTurn.requestedAt,
+    });
+
+    const done = isThreadDone(thread, override, {
+      now: NOW,
+      lastVisitedAt: readAt,
+      autoDoneAfterDays: null,
+      pullRequestSettledAt: settledAt,
+    });
+
+    expect(done).toBe(true);
+  });
 
   it("updates destination counts across streaming, visits, approvals, links and project changes", () => {
     const chat = summary("chat");

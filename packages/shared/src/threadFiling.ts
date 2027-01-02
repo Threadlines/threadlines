@@ -12,7 +12,9 @@ import type { OrchestrationThreadShell, RemoteThreadFiling } from "@threadlines/
 
 import { isHandedBackCompletion } from "./childThreads.ts";
 
-interface ActivityInput {
+type AttentionInput = Pick<OrchestrationThreadShell, "scheduledAttention">;
+
+interface ActivityInput extends AttentionInput {
   readonly latestUserMessageAt?: string | null | undefined;
   readonly latestTurn: {
     readonly requestedAt: string;
@@ -25,6 +27,7 @@ interface ActivityInput {
 
 /** When a thread's work last moved: its newest message or turn, else when it last changed. */
 export function threadLastActivityAt(thread: ActivityInput): string {
+  if (thread.scheduledAttention) return thread.scheduledAttention.previousActivityAt;
   let latest: string | null = null;
   let latestMs = Number.NEGATIVE_INFINITY;
   for (const candidate of [
@@ -43,32 +46,51 @@ export function threadLastActivityAt(thread: ActivityInput): string {
   return latest ?? thread.updatedAt ?? thread.createdAt;
 }
 
-/** Its newest turn finished after the user last saw it (or they never did). */
-export function hasUnseenCompletion(
-  thread: { readonly latestTurn: { readonly completedAt: string | null } | null },
-  seenAt: string | null | undefined,
-): boolean {
-  if (!thread.latestTurn?.completedAt) return false;
-  const completedAt = Date.parse(thread.latestTurn.completedAt);
-  if (Number.isNaN(completedAt)) return false;
+interface CompletionInput extends AttentionInput {
+  readonly latestTurn: { readonly completedAt: string | null } | null;
+}
+
+interface FailureInput extends AttentionInput {
+  readonly session: { readonly status: string; readonly updatedAt: string } | null | undefined;
+}
+
+/** A scheduled check keeps the earlier result, including the absence of one. */
+export function attentionCompletionAt(thread: CompletionInput): string | null {
+  return thread.scheduledAttention
+    ? thread.scheduledAttention.previousCompletedAt
+    : (thread.latestTurn?.completedAt ?? null);
+}
+
+/** A fresh error always takes precedence over a failure retained across a check. */
+export function attentionFailureAt(thread: FailureInput): string | null {
+  return thread.session?.status === "error"
+    ? thread.session.updatedAt
+    : (thread.scheduledAttention?.previousFailedAt ?? null);
+}
+
+function unseen(at: string | null, seenAt: string | null | undefined): boolean {
+  if (!at) return false;
+  const stamp = Date.parse(at);
+  if (Number.isNaN(stamp)) return false;
   if (!seenAt) return true;
   const seenMs = Date.parse(seenAt);
-  return Number.isNaN(seenMs) || completedAt > seenMs;
+  return Number.isNaN(seenMs) || stamp > seenMs;
+}
+
+/** Compare the result with the current visit so a read during a check still counts. */
+export function hasUnseenCompletion(
+  thread: CompletionInput,
+  seenAt: string | null | undefined,
+): boolean {
+  return unseen(attentionCompletionAt(thread), seenAt);
 }
 
 /** Its session failed after the user last saw it (or they never did). */
 export function hasUnseenSessionFailure(
-  thread: {
-    readonly session: { readonly status: string; readonly updatedAt: string } | null | undefined;
-  },
+  thread: FailureInput,
   seenAt: string | null | undefined,
 ): boolean {
-  if (thread.session?.status !== "error") return false;
-  const failedAt = Date.parse(thread.session.updatedAt);
-  if (Number.isNaN(failedAt)) return false;
-  if (seenAt == null) return true;
-  const seenMs = Date.parse(seenAt);
-  return Number.isNaN(seenMs) || failedAt > seenMs;
+  return unseen(attentionFailureAt(thread), seenAt);
 }
 
 /** What its agents left running, for a computer that never sees its session. */
@@ -89,6 +111,7 @@ export function remoteThreadFilingOf(
   shell: Pick<
     OrchestrationThreadShell,
     | "latestTurn"
+    | "scheduledAttention"
     | "latestUserMessageAt"
     | "updatedAt"
     | "createdAt"
@@ -101,10 +124,7 @@ export function remoteThreadFilingOf(
     | "queuedFollowUps"
   >,
 ): RemoteThreadFiling {
-  const handedBack = isHandedBackCompletion({
-    handedBackTurnId: shell.handedBackTurnId,
-    latestTurn: shell.latestTurn,
-  });
+  const handedBack = isHandedBackCompletion(shell);
   const leftRunning = leftRunningOf(shell.session);
   return {
     handedBackAt: handedBack ? shell.handedBackAt : null,

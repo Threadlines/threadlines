@@ -28,7 +28,7 @@ import { GuideToolkit } from "../mcp/guideTools.ts";
 import { PreviewPageTool, ShowPageTool } from "../mcp/pageTools.ts";
 import { roomToolsFor } from "../mcp/roomToolAccess.ts";
 import { RoomToolkit } from "../mcp/roomTools.ts";
-import { ScheduleToolkit, ScheduledRunFinishTool } from "../mcp/scheduleTools.ts";
+import { ScheduleToolkit } from "../mcp/scheduleTools.ts";
 import { SecretRequestToolkit } from "../mcp/secretRequestTools.ts";
 import { SettingsChangeToolkit } from "../mcp/settingsChangeTools.ts";
 import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "../mcp/themeTools.ts";
@@ -75,8 +75,7 @@ const threadTools: ReadonlyArray<Tool.Any> = [
   ShowThemeTool,
   FindVsCodeThemeTool,
   AskUserToRunTool,
-  // A scheduled run's own tool is left out: only its thread has it.
-].filter((tool) => tool.name !== "scheduled_run_finish");
+];
 
 /** The fields of a definition the model reads. Annotations are protocol metadata. */
 const toolDefinitionBytes = (tool: Tool.Any) =>
@@ -164,7 +163,7 @@ it("what a Claude thread is sent on every request matches the committed budget",
 });
 
 it("keeps every Threadlines MCP tool definition under the per-tool size ceiling", () => {
-  for (const tool of [...threadTools, ScheduledRunFinishTool, ...DEVICE_TOOLS, ...COMPUTER_TOOLS]) {
+  for (const tool of [...threadTools, ...DEVICE_TOOLS, ...COMPUTER_TOOLS]) {
     expect(
       toolDefinitionBytes(tool),
       `${tool.name} exceeds ${MAX_SINGLE_TOOL_DEFINITION_BYTES} bytes; trim its description or move long guides behind a guide: true parameter.`,

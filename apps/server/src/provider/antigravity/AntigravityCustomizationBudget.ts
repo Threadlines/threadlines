@@ -51,7 +51,6 @@ import {
   PROJECT_NOTE_WRITE_TOOL_NAME,
   ROOM_MCP_SERVER_NAME,
   SCHEDULE_TOOL_NAMES,
-  SCHEDULED_RUN_TOOL_NAME,
   THREAD_TOOL_NAMES,
 } from "../../mcp/roomToolAccess.ts";
 import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "../../mcp/themeTools.ts";
@@ -249,7 +248,6 @@ export function measureThreadlinesEagerMcpTools(
   const noteWriteOn = settings?.projectNotes !== "off";
   const deferredRoomNames: Array<string> = [];
   for (const tool of table.roomTools) {
-    if (tool.name === SCHEDULED_RUN_TOOL_NAME) continue;
     // Standard solo chats do not attach multi-agent room coordination tools.
     if (MULTI_AGENT_ROOM_SET.has(tool.name)) continue;
     if (!invitesOn && INVITE_SET.has(tool.name)) continue;

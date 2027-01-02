@@ -910,6 +910,7 @@ function toShellThread(thread: OrchestrationReadModel["threads"][number]) {
     branch: thread.branch,
     worktreePath: thread.worktreePath,
     latestTurn: thread.latestTurn,
+    ...(thread.scheduledAttention ? { scheduledAttention: thread.scheduledAttention } : {}),
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,
     archivedAt: thread.archivedAt,

@@ -13388,10 +13388,7 @@ describe("ClaudeAdapterLive", () => {
         // rather than its own schedulers, which the user would never see.
         assert.include(appendOf(options), "`mcp__threadlines_room__schedule_create`");
         assert.include(appendOf(options), "CronCreate");
-        assert.notInclude(
-          options.allowedTools ?? [],
-          "mcp__threadlines_room__scheduled_run_finish",
-        );
+        assert.include(options.allowedTools ?? [], "mcp__threadlines_room__scheduled_run_finish");
         const token = room!.headers.Authorization!.replace("Bearer ", "");
         assert.equal(
           (yield* mcpSessionRegistry.resolve(token))?.roomTools.size,

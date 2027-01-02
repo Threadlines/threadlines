@@ -948,11 +948,14 @@ export const owedReportKeyOf = (entry: OwedReportKey): OwedReportKey =>
 export const isHandedBackCompletion = (thread: {
   readonly handedBackTurnId: TurnId | null;
   readonly latestTurn: { readonly turnId: TurnId; readonly state: string } | null;
+  readonly scheduledAttention?: { readonly previousTurnId: TurnId | null } | undefined;
 }): boolean =>
   thread.handedBackTurnId !== null &&
   thread.latestTurn !== null &&
   thread.latestTurn.state !== "running" &&
-  thread.latestTurn.turnId === thread.handedBackTurnId;
+  (thread.scheduledAttention
+    ? thread.scheduledAttention.previousTurnId
+    : thread.latestTurn.turnId) === thread.handedBackTurnId;
 
 // ── Families of any depth ────────────────────────────────────────────
 //

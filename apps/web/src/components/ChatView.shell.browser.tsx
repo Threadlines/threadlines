@@ -1384,6 +1384,8 @@ describe("ChatView (full app): app shell", () => {
       ).toBeNull();
       expect(document.querySelectorAll('[data-testid="chats-list-new-chat"]')).toHaveLength(1);
 
+      await expect.element(page.getByTestId("sidebar-version-chip")).toBeVisible();
+
       await page.getByTestId("chats-list-row").filter({ hasText: "Draft reply" }).click();
       await waitForURL(
         mounted.router,

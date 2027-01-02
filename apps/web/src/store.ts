@@ -1,3 +1,4 @@
+import { attentionAfterSession, attentionAfterEnd } from "@threadlines/shared/scheduledAttention";
 import { hasLiveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
 import { isChatReadAnswerMessage } from "@threadlines/shared/chatReads";
 import { replaceAgentCheckBacks, sameCheckBacks } from "@threadlines/shared/checkBacks";
@@ -62,6 +63,7 @@ import type {
   OutsideAgentRef,
   ThreadId,
   ThreadScheduledRun,
+  ScheduledAttention,
   ThreadWorktreeOrigin,
   TurnId,
 } from "@threadlines/contracts";
@@ -169,6 +171,7 @@ import {
 } from "@threadlines/shared/secretRequestState";
 import {
   applyVerificationEvent,
+  attentionAfterVerification,
   pruneVerificationRunsForRevert,
   sidebarVerificationStatusOf,
 } from "@threadlines/shared/threadVerification";
@@ -568,6 +571,7 @@ function threadLineage(thread: {
   readonly handedBackAt?: string | null | undefined;
   readonly handedBackTurnId?: TurnId | null | undefined;
   readonly scheduledRun?: ThreadScheduledRun | null | undefined;
+  readonly scheduledAttention?: ScheduledAttention | undefined;
   readonly worktreeOrigin?: ThreadWorktreeOrigin | null | undefined;
   readonly outsideOrigin?: OutsideAgentRef | null | undefined;
 }): Pick<
@@ -581,6 +585,7 @@ function threadLineage(thread: {
   | "handedBackAt"
   | "handedBackTurnId"
   | "scheduledRun"
+  | "scheduledAttention"
   | "worktreeOrigin"
   | "outsideOrigin"
 > {
@@ -593,6 +598,7 @@ function threadLineage(thread: {
     handedBackAt: thread.handedBackAt ?? null,
     handedBackTurnId: thread.handedBackTurnId ?? null,
     scheduledRun: thread.scheduledRun ?? null,
+    scheduledAttention: thread.scheduledAttention,
     worktreeOrigin: thread.worktreeOrigin ?? null,
     outsideOrigin: thread.outsideOrigin ?? null,
   };
@@ -895,6 +901,7 @@ function sidebarLineage(
     | "pendingChildApproval"
     | "queuedFollowUps"
     | "scheduledRun"
+    | "scheduledAttention"
     | "worktreeOrigin"
     | "outsideOrigin"
     | "remoteOrigin"
@@ -918,7 +925,9 @@ function sidebarLineage(
   | "awaitedChildThreadCount"
   | "pendingChildApproval"
   | "queuedFollowUpCount"
+  | "hasQueuedUserFollowUp"
   | "scheduledRun"
+  | "scheduledAttention"
   | "worktreeOrigin"
   | "outsideOrigin"
   | "remoteOrigin"
@@ -931,6 +940,7 @@ function sidebarLineage(
   return {
     ...threadPlacement(thread),
     scheduledRun: thread.scheduledRun ?? null,
+    scheduledAttention: thread.scheduledAttention,
     worktreeOrigin: thread.worktreeOrigin ?? null,
     outsideOrigin: thread.outsideOrigin ?? null,
     parentThreadId: thread.parentThreadId ?? null,
@@ -942,6 +952,9 @@ function sidebarLineage(
     awaitedChildThreadCount: thread.awaitedChildThreadCount ?? 0,
     pendingChildApproval: thread.pendingChildApproval ?? false,
     queuedFollowUpCount: thread.queuedFollowUps?.length ?? 0,
+    ...(thread.queuedFollowUps?.some((item) => item.scheduledTaskId === undefined)
+      ? { hasQueuedUserFollowUp: true }
+      : {}),
     ...remoteFamily(thread),
     ...(moveStatus !== undefined ? { moveStatus } : {}),
   };
@@ -1068,6 +1081,7 @@ function mapThread(thread: OrchestrationThread, environmentId: EnvironmentId): T
     verificationStatus: sidebarVerificationStatusOf(
       thread.verification,
       thread.latestTurn?.turnId ?? null,
+      thread.scheduledAttention?.previousTurnId,
     ),
     verificationPaused: thread.verification?.paused ?? false,
   };
@@ -1231,7 +1245,11 @@ function toThreadShell(thread: Thread): ThreadShell {
     diffStatBaselineTurnCount: thread.diffStatBaselineTurnCount ?? 0,
     verificationStatus:
       thread.verification !== undefined
-        ? sidebarVerificationStatusOf(thread.verification, thread.latestTurn?.turnId ?? null)
+        ? sidebarVerificationStatusOf(
+            thread.verification,
+            thread.latestTurn?.turnId ?? null,
+            thread.scheduledAttention?.previousTurnId,
+          )
         : (thread.verificationStatus ?? null),
     verificationPaused:
       thread.verification !== undefined
@@ -1359,7 +1377,11 @@ function toSidebarThreadSummary(
     goalEndedByLimit: goalEndedByLimit(thread.goal),
     verificationStatus:
       thread.verification !== undefined
-        ? sidebarVerificationStatusOf(thread.verification, thread.latestTurn?.turnId ?? null)
+        ? sidebarVerificationStatusOf(
+            thread.verification,
+            thread.latestTurn?.turnId ?? null,
+            thread.scheduledAttention?.previousTurnId,
+          )
         : (thread.verificationStatus ?? previous?.verificationStatus ?? null),
     verificationPaused:
       thread.verification !== undefined
@@ -1656,8 +1678,10 @@ function sidebarThreadSummariesEqual(
     (left.goalEndedByLimit ?? false) === (right.goalEndedByLimit ?? false) &&
     (left.verificationStatus ?? null) === (right.verificationStatus ?? null) &&
     (left.verificationPaused ?? false) === (right.verificationPaused ?? false) &&
+    left.hasQueuedUserFollowUp === right.hasQueuedUserFollowUp &&
     (left.queuedFollowUpCount ?? 0) === (right.queuedFollowUpCount ?? 0) &&
     scheduledRunsEqual(left.scheduledRun, right.scheduledRun) &&
+    left.scheduledAttention === right.scheduledAttention &&
     worktreeOriginsEqual(left.worktreeOrigin, right.worktreeOrigin) &&
     outsideOriginsEqual(left.outsideOrigin, right.outsideOrigin) &&
     remoteOriginsEqual(left.remoteOrigin, right.remoteOrigin) &&
@@ -1829,6 +1853,7 @@ function threadShellsEqual(left: ThreadShell | undefined, right: ThreadShell): b
     (left.pendingSecretRequest ?? false) === (right.pendingSecretRequest ?? false) &&
     (left.pendingPeerMessage ?? false) === (right.pendingPeerMessage ?? false) &&
     scheduledRunsEqual(left.scheduledRun, right.scheduledRun) &&
+    left.scheduledAttention === right.scheduledAttention &&
     worktreeOriginsEqual(left.worktreeOrigin, right.worktreeOrigin) &&
     outsideOriginsEqual(left.outsideOrigin, right.outsideOrigin) &&
     outsideWorkEqual(left.outsideWork, right.outsideWork) &&
@@ -3559,6 +3584,7 @@ function applyEnvironmentOrchestrationEvent(
     case "thread.follow-up-submitted":
       return updateThreadState(state, event.payload.threadId, (thread) => ({
         ...madeOwnBy(thread, event.payload),
+        scheduledAttention: undefined,
         updatedAt: event.payload.createdAt,
       }));
 
@@ -3589,6 +3615,7 @@ function applyEnvironmentOrchestrationEvent(
         });
         return {
           ...madeOwnBy(thread, event.payload),
+          scheduledAttention: undefined,
           messages: upsertThreadMessage(thread.messages, message),
           updatedAt: event.payload.createdAt,
         };
@@ -3725,6 +3752,9 @@ function applyEnvironmentOrchestrationEvent(
             : thread.latestTurn;
         return {
           ...(event.payload.role === "user" ? madeOwnBy(thread, event.payload) : thread),
+          ...(event.payload.role === "user"
+            ? { scheduledAttention: event.payload.scheduledAttention }
+            : {}),
           messages,
           turnDiffSummaries,
           latestTurn,
@@ -3850,6 +3880,7 @@ function applyEnvironmentOrchestrationEvent(
         return {
           ...thread,
           session: mapSessionUpdate(event.payload.session, thread.session),
+          scheduledAttention: attentionAfterSession(thread.scheduledAttention, event.payload),
           error: sessionNoticeError(event.payload.session),
           latestTurn,
           ...(refusedMove !== undefined
@@ -4000,6 +4031,9 @@ function applyEnvironmentOrchestrationEvent(
           ...thread,
           turnDiffSummaries,
           latestTurn,
+          ...(completesTurn
+            ? { scheduledAttention: attentionAfterEnd(thread.scheduledAttention, event.payload) }
+            : {}),
           updatedAt: event.occurredAt,
         };
       });
@@ -4011,6 +4045,7 @@ function applyEnvironmentOrchestrationEvent(
         thread.latestTurn?.turnId === event.payload.turnId && thread.latestTurn.state === "running"
           ? {
               ...thread,
+              scheduledAttention: attentionAfterEnd(thread.scheduledAttention, event.payload),
               latestTurn: buildLatestTurn({
                 previous: thread.latestTurn,
                 turnId: event.payload.turnId,
@@ -4114,8 +4149,15 @@ function applyEnvironmentOrchestrationEvent(
           verificationStatus: sidebarVerificationStatusOf(
             verification,
             latestCheckpoint?.turnId ?? null,
+            latestCheckpoint && latestCheckpoint.turnId === thread.scheduledAttention?.turnId
+              ? thread.scheduledAttention?.previousTurnId
+              : null,
           ),
           verificationPaused: verification?.paused ?? false,
+          scheduledAttention:
+            latestCheckpoint && latestCheckpoint.turnId === thread.scheduledAttention?.turnId
+              ? thread.scheduledAttention
+              : undefined,
           pendingSourceProposedPlan: undefined,
           latestTurn:
             latestCheckpoint === null
@@ -4459,10 +4501,12 @@ function applyEnvironmentOrchestrationEvent(
         if (verification === thread.verification) return thread;
         return {
           ...thread,
+          scheduledAttention: attentionAfterVerification(thread.scheduledAttention, verification),
           verification,
           verificationStatus: sidebarVerificationStatusOf(
             verification,
             thread.latestTurn?.turnId ?? null,
+            thread.scheduledAttention?.previousTurnId,
           ),
           verificationPaused: verification?.paused ?? false,
         };

@@ -197,6 +197,7 @@ import {
   previousMessageSentFrom,
 } from "../messageSentFrom.ts";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
+import { scheduledDispatches } from "../../mcp/scheduledDispatch.ts";
 import { type McpListedRoomScope, mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   formatAgentGitRulesInstruction,
@@ -305,7 +306,13 @@ import {
 } from "../Services/ProjectionSnapshotQuery.ts";
 import { RemoteRequestGate } from "../Services/RemoteRequestGate.ts";
 import { ScheduledTaskNotes } from "../Services/ScheduledTaskNotes.ts";
-import { ScheduledTasks, type ScheduledWarmUpHint } from "../../scheduled/ScheduledTasks.ts";
+import { isWorkingRun, ScheduledTaskRepository } from "../../scheduled/ScheduledTaskRepository.ts";
+import {
+  SCHEDULED_CAPTURE_GRACE_MS,
+  scheduledMissingEndId,
+  ScheduledTasks,
+  type ScheduledWarmUpHint,
+} from "../../scheduled/ScheduledTasks.ts";
 import {
   ProviderCommandReactor,
   type ProviderCommandReactorShape,
@@ -360,6 +367,8 @@ type ProviderIntentEvent = Extract<
       | "thread.turn-start-requested"
       | "thread.follow-up-submitted"
       | "thread.follow-up-queued"
+      | "thread.turn-completed"
+      | "thread.turn-diff-completed"
       | "thread.turn-interrupt-requested"
       | "thread.activity-appended"
       | "thread.realtime-start-requested"
@@ -870,6 +879,7 @@ const make = Effect.gen(function* () {
   // Scheduled tasks, when this server has them: see ScheduledTaskNotes.
   const scheduledTaskNotes = yield* Effect.serviceOption(ScheduledTaskNotes);
   const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks);
+  const scheduledRuns = yield* Effect.serviceOption(ScheduledTaskRepository);
   const scheduleWaitingThreadIds = Option.isSome(scheduledTasks)
     ? scheduledTasks.value.waitingThreadIds
     : Effect.succeed(new Set<ThreadId>() as ReadonlySet<ThreadId>);
@@ -1115,6 +1125,9 @@ const make = Effect.gen(function* () {
    * stay where they are.
    */
   const releasedMessageByThread = new Map<ThreadId, MessageId>();
+  // A scheduled check needs the previous reply's final capture, which can
+  // come after the session is ready. The queue may change in the meantime.
+  const scheduledAfterCapture = new Map<ThreadId, TurnId>();
   /**
    * A queued message whose turn came (the working turn finished, or the user
    * just sent it) while its agent was answering on the side. When that answer
@@ -1677,6 +1690,8 @@ const make = Effect.gen(function* () {
 
   const setThreadSessionErrorOnTurnStartFailure = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
+    readonly messageId: MessageId;
+    readonly dropped?: true;
     readonly detail: string;
     readonly createdAt: string;
   }) {
@@ -1685,11 +1700,21 @@ const make = Effect.gen(function* () {
     if (!session) {
       return;
     }
+    // An unstarted check has no turn end to release the earlier inbox result.
+    // A deliberate Stop must release it without reporting a provider failure.
+    const check = thread.scheduledAttention?.messageId === input.messageId;
     yield* setThreadSession({
       threadId: input.threadId,
       session: {
         ...withoutLaunchMark(session),
-        status: session.status === "stopped" ? "stopped" : "ready",
+        status:
+          session.status === "stopped"
+            ? "stopped"
+            : !check
+              ? "ready"
+              : input.dropped
+                ? "interrupted"
+                : "error",
         activeTurnId: null,
         lastError: input.detail,
         // A failed start in the same words as the last failure is still a
@@ -5482,11 +5507,12 @@ const make = Effect.gen(function* () {
     const dequeuedAtMs = yield* Clock.currentTimeMillis;
     const queueMs = Math.max(0, dequeuedAtMs - Date.parse(requestedAt));
     // A new turn is the user moving on after Stop, and supersedes a message
-    // that was waiting on its own release or on a side answer: how this turn
-    // ends decides whether the queue moves again.
+    // waiting for a slot, a side answer or a capture. How this turn ends
+    // decides whether the queue moves again.
     queueHeldByStop.delete(event.payload.threadId);
     releasedMessageByThread.delete(event.payload.threadId);
     waitingOnSideAnswer.delete(event.payload.threadId);
+    scheduledAfterCapture.delete(event.payload.threadId);
 
     const readTurnThread = resolveThreadForTurnStart({
       threadId: event.payload.threadId,
@@ -5631,6 +5657,7 @@ const make = Effect.gen(function* () {
         // to replace the useless Retry with the two actions that can work.
         return setThreadSessionErrorOnTurnStartFailure({
           threadId: event.payload.threadId,
+          messageId: event.payload.messageId,
           detail: checkoutMissing.message,
           createdAt: event.payload.createdAt,
         }).pipe(
@@ -5652,6 +5679,7 @@ const make = Effect.gen(function* () {
       const detail = formatFailureDetail(cause);
       return setThreadSessionErrorOnTurnStartFailure({
         threadId: event.payload.threadId,
+        messageId: event.payload.messageId,
         detail,
         createdAt: event.payload.createdAt,
       }).pipe(
@@ -6049,6 +6077,8 @@ const make = Effect.gen(function* () {
         if (yield* stillLatestStart.pipe(Effect.orElseSucceed(() => false))) {
           yield* setThreadSessionErrorOnTurnStartFailure({
             threadId: event.payload.threadId,
+            messageId: event.payload.messageId,
+            dropped: true,
             detail,
             createdAt: yield* nowIso,
           });
@@ -6763,8 +6793,11 @@ const make = Effect.gen(function* () {
             "preparing",
           );
         }
+        // Some providers prepend every note to the prompt. A slash command
+        // must stay first, so it gets no receipt and finishes visibly.
+        const slashCommand = isSlashCommand(message.text);
         const changedNote =
-          checkpointFailed || isSlashCommand(message.text)
+          checkpointFailed || slashCommand
             ? undefined
             : filesChangedNote(
                 yield* filesChangedSinceReply(
@@ -6773,7 +6806,15 @@ const make = Effect.gen(function* () {
                   preTurnRequestKey,
                 ),
               );
-        const turnNote = [turnRequest.deviceNote, changedNote]
+        const dispatch = yield* scheduledDispatches.prepare(
+          turnRequest.threadId,
+          !slashCommand &&
+            event.payload.scheduledTaskId !== undefined &&
+            suggestionThread.scheduledAttention?.messageId === message.id
+            ? message.id
+            : undefined,
+        );
+        const turnNote = [turnRequest.deviceNote, changedNote, dispatch?.note]
           .filter((note) => note !== undefined)
           .join("\n");
         yield* historyDebtClaimed;
@@ -6844,6 +6885,7 @@ const make = Effect.gen(function* () {
             Effect.tap((turn) =>
               Effect.sync(() => {
                 providerTookTurn = true;
+                dispatch?.bind(turn.turnId);
                 agentGitGuardLookup.bindActiveTurnId(
                   turnRequest.threadId,
                   activeGitTurnToken,
@@ -7292,6 +7334,7 @@ const make = Effect.gen(function* () {
       return;
     }
     queueHeldByStop.add(thread.id);
+    scheduledAfterCapture.delete(thread.id);
     const cancelledLaunch = cancelledLaunchStops.has(event);
     const hasSession = thread.session && thread.session.status !== "stopped";
     if (!hasSession) {
@@ -8953,6 +8996,7 @@ const make = Effect.gen(function* () {
   const processSessionStopRequested = Effect.fn("processSessionStopRequested")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.session-stop-requested" }>,
   ) {
+    scheduledAfterCapture.delete(event.payload.threadId);
     const thread = yield* resolveThreadWithHistory(event.payload.threadId);
     if (!thread) {
       // An archived thread reads as gone here, but archiving stops its
@@ -10010,17 +10054,26 @@ const make = Effect.gen(function* () {
     ) {
       return;
     }
-    // A message the user sent after Stop means they are moving on. One an
-    // agent queued (in this thread, or from another thread) never does.
+    const thread = yield* resolveThread(event.payload.threadId);
+    if (!thread) return;
+    const status = thread.session?.status;
+    // A new slot may run after Stop, but cannot release the person's held
+    // messages or wait indefinitely behind a turn still stopping.
+    if (
+      event.payload.followUp.scheduledTaskId !== undefined &&
+      (queueHeldByStop.has(thread.id) || thread.session?.stopRequestedTurnId != null) &&
+      (status === "running" ||
+        status === "starting" ||
+        thread.queuedFollowUps?.some((entry) => entry.scheduledTaskId === undefined))
+    ) {
+      yield* takeBackQueued(thread.id, event.payload.followUp.messageId, event.occurredAt);
+      return;
+    }
+    // A message an agent queued never releases Stop.
     const fromUser = !isAgentOrigin(event.payload.followUp);
     if (fromUser) {
       queueHeldByStop.delete(event.payload.threadId);
     } else if (queueHeldByStop.has(event.payload.threadId)) {
-      return;
-    }
-    const thread = yield* resolveThread(event.payload.threadId);
-    const status = thread?.session?.status;
-    if (!thread) {
       return;
     }
     // While a move waits or runs the queue waits too, or the thread never
@@ -10072,12 +10125,13 @@ const make = Effect.gen(function* () {
     thread: Pick<OrchestrationThread, "id" | "session" | "participants">,
     queued: OrchestrationQueuedFollowUp,
     createdAt: string,
+    waitedFor?: TurnId,
   ) {
     if (yield* releaseSlotForQueuedAgent(thread, queued)) {
       releasedMessageByThread.set(thread.id, queued.messageId);
       return;
     }
-    yield* sendQueuedFollowUpWhenFree(thread.id, queued.messageId, createdAt);
+    yield* sendQueuedFollowUpWhenFree(thread.id, queued.messageId, createdAt, waitedFor);
   });
 
   /**
@@ -10119,8 +10173,18 @@ const make = Effect.gen(function* () {
    */
   const sendRunLeftQueued = Effect.fnUntraced(function* (threadId: ThreadId) {
     const thread = yield* resolveThread(threadId);
-    const next = thread && nextToSend(thread);
-    if (thread === undefined || next?.scheduledTaskId === undefined) return;
+    if (thread === undefined) return;
+    // A previous server may have kept checks queued across Stop. Never
+    // replay them or hold their scheduler slots until the user returns.
+    if (thread.session?.stopRequestedTurnId != null) {
+      for (const entry of thread.queuedFollowUps ?? []) {
+        if (entry.scheduledTaskId !== undefined)
+          yield* takeBackQueued(threadId, entry.messageId, yield* nowIso);
+      }
+      return;
+    }
+    const next = nextToSend(thread);
+    if (next?.scheduledTaskId === undefined) return;
     if (
       thread.archivedAt !== null ||
       thread.session?.status === "running" ||
@@ -10165,19 +10229,149 @@ const make = Effect.gen(function* () {
     }
   });
 
-  /**
-   * A turn that finished normally sends the next queued message. An
-   * interrupted or failed turn does not, so nothing goes out after the user
-   * pressed Stop.
-   */
-  /** Send a queued message now, or once its agent's side answer settles. */
+  /** A slow capture or a working run can settle after the first deadline. */
+  const checkCaptureLater = (threadId: ThreadId, turnId: TurnId, scope: Scope.Scope) =>
+    Effect.sleep(Duration.millis(SCHEDULED_CAPTURE_GRACE_MS)).pipe(
+      Effect.andThen(
+        worker.enqueue(String(threadId), {
+          type: "continue",
+          run: releaseAfterCapture(threadId, turnId, "timeout"),
+        }),
+      ),
+      Effect.forkIn(scope),
+      Effect.asVoid,
+    );
+
+  /** A normal end or a lost end's deadline releases only the current head of the queue. */
+  const releaseAfterCapture = (
+    threadId: ThreadId,
+    turnId: TurnId,
+    result: "completed" | "failed" | "timeout" | "missing-end",
+    occurredAt?: string,
+  ): ContinueWork =>
+    Effect.gen(function* () {
+      if (scheduledAfterCapture.get(threadId) !== turnId) return;
+      if (result === "failed" || queueHeldByStop.has(threadId)) {
+        scheduledAfterCapture.delete(threadId);
+        return;
+      }
+      let thread = yield* resolveThread(threadId);
+      if (result === "timeout" && thread?.latestTurn?.turnId === turnId) {
+        let stillWorking = false;
+        if (thread.scheduledAttention?.turnId === turnId && thread.latestTurn.state === "running") {
+          // The scheduler can only settle a missing end for a working run.
+          if (Option.isNone(scheduledRuns)) return;
+          const messageId = thread.scheduledAttention.messageId;
+          stillWorking = yield* scheduledRuns.value.listRunsByThread(threadId).pipe(
+            Effect.map((runs) =>
+              runs.some((run) => run.messageId === messageId && isWorkingRun(run)),
+            ),
+            Effect.orElseSucceed(() => true),
+          );
+          if (!stillWorking) thread = yield* resolveThread(threadId);
+        }
+        // The run may have finished or disappeared while its capture is still queued.
+        if (stillWorking || (yield* checkpointHandover.isFinalCaptureDue(threadId, turnId))) {
+          if (reactorScope) yield* checkCaptureLater(threadId, turnId, reactorScope);
+          return;
+        }
+      }
+      // An idle provider can exit before the final capture. The exit itself
+      // marks a running turn interrupted, and a fallback end leaves it so.
+      // Give a lost end a full grace period after exit and verify the slot
+      // really is empty. Explicit Stop cancels the waiter in both Stop paths.
+      let exitedAt: string | undefined;
+      if (
+        thread?.session?.status === "stopped" &&
+        thread.latestTurn?.turnId === turnId &&
+        thread.session.stopRequestedTurnId !== turnId &&
+        !explicitlyStoppedThreads.has(threadId)
+      ) {
+        const session = thread.session;
+        const justExited =
+          result === "timeout" &&
+          (yield* Clock.currentTimeMillis) - Date.parse(session.updatedAt) <
+            SCHEDULED_CAPTURE_GRACE_MS;
+        const holder = participantSessionKey(threadId, sessionSlotParticipantId(session));
+        const runtime = yield* resolveActiveSession(holder).pipe(Effect.exit);
+        if (
+          justExited ||
+          Exit.isFailure(runtime) ||
+          (runtime.value !== undefined && runtime.value.status !== "closed")
+        ) {
+          if (result === "timeout" && reactorScope) {
+            yield* checkCaptureLater(threadId, turnId, reactorScope);
+          }
+          return;
+        }
+        exitedAt = session.updatedAt;
+        thread = yield* resolveThread(threadId);
+      }
+      // The scheduler may have closed a missing end during the lookup.
+      // Leave the waiter for its event, even when the refreshed run is terminal.
+      if (
+        result === "timeout" &&
+        thread?.latestTurn?.turnId === turnId &&
+        thread.latestTurn.state === "error"
+      )
+        return;
+      scheduledAfterCapture.delete(threadId);
+      const idleExit =
+        exitedAt !== undefined &&
+        thread?.session?.status === "stopped" &&
+        thread.session.updatedAt === exitedAt;
+      const interruptedByExit =
+        idleExit &&
+        thread?.latestTurn?.state === "interrupted" &&
+        thread.latestTurn.completedAt === exitedAt;
+      if (
+        !thread ||
+        thread.archivedAt !== null ||
+        thread.latestTurn?.turnId !== turnId ||
+        thread.session?.stopRequestedTurnId === turnId ||
+        (thread.latestTurn.state !== "completed" &&
+          !interruptedByExit &&
+          !(result === "missing-end" && thread.latestTurn.state === "error") &&
+          !(result === "timeout" && thread.latestTurn.state === "running")) ||
+        (thread.session?.status !== "ready" && !idleExit) ||
+        thread.session?.activeTurnId !== null ||
+        thread.session.lastError != null
+      ) {
+        return;
+      }
+      const next = nextToSend(thread);
+      if (idleExit && result === "timeout" && next?.scheduledTaskId === undefined) return;
+      if (next) yield* sendQueuedAtRest(thread, next, occurredAt ?? (yield* nowIso), turnId);
+    });
+
+  /** Send a queued message once its capture and side answer dependencies clear. */
   const sendQueuedFollowUpWhenFree = Effect.fnUntraced(function* (
     threadId: ThreadId,
     messageId: MessageId,
     createdAt: string,
+    waitedFor?: TurnId,
   ) {
     const thread = yield* resolveThread(threadId);
     const queued = thread?.queuedFollowUps?.find((entry) => entry.messageId === messageId);
+    // Wait only on a live session transition observed here. After a restart,
+    // a persisted running turn with a ready session may never get an end event.
+    if (
+      queued?.scheduledTaskId !== undefined &&
+      thread?.latestTurn?.state === "running" &&
+      thread.session?.stopRequestedTurnId !== thread.latestTurn.turnId &&
+      thread.latestTurn.turnId !== waitedFor &&
+      lastSessionStatusByThread.get(threadId) === "ready" &&
+      reactorScope !== undefined
+    ) {
+      const { turnId } = thread.latestTurn;
+      if (scheduledAfterCapture.get(threadId) === turnId) return;
+      scheduledAfterCapture.set(threadId, turnId);
+      // A fresh idle report can recover a session whose turn end never comes.
+      // Allow time for slow checkpoints, then let the decider send the check visibly.
+      yield* checkCaptureLater(threadId, turnId, reactorScope);
+      return;
+    }
+    scheduledAfterCapture.delete(threadId);
     const agent = queued?.participantId ?? null;
     if (queued !== undefined && thread !== undefined && sideAnswerBlocksTurn(thread, agent)) {
       waitingOnSideAnswer.set(threadId, { messageId, participantId: agent });
@@ -10284,6 +10478,7 @@ const make = Effect.gen(function* () {
     }
   });
 
+  /** Only a normal turn end releases the queue. A stopped or failed turn leaves it held. */
   const maybeSendNextQueuedFollowUp = Effect.fnUntraced(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.session-set" }>,
   ) {
@@ -11246,6 +11441,26 @@ const make = Effect.gen(function* () {
       case "thread.session-stop-requested":
         yield* processSessionStopRequested(event);
         return;
+      case "thread.turn-completed":
+      case "thread.turn-diff-completed": {
+        const { threadId, turnId } = event.payload;
+        if (event.type === "thread.turn-diff-completed" && !event.payload.completesTurn) return;
+        const clean =
+          event.type === "thread.turn-completed"
+            ? event.payload.state === "completed"
+            : event.payload.status !== "error";
+        const missingEnd =
+          event.type === "thread.turn-completed" &&
+          event.payload.state === "error" &&
+          event.commandId === scheduledMissingEndId(threadId, turnId);
+        yield* releaseAfterCapture(
+          threadId,
+          turnId,
+          clean ? "completed" : missingEnd ? "missing-end" : "failed",
+          event.occurredAt,
+        );
+        return;
+      }
       case "thread.session-set":
         yield* processSessionSet(event);
         return;
@@ -12645,6 +12860,8 @@ const make = Effect.gen(function* () {
         event.type === "thread.turn-start-requested" ||
         event.type === "thread.follow-up-submitted" ||
         event.type === "thread.follow-up-queued" ||
+        event.type === "thread.turn-completed" ||
+        (event.type === "thread.turn-diff-completed" && event.payload.completesTurn === true) ||
         event.type === "thread.turn-interrupt-requested" ||
         isPendingRequestActivityAppended(event) ||
         isNativeSessionFellBack(event) ||

@@ -56,6 +56,7 @@ import {
 } from "../src/provider/Layers/ProviderEventLoggers.ts";
 import { ProviderService } from "../src/provider/Services/ProviderService.ts";
 import { AnalyticsService } from "../src/telemetry/Services/AnalyticsService.ts";
+import { ScheduledRunTurnEnds } from "../src/orchestration/Services/ScheduledRunTurnEnds.ts";
 import { CheckpointReactorLive } from "../src/orchestration/Layers/CheckpointReactor.ts";
 import { ProjectSetupScriptRunner } from "../src/project/Services/ProjectSetupScriptRunner.ts";
 import { RepositoryIdentityResolverLive } from "../src/project/Layers/RepositoryIdentityResolver.ts";
@@ -492,6 +493,13 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provideMerge(serverSettingsLayer),
     );
     const checkpointReactorLayer = CheckpointReactorLive.pipe(
+      // This harness runs no scheduler.
+      Layer.provide(
+        Layer.succeed(ScheduledRunTurnEnds, {
+          beforeCaptureEnd: () => Effect.void,
+          onTurnEnd: () => Effect.void,
+        }),
+      ),
       Layer.provideMerge(CheckpointRevertLive.pipe(Layer.provide(runtimeServicesLayer))),
       Layer.provide(ProjectionTurnRepositoryLive),
       Layer.provideMerge(runtimeServicesLayer),

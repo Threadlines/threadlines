@@ -2,7 +2,7 @@ import type { ProjectId } from "@threadlines/contracts";
 import type { SidebarProjectSortOrder } from "@threadlines/contracts/settings";
 import type { Thread } from "../types";
 
-export type ThreadSortInput = Pick<Thread, "createdAt" | "updatedAt"> & {
+export type ThreadSortInput = Pick<Thread, "createdAt" | "updatedAt" | "scheduledAttention"> & {
   latestUserMessageAt?: string | null;
   messages?: Pick<Thread["messages"][number], "createdAt" | "role">[];
   pinnedAt?: string | null;
@@ -32,9 +32,26 @@ export function compareFamilyChildren(
   );
 }
 
+/** A continued check keeps the user's last message, including the absence of one. */
+export function threadUserMessageAt(thread: ThreadSortInput): string | null {
+  return thread.scheduledAttention
+    ? thread.scheduledAttention.previousUserMessageAt
+    : (thread.latestUserMessageAt ?? null);
+}
+
+/** The same date drives a row's order, recency group and displayed age. */
+export function threadRowActivityAt(thread: ThreadSortInput): string {
+  return (
+    threadUserMessageAt(thread) ??
+    thread.scheduledAttention?.previousActivityAt ??
+    thread.updatedAt ??
+    thread.createdAt
+  );
+}
+
 function getLatestUserMessageTimestamp(thread: ThreadSortInput): number {
-  if (thread.latestUserMessageAt) {
-    return toSortableTimestamp(thread.latestUserMessageAt) ?? Number.NEGATIVE_INFINITY;
+  if (thread.scheduledAttention || thread.latestUserMessageAt) {
+    return toSortableTimestamp(threadRowActivityAt(thread)) ?? Number.NEGATIVE_INFINITY;
   }
 
   let latestUserMessageTimestamp: number | null = null;
