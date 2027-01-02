@@ -37,7 +37,6 @@ import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
 import * as PreviewAutomationBroker from "../preview/PreviewAutomationBroker.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
-import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   makeSecretScrubber,
