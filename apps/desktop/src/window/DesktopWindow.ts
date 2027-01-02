@@ -42,6 +42,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as IpcChannels from "../ipc/channels.ts";
 import * as DesktopThemeAppearance from "./DesktopThemeAppearance.ts";
+import { bindMainWindowRecovery } from "./mainWindowRecovery.ts";
 import { windowAppearanceColors } from "./DesktopThemeAppearance.ts";
 import * as DesktopStartupStatusWindow from "./DesktopStartupStatusWindow.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
@@ -1520,7 +1521,11 @@ const make = Effect.gen(function* () {
     // The page asks the window whether it has focus: inside the page, focus
     // moving into a browser panel (<webview>) reads as the window losing it.
     const sendWindowFocus = () => {
-      if (!window.isDestroyed()) {
+      if (
+        !window.isDestroyed() &&
+        !window.webContents.isDestroyed() &&
+        !window.webContents.isCrashed()
+      ) {
         window.webContents.send(IpcChannels.WINDOW_FOCUS_CHANNEL, window.isFocused());
       }
     };
@@ -1569,6 +1574,28 @@ const make = Effect.gen(function* () {
       }
       void runPromise(flushHeldMenuActions);
     });
+    if (
+      environment.platform === "win32" &&
+      !environment.isDevelopment &&
+      !environment.marketingCaptureMode
+    ) {
+      bindMainWindowRecovery(window, {
+        available: () =>
+          !mainWindowCloseAllowed &&
+          Option.getOrUndefined(Effect.runSync(electronWindow.main)) === window &&
+          !Effect.runSync(Ref.get(state.quitting)) &&
+          Option.isNone(Effect.runSync(Ref.get(pendingQuitConfirmation))),
+        backendHome: async () => {
+          const config = await runPromise(serverExposure.backendConfig);
+          return Effect.runSync(Ref.get(state.backendReady)) ? config.httpBaseUrl.href : undefined;
+        },
+        ask: (options, signal) =>
+          runPromise(electronDialog.showMessageBox(options, window), { signal }),
+        failed: (stage) => {
+          void runPromise(logWindowWarning("main window recovery failed", { stage }));
+        },
+      });
+    }
     window.webContents.on("render-process-gone", (_event, details) => {
       stopMenuActionsListening();
       void runPromise(
