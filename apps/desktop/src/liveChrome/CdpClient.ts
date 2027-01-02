@@ -360,7 +360,10 @@ export class CdpClient {
       const payload = Buffer.from(
         this.buffer.subarray(offset + maskLen, offset + maskLen + payloadLen),
       );
-      this.buffer = this.buffer.subarray(offset + maskLen + payloadLen);
+      // An empty slice would still hold the whole message it was cut from, and a
+      // reply can list every cookie in a profile.
+      const rest = this.buffer.subarray(offset + maskLen + payloadLen);
+      this.buffer = rest.byteLength === 0 ? Buffer.alloc(0) : rest;
       if (maskKey !== null) {
         for (let i = 0; i < payload.byteLength; i += 1) {
           payload[i] = (payload[i] ?? 0) ^ (maskKey[i & 3] ?? 0);

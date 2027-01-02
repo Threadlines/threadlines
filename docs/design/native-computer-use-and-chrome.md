@@ -141,6 +141,21 @@ Chrome 144+ CDP connects browser-wide (`Target.getTargets` sees every open profi
    - Console errors are filtered strictly to approved execution contexts (`context.origin === approvedOrigin`).
 5. **Visible indicators inside real Chrome.** Inside our isolated world, `apps/desktop` adds a `"● "` prefix to `document.title` while an unpaused grant is active, paints a hairline page border, and animates a click cursor using inline styles and the Web Animations API (no `<style>` tag injection, so strict `style-src` CSP pages do not block it). The title prefix survives `chrome_screenshot` without flickering and strips cleanly on pause, detach, or idle without clobbering site title updates. In all cases (visible or background tab), `DesktopOverlayCoordinator` shows the floating Stop pill and updates the in-thread control bar.
 
+## Sign in with Chrome (`apps/desktop/src/liveChrome/ChromeSignIn.ts`)
+
+The in-app browser can't reach passkeys saved outside it on macOS, which needs an Apple entitlement meant for browsers. **Sign in with Chrome** in the browser panel's menu gets around that: the user signs in to the tab's site in their own Chrome, Brave or Edge, and Threadlines copies that site's cookies into the tab. The panel also offers it when a page's passkey request fails.
+
+- **Only the user starts and finishes it**, from the app's own window over desktop IPC. No MCP tool reaches it, and it doesn't depend on **Control real Chrome** being on. It shares the discovery code and `CdpClient` with agent control, but opens a connection of its own, which Chrome asks the user to allow.
+- **It never attaches to a tab.** It opens the page, then reads the tab's address and the profile's cookies when the user clicks **Copy sign-in**. The connection closes after the copy, on Cancel, when the panel tab closes, or after 15 minutes.
+- **One site at a time.** Chrome can only list every cookie in the profile, so all but the site's own (by registrable domain) are dropped as the list arrives. Cookies for a host Threadlines is served from are dropped too (every address this computer has, not only the advertised one), and its pages and local servers are refused. If Chrome has moved to another site, the user has to agree to that site by name.
+- **Nothing is logged or sent to the renderer** beyond the site, the address to open and how many cookies could not be copied. An address that carried a one-time code is cut back to the site's front page.
+- **The panel's own cookies are only replaced, never cleared**, so a copy that finds nothing, fails or is cancelled first leaves its sign-ins alone. Once writing starts it runs to the end, because stopping partway would mix two sign-ins.
+- **Copying is not site approval.** If Chrome ended on a host the project may not visit yet, the panel asks as it does when a page goes there.
+
+Once copied, a sign-in is like any other in the panel: every tab on that browser profile has it, and so do agents working there.
+
+Limits: cookies only. Sites that keep the sign-in in local storage stay signed out, because sharing those tokens could sign the user out of Chrome. Partitioned cookies can't be set in Electron and are counted as skipped. A site that ties a session to one device, or replaces it on each use, may ask for a new sign-in on either side.
+
 ## Security, unified browser policy, and trusted approvals
 
 1. **Master settings (default off).** Two explicit toggles in `Settings -> Computer & Chrome`: **Control Mac apps** (`enableComputerUse`) and **Control real Chrome** (`enableChromeControl`), matching `DevicesSettings.tsx`. Turning either off immediately revokes active grants, detaches Chrome CDP, and terminates the helper.

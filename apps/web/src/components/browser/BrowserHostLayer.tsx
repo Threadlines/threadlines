@@ -44,6 +44,7 @@ import {
   reportBrowserHostPresence,
   unregisterEnvironmentBrowserHost,
 } from "./browserHostClaim";
+import { subscribeToPasskeyTrouble } from "./browserChromeSignInStore";
 import { retainBrowserPermissionSubscription } from "./browserPermissionStore";
 import { discardBrowserRecordingForThread } from "./browserRecorder";
 import { openTabForPage } from "./openInBrowserPanel";
@@ -479,6 +480,7 @@ export function useBrowserPageWatchers(): void {
   }, []);
 
   useEffect(() => retainBrowserPermissionSubscription(), []);
+  useEffect(() => subscribeToPasskeyTrouble(), []);
 }
 
 /**

@@ -36,6 +36,9 @@ import {
   DesktopPreviewPickedElementSchema,
   DesktopPreviewAnnotateInputSchema,
   DesktopPreviewAuthPromptResolutionInputSchema,
+  DesktopPreviewChromeSignInFinishInputSchema,
+  DesktopPreviewChromeSignInFinishResultSchema,
+  DesktopPreviewChromeSignInStartResultSchema,
   DesktopPreviewFlowRecordingResultSchema,
   DesktopPreviewImportCookiesInputSchema,
   DesktopPreviewImportCookiesResultSchema,
@@ -61,6 +64,7 @@ import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import { MAX_COOKIE_IMPORT_BYTES, parseCookieImportFile } from "../../preview/cookieImport.ts";
 import * as PreviewAutomation from "../../preview/PreviewAutomation.ts";
 import * as PreviewAuthPrompts from "../../preview/PreviewAuthPrompts.ts";
+import * as PreviewChromeSignIn from "../../preview/PreviewChromeSignIn.ts";
 import * as PreviewLoopbackProxy from "../../preview/PreviewLoopbackProxy.ts";
 import * as PreviewPermissionPrompts from "../../preview/PreviewPermissionPrompts.ts";
 import * as PreviewProfiles from "../../preview/PreviewProfiles.ts";
@@ -663,6 +667,36 @@ export const previewImportCookies = makeIpcMethod({
       failed,
       hosts: [...parsed.hosts],
     };
+  }),
+});
+
+export const previewStartChromeSignIn = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_START_CHROME_SIGN_IN_CHANNEL,
+  payload: DesktopPreviewTargetSchema,
+  result: DesktopPreviewChromeSignInStartResultSchema,
+  handler: Effect.fn("desktop.ipc.preview.startChromeSignIn")(function* (input) {
+    const signIn = yield* PreviewChromeSignIn.PreviewChromeSignIn;
+    return yield* Effect.tryPromise(() => signIn.start(input.webContentsId));
+  }),
+});
+
+export const previewFinishChromeSignIn = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_FINISH_CHROME_SIGN_IN_CHANNEL,
+  payload: DesktopPreviewChromeSignInFinishInputSchema,
+  result: DesktopPreviewChromeSignInFinishResultSchema,
+  handler: Effect.fn("desktop.ipc.preview.finishChromeSignIn")(function* (input) {
+    const signIn = yield* PreviewChromeSignIn.PreviewChromeSignIn;
+    return yield* Effect.tryPromise(() => signIn.finish(input.webContentsId, input.confirmedSite));
+  }),
+});
+
+export const previewCancelChromeSignIn = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_CANCEL_CHROME_SIGN_IN_CHANNEL,
+  payload: DesktopPreviewTargetSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.cancelChromeSignIn")(function* (input) {
+    const signIn = yield* PreviewChromeSignIn.PreviewChromeSignIn;
+    signIn.cancel(input.webContentsId);
   }),
 });
 

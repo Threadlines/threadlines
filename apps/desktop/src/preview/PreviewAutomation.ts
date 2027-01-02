@@ -101,6 +101,7 @@ import {
   PREVIEW_DIALOG_BINDING,
   type ArmedPreviewDialogResponse,
 } from "./previewDialogScript.ts";
+import { parsePasskeyWatchPayload, passkeyTroubleOf } from "./previewPasskeyWatch.ts";
 import {
   buildAriaSnapshotScript,
   buildInjectedRuntimeScript,
@@ -2961,6 +2962,14 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             return;
           }
           if (method === "Runtime.bindingCalled" && params.name === PREVIEW_DIALOG_BINDING) {
+            const passkey = parsePasskeyWatchPayload(String(params.payload ?? ""));
+            if (passkey !== null) {
+              const trouble = passkeyTroubleOf(contents, passkey.stuck);
+              if (trouble !== null) {
+                sendToApp(contents, IpcChannels.PREVIEW_PASSKEY_TROUBLE_CHANNEL, trouble);
+              }
+              return;
+            }
             const payload = parsePreviewDialogPayload(String(params.payload ?? ""));
             if (payload !== null) {
               const dialogState = dialogStateOf(webContentsId);

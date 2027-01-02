@@ -55,6 +55,7 @@ import * as DesktopScreenCapture from "./screenCapture/DesktopScreenCapture.ts";
 import * as DesktopControlServer from "./computerUse/DesktopControlServer.ts";
 import * as PreviewAutomation from "./preview/PreviewAutomation.ts";
 import * as PreviewAuthPrompts from "./preview/PreviewAuthPrompts.ts";
+import * as PreviewChromeSignIn from "./preview/PreviewChromeSignIn.ts";
 import * as PreviewPermissionPrompts from "./preview/PreviewPermissionPrompts.ts";
 import * as PreviewLoopbackProxy from "./preview/PreviewLoopbackProxy.ts";
 import * as PreviewCacheBudget from "./preview/PreviewCacheBudget.ts";
@@ -393,6 +394,7 @@ const desktopWindowLayer = DesktopWindow.layer.pipe(
   Layer.provideMerge(PreviewPermissionPrompts.layer),
   Layer.provideMerge(PreviewAutomation.layer),
   Layer.provideMerge(PreviewAuthPrompts.layer),
+  Layer.provideMerge(PreviewChromeSignIn.layer),
   Layer.provideMerge(PreviewPopups.layer),
   // Beneath the window and the automation, which both ask whose a page is.
   Layer.provideMerge(PreviewScopes.layer),

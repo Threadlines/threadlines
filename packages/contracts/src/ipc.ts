@@ -400,6 +400,7 @@ import {
 } from "./baseSchemas.ts";
 import { AuthBearerBootstrapResult, AuthSessionState, AuthWebSocketTokenResult } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
+import { ChromeBrowserId } from "./computerUse.ts";
 import { EditorId } from "./editor.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import {
@@ -1130,6 +1131,81 @@ export const DesktopPreviewImportCookiesResultSchema = Schema.Struct({
   hosts: Schema.Array(Schema.String),
 });
 export type DesktopPreviewImportCookiesResult = typeof DesktopPreviewImportCookiesResultSchema.Type;
+
+/**
+ * "Sign in with Chrome": the user signs in to the tab's site in their own
+ * browser, and that site's cookies are copied into the tab. Started only from
+ * the app's own window; no agent tool reaches it.
+ */
+export const DesktopPreviewChromeSignInStartResultSchema = Schema.Union([
+  /** The page is open in the browser, and the user is signing in there. */
+  Schema.Struct({
+    status: Schema.Literal("waiting"),
+    site: Schema.String,
+    browserLabel: Schema.String,
+  }),
+  /** The browser's remote debugging switch is off, or Threadlines may not read its folder. */
+  Schema.Struct({
+    status: Schema.Literals(["debugging-off", "folder-blocked"]),
+    browserId: ChromeBrowserId,
+    browserLabel: Schema.String,
+  }),
+  /** The browser is closed, or the user did not allow the connection. */
+  Schema.Struct({
+    status: Schema.Literals(["not-running", "not-allowed"]),
+    browserLabel: Schema.String,
+  }),
+  Schema.Struct({ status: Schema.Literals(["no-browser", "unsupported", "cancelled"]) }),
+]);
+export type DesktopPreviewChromeSignInStartResult =
+  typeof DesktopPreviewChromeSignInStartResultSchema.Type;
+
+export const DesktopPreviewChromeSignInFinishInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  /** The other site the user agreed to copy, after an `other-site` answer. */
+  confirmedSite: Schema.optionalKey(Schema.String),
+});
+export type DesktopPreviewChromeSignInFinishInput =
+  typeof DesktopPreviewChromeSignInFinishInputSchema.Type;
+
+export const DesktopPreviewChromeSignInFinishResultSchema = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("copied"),
+    site: Schema.String,
+    browserLabel: Schema.String,
+    /** Where the tab should go now. */
+    url: Schema.String,
+    /** Cookies the in-app browser could not take. */
+    skipped: Schema.Number,
+  }),
+  /** The browser is on another site now. Nothing was copied. */
+  Schema.Struct({
+    status: Schema.Literal("other-site"),
+    site: Schema.String,
+    expectedSite: Schema.String,
+  }),
+  /** No cookies for the site, or a page that has none to copy. Still waiting. */
+  Schema.Struct({
+    status: Schema.Literals(["nothing-to-copy", "unsupported-page"]),
+    site: Schema.String,
+  }),
+  /** The browser closed, the sign-in timed out, or another one replaced it. */
+  Schema.Struct({ status: Schema.Literal("ended") }),
+]);
+export type DesktopPreviewChromeSignInFinishResult =
+  typeof DesktopPreviewChromeSignInFinishResultSchema.Type;
+
+/** A page's passkey request failed or is going unanswered in the in-app browser. */
+export const DesktopPreviewPasskeyTroubleSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  /** The host the tab is showing, which a pop-up's request is reported against too. */
+  host: Schema.String,
+  /** The site "Sign in with Chrome" would open for the tab. */
+  site: Schema.String,
+  /** False once a request reported as unanswered went through after all. */
+  stuck: Schema.Boolean,
+});
+export type DesktopPreviewPasskeyTrouble = typeof DesktopPreviewPasskeyTroubleSchema.Type;
 
 /**
  * The in-app browser profile a project's tabs run in: the one its
@@ -2201,6 +2277,17 @@ export interface DesktopBridge {
   previewImportCookies?: (
     input: DesktopPreviewImportCookiesInput,
   ) => Promise<DesktopPreviewImportCookiesResult>;
+  /** Opens the tab's page in the user's own browser so they can sign in there. */
+  previewStartChromeSignIn?: (
+    input: DesktopPreviewTarget,
+  ) => Promise<DesktopPreviewChromeSignInStartResult>;
+  /** Copies the site's sign-in from that browser into the tab. */
+  previewFinishChromeSignIn?: (
+    input: DesktopPreviewChromeSignInFinishInput,
+  ) => Promise<DesktopPreviewChromeSignInFinishResult>;
+  previewCancelChromeSignIn?: (input: DesktopPreviewTarget) => Promise<void>;
+  /** Fires when a page's passkey request fails; see `DesktopPreviewPasskeyTroubleSchema`. */
+  onPreviewPasskeyTrouble?: (listener: (event: DesktopPreviewPasskeyTrouble) => void) => () => void;
   /** Starts passive isolated-world flow event recording on a preview tab. */
   previewClip?: (input: DesktopPreviewClip) => Promise<string>;
   previewStartFlowRecording?: (input: DesktopPreviewTarget) => Promise<void>;
