@@ -505,6 +505,8 @@ export interface ProjectionSnapshotQueryShape {
    */
   readonly getThreadShellById: (
     threadId: ThreadId,
+    /** Set to false to skip the line totals query and return a null cumulativeDiffStat. */
+    options?: { readonly includeDiffStat?: boolean },
   ) => Effect.Effect<Option.Option<OrchestrationThreadShell>, ProjectionRepositoryError>;
 
   /**
