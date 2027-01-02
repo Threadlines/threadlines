@@ -19,6 +19,7 @@ import {
   ProjectionTurnById,
   ProjectionTurnRepository,
   type ProjectionTurnRepositoryShape,
+  ProjectionTurnState,
 } from "../Services/ProjectionTurns.ts";
 
 const ProjectionTurnDbRowSchema = ProjectionTurn.mapFields(
@@ -264,6 +265,26 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
       `,
   });
 
+  // Session updates can outrun the checkpoint queue. Keep pending captures
+  // until a later turn has finished with a checkpoint of its own.
+  const getEarlierTurn = SqlSchema.findOneOption({
+    Request: GetProjectionTurnByTurnIdInput,
+    Result: Schema.Struct({ state: ProjectionTurnState }),
+    execute: ({ threadId, turnId }) =>
+      sql`
+        SELECT candidate.state
+        FROM projection_turns candidate
+        JOIN projection_threads thread ON thread.thread_id = candidate.thread_id
+        JOIN projection_turns latest
+          ON latest.thread_id = thread.thread_id AND latest.turn_id = thread.latest_turn_id
+        WHERE candidate.thread_id = ${threadId} AND candidate.turn_id = ${turnId}
+          AND candidate.row_id < latest.row_id
+          AND latest.state IN ('completed', 'error', 'interrupted')
+          AND latest.checkpoint_turn_count IS NOT NULL
+          AND latest.checkpoint_status IN ('ready', 'error')
+      `,
+  });
+
   const clearCheckpointTurnConflictRow = SqlSchema.void({
     Request: ClearCheckpointTurnConflictInput,
     execute: ({ threadId, turnId, checkpointTurnCount }) =>
@@ -360,6 +381,17 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
       ),
     );
 
+  const getStateBeforeLatest: ProjectionTurnRepositoryShape["getStateBeforeLatest"] = (input) =>
+    getEarlierTurn(input).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionTurnRepository.getStateBeforeLatest:query",
+          "ProjectionTurnRepository.getStateBeforeLatest:decodeRow",
+        ),
+      ),
+      Effect.map(Option.map((row) => row.state)),
+    );
+
   const clearCheckpointTurnConflict: ProjectionTurnRepositoryShape["clearCheckpointTurnConflict"] =
     (input) =>
       clearCheckpointTurnConflictRow(input).pipe(
@@ -380,6 +412,7 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
     deletePendingTurnStartByThreadId,
     listByThreadId,
     getByTurnId,
+    getStateBeforeLatest,
     clearCheckpointTurnConflict,
     deleteByThreadId,
   } satisfies ProjectionTurnRepositoryShape;
