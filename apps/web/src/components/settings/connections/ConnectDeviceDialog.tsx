@@ -88,6 +88,13 @@ function Notice(props: {
   );
 }
 
+/** A code nobody used shouldn't stay live after the dialog is gone. */
+function cancelInvite(invite: RelayOpenInvite): void {
+  void getPrimaryEnvironmentConnection()
+    .client.relay.cancelInvite({ inviteId: invite.inviteId })
+    .catch(() => undefined);
+}
+
 /**
  * "Connect a device" on the computer with the projects: shows a 6-digit code
  * for computers and a QR code for phones, then asks the owner to Allow a typed
@@ -106,15 +113,22 @@ export function ConnectDeviceDialog(props: {
   const [respondError, setRespondError] = useState<string | null>(null);
   const nowMs = useRelativeTimeTick(1_000);
   const inviteRef = useRef<RelayOpenInvite | null>(null);
+  /** The code being made, if the dialog still wants it. */
+  const wantedRef = useRef<object | null>(null);
 
   const createInvite = useCallback(async () => {
+    const wanted = {};
+    wantedRef.current = wanted;
     setInviteState({ kind: "creating" });
     setRespondError(null);
     try {
       const invite = await getPrimaryEnvironmentConnection().client.relay.createInvite();
+      // Closed, or asked for again, while it was being made.
+      if (wantedRef.current !== wanted) return cancelInvite(invite);
       inviteRef.current = invite;
       setInviteState({ kind: "ready", invite });
     } catch (error) {
+      if (wantedRef.current !== wanted) return;
       inviteRef.current = null;
       setInviteState({ kind: "error", message: errorMessage(error, "Couldn't make a code.") });
     }
@@ -132,12 +146,8 @@ export function ConnectDeviceDialog(props: {
   const close = () => {
     const openInvite = inviteRef.current;
     inviteRef.current = null;
-    // A code nobody used shouldn't stay live after the dialog is gone.
-    if (openInvite && request?.state !== "approved") {
-      void getPrimaryEnvironmentConnection()
-        .client.relay.cancelInvite({ inviteId: openInvite.inviteId })
-        .catch(() => undefined);
-    }
+    wantedRef.current = null;
+    if (openInvite && request?.state !== "approved") cancelInvite(openInvite);
     onOpenChange(false);
   };
 
@@ -199,7 +209,7 @@ export function ConnectDeviceDialog(props: {
     body = (
       <Notice tone="warn" title="Couldn't make a code.">
         {inviteState.message} If this keeps happening, devices on the same network can still connect
-        with Same network under Connection options.
+        with Same network, in Settings › Connections › Connection options.
       </Notice>
     );
     footer = (
@@ -272,7 +282,7 @@ export function ConnectDeviceDialog(props: {
   } else if (request?.state === "approved") {
     body = (
       <Notice tone="done" title={`${request.joiner.label} can now use this computer.`}>
-        It's listed under Devices using this computer. Remove its access there any time.
+        It's listed in Settings › Connections. Remove its access there any time.
       </Notice>
     );
     footer = (

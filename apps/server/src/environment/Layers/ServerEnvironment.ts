@@ -121,6 +121,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       setupTelemetry: true,
       firstChatTelemetry: true,
       nextStepsTelemetry: true,
+      fleetStepsTelemetry: true,
       whatsNewTelemetry: true,
       recentAgentFolders: true,
       scheduledTasks: true,

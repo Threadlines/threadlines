@@ -137,6 +137,8 @@ const makeComputer = Effect.gen(function* () {
   const revoked: Array<string> = [];
   /** Links whose agents lost what they were allowed to read here. */
   const readsDropped: Array<string> = [];
+  /** The anonymous counts. */
+  const counted: Array<readonly [string, Readonly<Record<string, unknown>> | undefined]> = [];
   /** Links whose unlink still owes stops. */
   const owed = new Set<string>();
   /** What the next drains do: wait for a signal first, or fall short. */
@@ -210,6 +212,10 @@ const makeComputer = Effect.gen(function* () {
   }
   const services = Layer.mergeAll(
     Layer.succeedContext(context),
+    Layer.succeed(AnalyticsService, {
+      record: (event, properties) => Effect.sync(() => void counted.push([event, properties])),
+      flush: Effect.void,
+    }),
     Layer.succeed(ComputerLinkClient, client),
     Layer.mock(RelayHost)({ admitDirect: () => null }),
     Layer.mock(SessionCredentialService)({
@@ -322,6 +328,7 @@ const makeComputer = Effect.gen(function* () {
     dropped,
     revoked,
     readsDropped,
+    counted,
     owed,
     dropPlan,
     takesLink,
@@ -939,6 +946,81 @@ it.layer(NodeServices.layer)("ComputerLinks names", (it) => {
           { "device-windows": "Windows PC", "device-unconfirmed": "Not Windows" },
         );
       }),
+  );
+
+  it.effect("counts each unlink once per direction, and only the permissions that changed", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(AT) + 2 * 3_600_000);
+      const computer = yield* makeComputer;
+      const links = yield* computer.boot;
+      const windowsId = EnvironmentId.make("env-windows");
+      const back = { ...outboundLink("link-back", windowsId, "Windows PC"), createdAt: AT };
+      const linux = {
+        ...outboundLink("link-linux", EnvironmentId.make("env-linux"), "Linux box"),
+        createdAt: AT,
+      };
+      yield* computer.addLink(back);
+      yield* computer.addLink(linux);
+      const session = yield* computer.addInboundLink({
+        deviceId: "device-windows",
+        environmentId: windowsId,
+      });
+
+      const app = { mayLoosenReading: true };
+      const deviceId = "device-windows";
+      yield* links.setAccess({ deviceId, access: "ask" }, app);
+      yield* links.setAccess({ deviceId, access: "allowed", readAccess: "ask" }, app);
+      assert.deepEqual(computer.counted.splice(0), [
+        ["fleet.link.access_changed", { access: "allowed" }],
+      ]);
+
+      // Linux box is off: counted as the unlink begins, and not again when it
+      // is asked for twice at once, once more later, or heard.
+      const unlinkLinux = links.remove({ direction: "outbound", linkId: linux.linkId });
+      yield* Effect.all([unlinkLinux, unlinkLinux], { concurrency: "unbounded" });
+      yield* unlinkLinux;
+      computer.answers.set(linux.linkId, "unlinks");
+      yield* TestClock.adjust(UNLINK_RETRY_EVERY);
+      yield* eventually(
+        Effect.map(computer.hasLink(linux.linkId), (has) => !has),
+        "the unlink finishes",
+      );
+      // Windows PC unlinks both ways.
+      yield* links.unlinkedByPeer({
+        deviceId,
+        sessionId: session,
+        stopRunning: true,
+        reverseTo: windowsId,
+      });
+      yield* eventually(
+        Effect.sync(() => computer.counted.length >= 3),
+        "the link back is counted",
+      );
+      assert.deepEqual(computer.counted, [
+        [
+          "fleet.link.removed",
+          {
+            direction: "outbound",
+            removedFrom: "this_computer",
+            linkAge: "under_1d",
+            otherComputer: "pending",
+          },
+        ],
+        [
+          "fleet.link.removed",
+          { direction: "inbound", removedFrom: "other_computer", linkAge: "under_1d" },
+        ],
+        [
+          "fleet.link.removed",
+          {
+            direction: "outbound",
+            removedFrom: "other_computer",
+            linkAge: "under_1d",
+            otherComputer: "confirmed",
+          },
+        ],
+      ]);
+    }),
   );
 
   it.effect("aggregates anonymous Fleet screen views per client kind and place", () =>

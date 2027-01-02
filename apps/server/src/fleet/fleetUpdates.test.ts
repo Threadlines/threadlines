@@ -93,12 +93,16 @@ it.layer(NodeSqliteClient.layerMemory())("Fleet update rights and receipts", (it
       yield* runMigrations();
       const sql = yield* SqlClient.SqlClient;
       const first = restartHistory(sql, "first");
-      const second = restartHistory(sql, "second");
+      const settled: string[] = [];
+      const second = restartHistory(sql, "second", (outcome) =>
+        Effect.sync(() => void settled.push(outcome)),
+      );
       yield* first.record("A", "2");
       assert.equal((yield* first.read("2"))?.outcome, "restarting");
       yield* Effect.flip(first.record("A", "2"));
       assert.equal((yield* second.read("1"))?.outcome, "unconfirmed");
       assert.equal((yield* second.read("2"))?.outcome, "unconfirmed");
+      assert.deepStrictEqual(settled, ["unconfirmed"]);
       yield* second.record("B", "2");
       assert.deepStrictEqual(yield* restartHistory(sql, "third").read("2"), {
         requestId: "B",

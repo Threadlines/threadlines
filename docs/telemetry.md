@@ -117,12 +117,41 @@ Threadlines sends product and reliability events such as:
   per UTC day when relay usage crosses 50%, 80%, or 100% of the daily frame
   allowance or hits a daily limit (`host_daily`, `relay_busy`, or
   `hooks_daily`), when an outbound Fleet computer link is created (whether its
-  end-to-end check succeeded and its allowlisted remote OS platform), once a day
+  end-to-end check succeeded and its allowlisted remote OS platform), when a link
+  is removed (`fleet.link.removed`: its direction, whether this computer or the
+  other one removed it, how long it had lasted as `under_1h`, `under_1d`,
+  `under_7d` or `7d_plus`, and whether the other computer had confirmed), when a
+  link's permissions change (`fleet.link.access_changed`: only the new value of
+  each one that changed, such as `allowed`, `ask` or `off`), once a day
   how many cross-computer Fleet thread starts, sends, and Ask-first approval
   decisions were handled by outcome, and once a day how many times the Fleet
   screen was opened by client device kind and place (never route paths, device
   names, computer names, relay addresses, host/device ids, project names, or
   thread titles);
+- Fleet before and after linking: once per app open, that the Fleet page was
+  shown with no other computer on it (`fleet.empty.shown`: whether a phone is
+  connected and whether connecting one was offered) and which button you clicked
+  there (`fleet.empty.clicked`: `connect_phone`, `connect_computer` or
+  `copy_download`); how the question about linking a newly connected computer
+  ended (`fleet.link_step.ended`: `linked`, `failed`, `not_now`, `closed`,
+  `closed_while_connecting`, `closed_while_linking`, `too_old` or `not_asked`);
+  and what you picked once they were linked (`fleet.linked.clicked`:
+  `move_threads`, `new_thread` or `add_project`). These come only from the app on
+  the computer itself, not from a phone or the hosted app. Never a computer's,
+  device's or project's name;
+- updates made through Fleet: when one is scheduled for when the computer is idle
+  (`fleet.update.scheduled`: `app` or `agent`, and for how many hours), when a
+  computer restarts for an app update (`fleet.update.restarting`: now or when
+  idle, and whether it was forced past running work), and how each update ended
+  (`fleet.update.finished`: `updated`, `failed`, `refused`, `unconfirmed`,
+  `canceled`, `expired`, `revoked` or `changed`). An agent updated with its own
+  Update now button is counted only with the agent installs and updates above.
+  Never the agent, the computer or an error message;
+- disk space cleared: from the Storage page (`storage.cleared`: which of its
+  fixed kinds of storage, how many were cleared, skipped or failed, and the
+  megabytes freed) and by the size limit on build files
+  (`storage.limit.cleared`: how many worktrees and the megabytes freed). Never a
+  path, project or branch name;
 - thread moves between linked computers when a move finishes or aborts:
   outcome, abort code if aborted, whether it was a room, family, batch, or
   queued move, whether live work was interrupted, whether a parent link or
@@ -233,7 +262,8 @@ Threadlines sends product and reliability events such as:
   count, single-agent thread count and multi-agent room counts (total rooms,
   2-agent rooms, and 3+ agent rooms, excluding deleted and moved-away threads),
   lead chat count, projects with a brief, project notes, extra accounts,
-  outbound and inbound linked computers, paired devices by kind (phones,
+  outbound and inbound linked computers, how many of the inbound ones are set to
+  Allowed or Off, paired devices by kind (phones,
   tablets, browsers, and remote desktop clients), enabled scheduled/event tasks,
   connected outside agents and assistants, how many themes are kept in the theme
   library, and whether devices and restart continuation are enabled.

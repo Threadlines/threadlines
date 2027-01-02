@@ -12,7 +12,12 @@ import {
 import type { EnvironmentId, ScopedThreadRef } from "@threadlines/contracts";
 import { type ReactNode, useEffect, useState } from "react";
 
-import { APP_BASE_NAME, APP_DISPLAY_NAME, DESKTOP_DOWNLOAD_URL } from "../branding";
+import {
+  APP_BASE_NAME,
+  APP_DISPLAY_NAME,
+  DESKTOP_DOWNLOAD_ADDRESS,
+  DESKTOP_DOWNLOAD_URL,
+} from "../branding";
 import { desktopAppThreadLink, tryDesktopAppLinkOnce } from "../desktopAppLinks";
 import {
   useSavedEnvironmentRegistryStore,
@@ -340,7 +345,7 @@ const PAIRING_STEPS = [
           target="_blank"
           rel="noopener noreferrer"
         >
-          threadlines.dev/download
+          {DESKTOP_DOWNLOAD_ADDRESS}
         </a>
       </>
     ),

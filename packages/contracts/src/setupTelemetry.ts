@@ -23,6 +23,25 @@ export type FirstChatSuggestion = typeof FirstChatSuggestion.Type;
 const GettingStartedStep = Schema.Literals(["answer", "second_agent", "another_thread", "phone"]);
 export type GettingStartedStep = typeof GettingStartedStep.Type;
 
+/**
+ * How the step after a computer connects ended. `closed_while_connecting`: before
+ * the question could show. `closed`: the question was there and got no answer.
+ * `closed_while_linking`: Link was pressed, and its result came after.
+ * `too_old`: the other computer's version can't link. `not_asked`: there was
+ * nothing to ask (already linked, or no second computer).
+ */
+const FleetLinkStepOutcome = Schema.Literals([
+  "linked",
+  "failed",
+  "not_now",
+  "closed",
+  "closed_while_connecting",
+  "closed_while_linking",
+  "too_old",
+  "not_asked",
+]);
+export type FleetLinkStepOutcome = typeof FleetLinkStepOutcome.Type;
+
 export const SetupTelemetryEvent = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("step_shown"),
@@ -98,6 +117,24 @@ export const SetupTelemetryEvent = Schema.Union([
       "set_up_schedule",
       "close_schedule",
     ]),
+  }),
+  // Fleet with no other computer in it yet, and what it offers.
+  Schema.Struct({
+    kind: Schema.Literal("fleet_empty_shown"),
+    /** A phone or tablet is already connected. */
+    hasPhone: Schema.Boolean,
+    /** This window may let a phone in, so connecting one was offered. */
+    phoneOffered: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("fleet_empty_clicked"),
+    action: Schema.Literals(["connect_phone", "connect_computer", "copy_download"]),
+  }),
+  // Once per computer connected: how the question to link it ended.
+  Schema.Struct({ kind: Schema.Literal("fleet_link_step_ended"), outcome: FleetLinkStepOutcome }),
+  Schema.Struct({
+    kind: Schema.Literal("fleet_linked_clicked"),
+    action: Schema.Literals(["move_threads", "new_thread", "add_project"]),
   }),
 ]);
 export type SetupTelemetryEvent = typeof SetupTelemetryEvent.Type;

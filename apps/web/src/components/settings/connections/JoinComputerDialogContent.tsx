@@ -2,9 +2,16 @@
  * The body of "Connect to a computer" (JoinComputerDialog.tsx): the code,
  * the other ways to connect, and what happens once a computer connects.
  */
-import type { EnvironmentId } from "@threadlines/contracts";
+import type { EnvironmentId, FleetLinkStepOutcome } from "@threadlines/contracts";
 import { ChevronRightIcon, CircleCheckIcon, ClockIcon, TriangleAlertIcon } from "lucide-react";
-import { type ReactNode, type SyntheticEvent, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type SyntheticEvent,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 
 import type { ComputerLinkTarget } from "~/environments/links/computerLinks";
 import { usePrimaryEnvironmentId } from "~/environments/primary";
@@ -21,7 +28,9 @@ import {
 } from "~/environments/runtime";
 import { isHostedStaticApp } from "~/hostedPairing";
 import { cn } from "~/lib/utils";
-import { NewComputerLinkStep, useNewComputerLinkPartners } from "./NewComputerLinkStep";
+import { recordFleetStep } from "../../fleet/fleetStepTelemetry";
+import { DownloadAddress } from "./DownloadAddress";
+import { NewComputerLinkStep, useNewComputerLinkOffer } from "./NewComputerLinkStep";
 import { OtherWaysToConnect } from "./OtherWaysToConnect";
 import { Button } from "../../ui/button";
 import { Spinner } from "../../ui/spinner";
@@ -176,38 +185,101 @@ const submitCodeJoinViaPrimaryServer: SubmitCodeJoinViaServer = async (input) =>
   }
 };
 
+/** How long the connection gets before the step stops waiting to ask about linking. */
+const LINK_QUESTION_WAIT_MS = 15_000;
+
 /**
  * The step after a computer connects: the link question when it applies
  * (both computers connected and taking links), else the plain "Connected".
+ * The question needs the connection open, which follows a moment after the
+ * other computer's Allow, so until then it says so and offers no Done.
  */
 function ConnectedStep({
   computer,
   connectedNote,
-  plainNote,
+  onOutcome,
   onClose,
 }: {
   readonly computer: ComputerLinkTarget;
   readonly connectedNote: string;
-  readonly plainNote: ReactNode;
+  /** How the link question stands, for when the dialog closes. */
+  readonly onOutcome: (outcome: FleetLinkStepOutcome) => void;
   readonly onClose: () => void;
 }) {
-  const { ready, partners, choosePartner } = useNewComputerLinkPartners(computer);
-  if (ready && partners.length > 0) {
+  const offer = useNewComputerLinkOffer(computer);
+  // Once asked, the question stays: linking itself leaves nothing to ask, and
+  // a connection that drops meanwhile says so when Link is pressed.
+  const [asked, setAsked] = useState<Extract<typeof offer, { status: "ask" }> | null>(null);
+  const [gaveUpWaiting, setGaveUpWaiting] = useState(false);
+  if (
+    offer.status === "ask" &&
+    offer !== asked &&
+    (asked !== null || offer.linksKnown || gaveUpWaiting)
+  ) {
+    setAsked(offer);
+  }
+
+  const connecting = asked === null && (offer.status === "connecting" || offer.status === "ask");
+  useEffect(() => {
+    if (!connecting) return;
+    const timer = setTimeout(() => setGaveUpWaiting(true), LINK_QUESTION_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [connecting]);
+
+  const standing: FleetLinkStepOutcome =
+    asked !== null
+      ? "closed"
+      : connecting
+        ? "closed_while_connecting"
+        : offer.status === "too-old"
+          ? "too_old"
+          : "not_asked";
+  const noteStanding = useEffectEvent(onOutcome);
+  useEffect(() => noteStanding(standing), [standing]);
+
+  if (asked !== null) {
     return (
       <NewComputerLinkStep
         newComputer={computer}
-        partners={partners}
-        choosePartner={choosePartner}
+        partners={asked.partners}
+        choosePartner={asked.choosePartner}
         connectedNote={connectedNote}
+        onOutcome={onOutcome}
         onClose={onClose}
       />
+    );
+  }
+  if (connecting && !gaveUpWaiting) {
+    return (
+      <>
+        <DialogPanel>
+          <Notice tone="done" title={connectedNote}>
+            <span className="flex items-center gap-2">
+              <Spinner className="size-3.5" />
+              Finishing the connection
+            </span>
+          </Notice>
+        </DialogPanel>
+        <DialogFooter className="items-center">
+          <span className="flex-1" />
+          <Button size="sm" variant="outline" onClick={onClose}>
+            Close
+          </Button>
+        </DialogFooter>
+      </>
     );
   }
   return (
     <>
       <DialogPanel>
         <Notice tone="done" title={connectedNote}>
-          {plainNote}
+          {offer.status === "connecting"
+            ? offer.newComputerConnected
+              ? "Its projects are in your sidebar now. You can link it from its page in Fleet."
+              : "Its projects will show up in your sidebar once it finishes connecting. Then you can link it from its page in Fleet."
+            : offer.status === "too-old"
+              ? `Its projects are in your sidebar now. To move threads between it and ${offer.partner.label}, update Threadlines on ${offer.outdated.label}, then link them in Fleet.`
+              : "Its projects are in your sidebar now."}
         </Notice>
       </DialogPanel>
       <DialogFooter className="items-center">
@@ -225,8 +297,7 @@ function ConnectedStep({
  * 2-digit number while it decides, and the computer joins this app's
  * computers. The older paths (address and pairing code, SSH on the desktop
  * app) sit behind "Other ways to connect". Once it is connected, the dialog
- * asks whether the agents on it and on the app's other computer may start
- * work on each other.
+ * asks whether to link it with the app's other computer.
  */
 export function JoinComputerDialog(props: {
   readonly open: boolean;
@@ -245,6 +316,8 @@ export function JoinComputerDialog(props: {
   const [showOtherWays, setShowOtherWays] = useState(false);
   /** A computer added another way (address, SSH): it is connected already. */
   const [addedOtherWay, setAddedOtherWay] = useState<ComputerLinkTarget | null>(null);
+  /** How the link question stands, once a computer connected; counted when the dialog closes. */
+  const linkStep = useRef<FleetLinkStepOutcome | null>(null);
   const outcome = useRelayJoinStore((state) =>
     environmentId ? (state.byEnvironmentId[environmentId] ?? null) : null,
   );
@@ -260,6 +333,8 @@ export function JoinComputerDialog(props: {
       setEnvironmentId(null);
       setShowOtherWays(false);
       setAddedOtherWay(null);
+      // An answer that came after the last one closed was counted then.
+      linkStep.current = null;
     }
   }, [open]);
 
@@ -289,7 +364,15 @@ export function JoinComputerDialog(props: {
     }
   };
 
+  const noteLinkStep = (outcome: FleetLinkStepOutcome) => {
+    linkStep.current = outcome;
+  };
+
   const close = () => {
+    if (linkStep.current !== null) {
+      recordFleetStep({ kind: "fleet_link_step_ended", outcome: linkStep.current });
+      linkStep.current = null;
+    }
     if (environmentId && outcome && outcome.state !== "waiting") {
       useRelayJoinStore.getState().dismiss(environmentId);
     }
@@ -312,7 +395,7 @@ export function JoinComputerDialog(props: {
       <ConnectedStep
         computer={addedOtherWay}
         connectedNote={`Connected to ${addedOtherWay.label}.`}
-        plainNote="Its projects are in your sidebar now."
+        onOutcome={noteLinkStep}
         onClose={close}
       />
     );
@@ -364,11 +447,7 @@ export function JoinComputerDialog(props: {
       <ConnectedStep
         computer={{ environmentId, label: runtime?.descriptor?.label ?? hostLabel }}
         connectedNote={`Connected to ${hostLabel}.`}
-        plainNote={
-          runtime?.connectionState === "connected"
-            ? "Its projects are in your sidebar now."
-            : "Its projects will show up in your sidebar in a moment."
-        }
+        onOutcome={noteLinkStep}
         onClose={close}
       />
     );
@@ -439,8 +518,9 @@ export function JoinComputerDialog(props: {
               <p className="text-xs text-destructive-foreground">{error}</p>
             ) : (
               <p className="text-xs leading-relaxed text-muted-foreground">
-                Find it on the computer with your projects: Settings › Connections ›{" "}
-                <span className="font-medium text-foreground">Connect a device</span>.
+                On the other computer, open Threadlines and go to Settings › Connections ›{" "}
+                <span className="font-medium text-foreground">Connect a device</span>. Not installed
+                there yet? Get it at <DownloadAddress />
               </p>
             )}
             <div className="space-y-3 pt-1">
@@ -462,8 +542,12 @@ export function JoinComputerDialog(props: {
               {showOtherWays ? (
                 <OtherWaysToConnect
                   hosted={hosted}
+                  // The first to connect, when two were started: the step is about that one.
                   onConnected={(record) =>
-                    setAddedOtherWay({ environmentId: record.environmentId, label: record.label })
+                    setAddedOtherWay(
+                      (current) =>
+                        current ?? { environmentId: record.environmentId, label: record.label },
+                    )
                   }
                 />
               ) : null}

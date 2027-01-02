@@ -22,7 +22,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import type { ClearInput, ClearOutcome, StorageSource } from "./catalog/source.ts";
 import { makeSavedState } from "./savedState.ts";
-import { makeStorageJobs, type StorageJobsDeps } from "./storageJobs.ts";
+import { makeStorageJobs, type StorageClearSummary, type StorageJobsDeps } from "./storageJobs.ts";
 import { type Measured, StorageMeasureError } from "./StorageMeasure.ts";
 
 const MB = 1_000_000;
@@ -142,37 +142,41 @@ describe("clearing", () => {
     Effect.gen(function* () {
       const cleared: string[] = [];
       const seen: Array<ReadonlySet<string> | null> = [];
-      const { jobs, disk, scanned, finished } = yield* setUp([
-        {
-          id: "npm",
-          mb: 100,
-          clear: () =>
-            Effect.sync(() => {
-              cleared.push("npm");
-              disk.free += 100 * MB;
-              return { status: "done", freedBytes: 100 * MB };
-            }),
-        },
-        {
-          id: "trees",
-          mb: 60,
-          parts: { a: 40, b: 20 },
-          clear: ({ partIds }) =>
-            Effect.sync(() => {
-              cleared.push("trees");
-              seen.push(partIds);
-              disk.free += 40 * MB;
-              return { status: "done", freedBytes: 40 * MB, clearedPartIds: ["a"] };
-            }),
-        },
-        {
-          id: "pip",
-          mb: 5,
-          clear: () =>
-            Effect.succeed({ status: "skipped", freedBytes: null, message: "pip is running." }),
-        },
-        { id: "broken", mb: 5, clear: () => Effect.die(new Error("no")) },
-      ]);
+      const summary = yield* Deferred.make<StorageClearSummary>();
+      const { jobs, disk, scanned, finished } = yield* setUp(
+        [
+          {
+            id: "npm",
+            mb: 100,
+            clear: () =>
+              Effect.sync(() => {
+                cleared.push("npm");
+                disk.free += 100 * MB;
+                return { status: "done", freedBytes: 100 * MB };
+              }),
+          },
+          {
+            id: "trees",
+            mb: 60,
+            parts: { a: 40, b: 20 },
+            clear: ({ partIds }) =>
+              Effect.sync(() => {
+                cleared.push("trees");
+                seen.push(partIds);
+                disk.free += 40 * MB;
+                return { status: "done", freedBytes: 40 * MB, clearedPartIds: ["a"] };
+              }),
+          },
+          {
+            id: "pip",
+            mb: 5,
+            clear: () =>
+              Effect.succeed({ status: "skipped", freedBytes: null, message: "pip is running." }),
+          },
+          { id: "broken", mb: 5, clear: () => Effect.die(new Error("no")) },
+        ],
+        { cleared: (done) => Effect.asVoid(Deferred.succeed(summary, done)) },
+      );
       const { scanId } = yield* scanned;
       yield* jobs.run({
         scanId,
@@ -198,6 +202,13 @@ describe("clearing", () => {
         ],
       );
       assert.strictEqual(job?.items[2]?.message, "pip is running.");
+      assert.deepStrictEqual(yield* Deferred.await(summary), {
+        sources: ["source-broken", "source-npm", "source-pip", "source-trees"],
+        doneCount: 2,
+        skippedCount: 1,
+        failedCount: 1,
+        freedBytes: 140 * MB,
+      });
       const rows = new Map(report?.items.map((item) => [item.id, item]));
       assert.deepStrictEqual(rows.get("npm")?.cleared, { freedBytes: 100 * MB });
       assert.deepStrictEqual(

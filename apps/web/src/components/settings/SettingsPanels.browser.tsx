@@ -18,7 +18,9 @@ import {
   type DesktopUpdateState,
   type EnvironmentApi,
   ChatReadGrantId,
+  ComputerLinkId,
   type LocalApi,
+  OrchestrationShellSnapshot,
   OutsideAgentConnectionId,
   OutsideAgentRequestId,
   type OutsideAgentAssistantSignIn,
@@ -60,6 +62,7 @@ import { scopeThreadRef, scopedThreadKey } from "@threadlines/client-runtime";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
@@ -118,6 +121,7 @@ import {
   receiveChatReads,
 } from "../../environments/chatReads/chatReads";
 import { DeviceRenameDialogHost } from "../DeviceRenameDialog";
+import { closeMoveThreadsDialog, MoveThreadsDialogHost } from "../MoveThreadsDialog";
 import { ComputerConnectionGroup } from "../fleet/ComputerConnectionGroup";
 import { OutsideAgentsHost } from "../outsideAgents/OutsideAgentsHost";
 import { AgentInstructionsSettingsPanel } from "./AgentInstructionsSettings";
@@ -133,6 +137,7 @@ import { ThreadCpuUsageSection } from "./ThreadCpuUsageSection";
 import { AppearanceSettingsPanel } from "./AppearanceSettings";
 import { GeneralSettingsPanel, ProviderSettingsPanel, useSettingsRestore } from "./SettingsPanels";
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
+import { InboxThreadsProvider } from "../../hooks/useInboxThreads";
 import { usePlaceArrival } from "../../hooks/usePlaceArrival";
 import { useLocalNetworkAccessStore } from "../../localNetworkAccess";
 import { SidebarProvider } from "../ui/sidebar";
@@ -596,6 +601,8 @@ const projectContextHarness = vi.hoisted(() => {
   };
   return harness;
 });
+
+const decodeShellSnapshot = Schema.decodeUnknownSync(OrchestrationShellSnapshot);
 
 const relayAccessHarness = vi.hoisted(() => {
   let snapshot: RelayAccessSnapshot | null = null;
@@ -1539,6 +1546,23 @@ describe("GeneralSettingsPanel observability", () => {
     await vi.waitFor(() => {
       expect(relayAccessHarness.client.cancelInvite).toHaveBeenCalledWith({
         inviteId: "invite-1",
+      });
+    });
+
+    // Closed while the code is still being made: it's cancelled as it arrives.
+    let finishMaking: (invite: ReturnType<typeof makeRelayInvite>) => void = () => {};
+    relayAccessHarness.client.createInvite.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishMaking = resolve;
+      }),
+    );
+    await page.getByRole("button", { name: "Connect a device", exact: true }).click();
+    await expect.element(page.getByText("Making a code")).toBeInTheDocument();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    finishMaking({ ...makeRelayInvite(), inviteId: RelayInviteId.make("invite-2") });
+    await vi.waitFor(() => {
+      expect(relayAccessHarness.client.cancelInvite).toHaveBeenLastCalledWith({
+        inviteId: "invite-2",
       });
     });
   });
@@ -2623,7 +2647,11 @@ describe("GeneralSettingsPanel observability", () => {
       ...createBaseServerConfig().environment,
       environmentId,
       label,
-      capabilities: { ...createBaseServerConfig().environment.capabilities, computerLinks: true },
+      capabilities: {
+        ...createBaseServerConfig().environment.capabilities,
+        computerLinks: true,
+        threadMoveBatch: true,
+      },
     });
     const connectedRuntime = (environmentId: EnvironmentId, label: string) => ({
       connectionState: "connected",
@@ -2666,7 +2694,10 @@ describe("GeneralSettingsPanel observability", () => {
     // Its only computer: nothing to link with, so no question.
     mounted = await renderWithTestRouter(
       <TestAppProviders>
-        <ConnectComputerDialogHost />
+        <InboxThreadsProvider>
+          <ConnectComputerDialogHost />
+          <MoveThreadsDialogHost />
+        </InboxThreadsProvider>
       </TestAppProviders>,
     );
     let dialog = await addWindows();
@@ -2674,13 +2705,68 @@ describe("GeneralSettingsPanel observability", () => {
       .element(dialog.getByText("Connected to Windows PC.", { exact: true }))
       .toBeInTheDocument();
     await expect
-      .element(dialog.getByText("Let agents on these computers start work on each other?"))
+      .element(dialog.getByRole("button", { name: "Link (Ask first)", exact: true }))
       .not.toBeInTheDocument();
     await dialog.getByRole("button", { name: "Done", exact: true }).click();
 
-    // With Mac saved too: the question, naming Mac, and Link makes both directions.
+    // With Mac saved too, and Windows PC on a version from before links: what to do about it.
     savedComputersHarness.registryById[mac] = savedRecord(mac, "Mac");
     savedComputersHarness.runtimeById[mac] = connectedRuntime(mac, "Mac");
+    useStore.getState().syncServerShellSnapshot(
+      decodeShellSnapshot({
+        snapshotSequence: 1,
+        projects: [],
+        threads: [
+          {
+            id: "thread-on-mac",
+            projectId: "project-on-mac",
+            title: "Fix the installer",
+            modelSelection: { instanceId: "codex", model: "gpt-5" },
+            runtimeMode: "auto",
+            branch: null,
+            worktreePath: null,
+            latestTurn: null,
+            createdAt: "2036-04-07T00:00:00.000Z",
+            updatedAt: "2036-04-07T00:00:00.000Z",
+            session: null,
+            latestUserMessageAt: null,
+            hasPendingApprovals: false,
+            hasPendingUserInput: false,
+            hasActionableProposedPlan: false,
+          },
+        ],
+        updatedAt: "2036-04-07T00:00:00.000Z",
+      }),
+      mac,
+    );
+    onTestFinished(() => {
+      closeMoveThreadsDialog();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    });
+    const olderDescriptor = linksDescriptor(windows, "Windows PC");
+    savedComputersHarness.addSavedEnvironment.mockImplementationOnce(async () => {
+      savedComputersHarness.patchRuntime(windows, {
+        descriptor: {
+          ...olderDescriptor,
+          capabilities: { ...olderDescriptor.capabilities, computerLinks: false },
+        },
+      });
+      return savedRecord(windows, "Windows PC");
+    });
+    dialog = await addWindows();
+    await expect.element(dialog.getByText(/update Threadlines on Windows PC/)).toBeInTheDocument();
+    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+
+    // On this version, its connection still opening and Mac's too: no Done to
+    // press past the question.
+    savedComputersHarness.patchRuntime(mac, { connectionState: "connecting" });
+    savedComputersHarness.addSavedEnvironment.mockImplementationOnce(async () => {
+      savedComputersHarness.patchRuntime(windows, {
+        connectionState: "connecting",
+        descriptor: null,
+      });
+      return savedRecord(windows, "Windows PC");
+    });
     const invite = (environmentId: EnvironmentId, label: string) => ({
       hostId: RelayHostId.make(`host-${environmentId}`),
       relayOrigin: "https://relay.example.test",
@@ -2692,18 +2778,54 @@ describe("GeneralSettingsPanel observability", () => {
       label,
       expiresAt: "2036-04-07T00:10:00.000Z",
     });
+    // Each computer's own links arrive before its accept answers, as they do for real.
     const clientFor = (environmentId: EnvironmentId, label: string) => ({
       createInvite: vi.fn(async () => invite(environmentId, label)),
-      accept: vi.fn(async () => ({ state: "active" })),
+      accept: vi.fn(async ({ invite: to }: { invite: ReturnType<typeof invite> }) => {
+        useComputerLinksStore.getState().put(environmentId, {
+          outbound: [
+            {
+              linkId: ComputerLinkId.make(`link-${environmentId}`),
+              remoteEnvironmentId: to.environmentId,
+              remoteLabel: to.label,
+              remotePlatform: null,
+              state: "active",
+              connection: "idle",
+              route: null,
+              createdAt: "2036-04-07T00:00:00.000Z",
+              lastConnectedAt: null,
+              lastError: null,
+            },
+          ],
+          inbound: [],
+          pending: [],
+        });
+        return { state: "active" };
+      }),
     });
     const macClient = clientFor(mac, "Mac");
     const windowsClient = clientFor(windows, "Windows PC");
     __setComputerLinksClientForTests(mac, macClient as unknown as ComputerLinksClient);
     __setComputerLinksClientForTests(windows, windowsClient as unknown as ComputerLinksClient);
     dialog = await addWindows();
-    await expect
-      .element(dialog.getByText("Let agents on these computers start work on each other?"))
-      .toBeInTheDocument();
+    const finishing = dialog.getByText("Finishing the connection");
+    const done = dialog.getByRole("button", { name: "Done", exact: true });
+    await expect.element(finishing).toBeInTheDocument();
+    await expect.element(done).not.toBeInTheDocument();
+    savedComputersHarness.patchRuntime(windows, connectedRuntime(windows, "Windows PC"));
+    await expect.element(finishing).toBeInTheDocument();
+    await expect.element(done).not.toBeInTheDocument();
+    // Both open, but neither has said which links it has: they could be linked already.
+    savedComputersHarness.patchRuntime(mac, connectedRuntime(mac, "Mac"));
+    await expect.element(finishing).toBeInTheDocument();
+    await expect.element(dialog.getByText("Link Mac and Windows PC?")).not.toBeInTheDocument();
+
+    // Known: the question, naming both, and Link makes both directions.
+    for (const computer of [mac, windows]) {
+      useComputerLinksStore.getState().put(computer, { outbound: [], inbound: [], pending: [] });
+    }
+    await expect.element(dialog.getByText("Link Mac and Windows PC?")).toBeInTheDocument();
+    await expect.element(dialog.getByText(/move threads between them/)).toBeInTheDocument();
     await expect
       .element(dialog.getByRole("combobox", { name: "Link with" }))
       .toMatchTextContent("Mac");
@@ -2712,7 +2834,12 @@ describe("GeneralSettingsPanel observability", () => {
       expect(windowsClient.accept).toHaveBeenCalledWith({ invite: invite(mac, "Mac") });
       expect(macClient.accept).toHaveBeenCalledWith({ invite: invite(windows, "Windows PC") });
     });
+
+    // Linked: it says so and offers what the link is for.
+    await expect.element(dialog.getByText("Mac and Windows PC are linked.")).toBeInTheDocument();
+    await dialog.getByRole("button", { name: "Move threads to Windows PC", exact: true }).click();
     await expect.element(dialog).not.toBeInTheDocument();
+    await expect.element(page.getByTestId("move-threads-dialog")).toBeInTheDocument();
   });
 
   it("orders CPU by thread by the last minute's average, not by each refresh", async () => {
