@@ -9,14 +9,14 @@ import { isProcessAlive, signalProcessSilently } from "@threadlines/shared/proce
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toJsonLine } from "./jsonLine.ts";
+import { TEST_TIMEOUT_MS, WAIT_MS } from "./testing/limits.ts";
 import { type ScriptWatcher, startScriptWatcher, watcherExecutable } from "./watcherClient.ts";
 import type { ScriptReport } from "./watcherProtocol.ts";
 
 const isWindows = process.platform === "win32";
 const watcherEntry = fileURLToPath(new URL("./scriptWatcher.ts", import.meta.url));
 const ownerEntry = fileURLToPath(new URL("./testing/scriptOwner.ts", import.meta.url));
-const TEST_TIMEOUT = 60_000;
-const WAIT = { timeout: 25_000, interval: 25 };
+const WAIT = { timeout: WAIT_MS, interval: 25 };
 
 /**
  * A user's program that needs its port to itself. It writes its process id
@@ -179,7 +179,7 @@ describe("the script watcher", () => {
 
       await waitUntilGone(pid!);
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   it(
@@ -200,7 +200,7 @@ describe("the script watcher", () => {
       // On Windows its scripts end with it, however it ends.
       await vi.waitFor(() => expect(watcher.exitCode).toBe(0), WAIT);
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   it(
@@ -216,7 +216,7 @@ describe("the script watcher", () => {
       expect(after).not.toBeNaN();
       expect(isProcessAlive(before!)).toBe(false);
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   it(
@@ -231,7 +231,7 @@ describe("the script watcher", () => {
       const [, edited] = await waitForRuns(2);
       expect(edited).not.toBeNaN();
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   it(
@@ -257,7 +257,7 @@ describe("the script watcher", () => {
         },
       ]);
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   it(
@@ -273,7 +273,7 @@ describe("the script watcher", () => {
       const [, edited] = await waitForRuns(2);
       expect(edited).not.toBeNaN();
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   it(
@@ -289,7 +289,7 @@ describe("the script watcher", () => {
       await waitForRuns(2);
       expect(reports.map(({ id }) => id)).not.toContain("mistyped");
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   it(
@@ -304,7 +304,7 @@ describe("the script watcher", () => {
       expect(isProcessAlive(pid!)).toBe(false);
       expect(lost).toEqual([]);
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   it(
@@ -339,7 +339,7 @@ describe("the script watcher", () => {
         expect.objectContaining({ id: "separator", state: "finished" }),
       );
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 
   // Windows ends them by itself, as it does the program left behind above.
@@ -365,7 +365,7 @@ describe("the script watcher", () => {
       const [, again] = await waitForRuns(2);
       expect(again).not.toBeNaN();
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 });
 
@@ -388,7 +388,7 @@ exec "${process.execPath}" --no-sandbox "$@"
       expect(lost).toEqual([]);
       expect(reports).toContainEqual(expect.objectContaining({ id: "script", state: "finished" }));
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 });
 
@@ -415,7 +415,7 @@ describe("a watcher that ends by itself", () => {
         "failed",
       );
     },
-    TEST_TIMEOUT,
+    TEST_TIMEOUT_MS,
   );
 });
 
