@@ -724,6 +724,8 @@ const make = Effect.gen(function* () {
   ) {
     const { cwd, threadId, thread, turnCount } = context;
     const roots = [cwd, yield* Effect.promise(() => safeRealPath(cwd))];
+    const commitOf = (checkpointRef: CheckpointRef) =>
+      checkpointStore.resolveCheckpointCommit({ cwd, checkpointRef });
     const snapshotsAroundTurn = snapshotsAroundTurns(context);
     const reported = new Map<string, boolean>();
     for (const checkpoint of thread.checkpoints) {
@@ -732,11 +734,19 @@ const make = Effect.gen(function* () {
       // By its snapshots, because the turn's own file list leaves out what changed
       // while another chat worked in the same folder.
       const snapshots = yield* snapshotsAroundTurn(checkpoint);
-      if (snapshots === null) return [];
+      const after = snapshots?.after ?? (yield* commitOf(checkpoint.checkpointRef));
+      // Without its own starting snapshot, what came between the turns counts too.
+      const before =
+        snapshots?.before ??
+        (yield* commitOf(
+          thread.checkpoints.find((entry) => entry.checkpointTurnCount === checkpointTurnCount - 1)
+            ?.checkpointRef ?? checkpointRefForThreadTurn(threadId, checkpointTurnCount - 1),
+        ));
+      if (!before || !after) return [];
       const changed = yield* checkpointStore.diffCheckpointEntries({
         cwd,
-        fromCommit: snapshots.before,
-        toCommit: snapshots.after,
+        fromCommit: before,
+        toCommit: after,
       });
       const edited = pathsReportedEdited(
         yield* projectionSnapshotQuery.getTurnActivities({ threadId, turnId }, { offThread: true }),
@@ -1201,16 +1211,9 @@ const make = Effect.gen(function* () {
   const getRevertPlan: CheckpointRevertShape["getRevertPlan"] = Effect.fn("getRevertPlan")(
     function* (input) {
       // A chat reads as idle a moment before its last turn's snapshot is taken. Until
-      // then that turn's files would be missing here.
-      if (
-        !(yield* checkpointHandover.dueCapturesTaken(input.threadId, yield* HandoverCaptureWait))
-      ) {
-        return yield* new CheckpointUnavailableError({
-          threadId: input.threadId,
-          turnCount: input.turnCount,
-          detail: "The last turn's changes are still being saved. Try again in a moment.",
-        });
-      }
+      // then that turn's files would be missing here. One that comes later still has
+      // the revert refused.
+      yield* checkpointHandover.awaitDueCaptures(input.threadId, yield* HandoverCaptureWait);
       const contextResult = yield* resolveContext({
         threadId: input.threadId,
         turnCount: input.turnCount,

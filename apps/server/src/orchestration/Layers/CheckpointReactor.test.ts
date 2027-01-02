@@ -3261,6 +3261,38 @@ describe("CheckpointReactor", () => {
     expect(fs.readFileSync(readme, "utf8")).toBe("agent\nuser\n");
   });
 
+  it("goes by the snapshot before when a turn's own starting one is missing", async () => {
+    const { cwd, turn, harness } = await createStagedRevertHarness();
+    const threadId = ThreadId.make("thread-1");
+    const [readme, notes] = [path.join(cwd, "README.md"), path.join(cwd, "notes.txt")];
+    await turn(
+      1,
+      () => {
+        fs.writeFileSync(readme, "agent\n");
+        fs.writeFileSync(notes, "agent\n");
+      },
+      ["README.md", "notes.txt"],
+    );
+    await turn(
+      2,
+      () => {
+        fs.appendFileSync(readme, "agent again\n");
+        fs.appendFileSync(notes, "user\n");
+      },
+      ["README.md"],
+    );
+    for (const ref of [
+      checkpointPreTurnRefForThreadTurn(threadId, asTurnId("turn-2")),
+      checkpointPreTurnRefForThreadTurnCount(threadId, 2),
+    ]) {
+      runGit(cwd, ["update-ref", "-d", ref]);
+    }
+    expect(await harness.getRevertPlan({ threadId, turnCount: 0 })).toMatchObject({
+      files: [["README.md"], ["notes.txt"]],
+      revertPaths: ["README.md"],
+    });
+  });
+
   it("leaves a file unchecked when another chat replaced it during a later turn", async () => {
     const { cwd, turn, harness } = await createStagedRevertHarness();
     const notes = path.join(cwd, "notes.txt");

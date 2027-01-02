@@ -325,18 +325,18 @@ export const checkpointHandover = {
     }),
 
   /**
-   * Waits up to `wait` for the final captures of turns that are over, and closes
-   * none of them. False when one is still to come.
+   * The same wait for someone who only reads: a turn that takes longer stays open,
+   * so its capture can still come.
    */
-  dueCapturesTaken: (threadId: string, wait: Duration.Input) =>
+  awaitDueCaptures: (threadId: string, wait: Duration.Input) =>
     Effect.gen(function* () {
       const gate = yield* gateFor(threadId);
-      const owed = [...gate.due.keys()].flatMap((turnId) => gate.pending.get(turnId) ?? []);
-      const taken = yield* Effect.forEach(owed, (capture) => Deferred.await(capture), {
-        concurrency: "unbounded",
-        discard: true,
-      }).pipe(Effect.timeoutOption(wait));
-      return Option.isSome(taken);
+      for (const [turnId, since] of Array.from(gate.due)) {
+        const owed = gate.pending.get(turnId);
+        if (owed === undefined) continue;
+        const left = since + Duration.toMillis(wait) - (yield* Clock.currentTimeMillis);
+        yield* Deferred.await(owed).pipe(Effect.timeoutOption(Math.max(0, left)));
+      }
     }),
 
   /** Whether the next turn went ahead without this one's capture. */
