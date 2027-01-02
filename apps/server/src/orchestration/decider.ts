@@ -7572,6 +7572,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           workspaceRestoreConfirmed: command.workspaceRestoreConfirmed === true,
           files: command.files,
           expectedTurnId: command.expectedTurnId,
+          expectedCheckpoint: command.expectedCheckpoint,
           createdAt: command.createdAt,
         },
       };

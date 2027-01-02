@@ -227,6 +227,7 @@ export interface OrchestrationIntegrationHarness {
       readonly turnCount: number;
       readonly files: ReadonlyArray<string>;
       readonly expectedTurnId: TurnId | null | undefined;
+      readonly expectedCheckpoint: string | null | undefined;
     },
     never
   >;
@@ -656,11 +657,12 @@ export const makeOrchestrationIntegrationHarness = (
           ),
         ),
       ).pipe(
-        Effect.map(({ expectedTurnId, files = [] }) => ({
+        Effect.map(({ expectedTurnId, expectedCheckpoint, files = [] }) => ({
           type: "thread.checkpoint.revert-files" as const,
           turnCount,
           files: files.flat(),
           expectedTurnId,
+          expectedCheckpoint,
         })),
         Effect.orDie,
       );

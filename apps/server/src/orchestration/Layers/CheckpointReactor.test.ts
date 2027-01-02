@@ -607,6 +607,7 @@ describe("CheckpointReactor", () => {
           turnCount,
           files: (plan.files ?? []).flat(),
           expectedTurnId: plan.expectedTurnId,
+          expectedCheckpoint: plan.expectedCheckpoint,
         };
       },
     };
@@ -3202,6 +3203,90 @@ describe("CheckpointReactor", () => {
     expect(thread.checkpoints).toHaveLength(1);
     expect([fs.readFileSync(readme, "utf8"), runGit(cwd, ["ls-files", "--stage"])]).toEqual(before);
     expect(harness.provider.rollbackConversation).not.toHaveBeenCalled();
+  });
+
+  it("waits for the last turn's snapshot, and refuses a preview from before it", async () => {
+    const { cwd, turn, requestRevert, harness } = await createStagedRevertHarness();
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-2");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const readme = path.join(cwd, "README.md");
+    await turn(1, () => fs.writeFileSync(readme, "agent\n"), ["README.md"]);
+
+    const event = { threadId, turnId, createdAt, provider: ProviderDriverKind.make("codex") };
+    for (const activeTurnId of [turnId, null]) {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`session-${activeTurnId}`),
+          threadId,
+          session: {
+            threadId,
+            status: activeTurnId === null ? "ready" : "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+    }
+    harness.provider.emit({ ...event, type: "turn.started", eventId: EventId.make("start-2") });
+    await waitForGitRefExists(cwd, checkpointPreTurnRefForThreadTurn(threadId, turnId));
+    fs.writeFileSync(path.join(cwd, "made.md"), "agent\n");
+    fs.appendFileSync(readme, "user\n");
+
+    const early = await harness.selectAll(0);
+    await Effect.runPromise(checkpointHandover.finalCaptureDue(threadId, turnId));
+    const waiting = harness.selectAll(0);
+    harness.provider.emit({
+      ...event,
+      type: "turn.completed",
+      eventId: EventId.make("end-2"),
+      payload: { state: "completed" },
+    });
+    const late = await waiting;
+    expect(early.files).toEqual(["README.md"]);
+    expect(late.files).toEqual(["README.md", "made.md"]);
+    expect(early.expectedTurnId).toBe(late.expectedTurnId);
+
+    await requestRevert(early);
+    const { activities, checkpoints } = await waitForThread(harness.readModel, (thread) =>
+      thread.activities.some(({ kind }) => kind.startsWith("checkpoint.revert")),
+    );
+    expect(activities.map(({ kind }) => kind)).toContain("checkpoint.revert.failed");
+    expect(checkpoints).toHaveLength(2);
+    expect(fs.readFileSync(readme, "utf8")).toBe("agent\nuser\n");
+  });
+
+  it("leaves a file unchecked when another chat replaced it during a later turn", async () => {
+    const { cwd, turn, harness } = await createStagedRevertHarness();
+    const notes = path.join(cwd, "notes.txt");
+    await turn(1, () => fs.writeFileSync(notes, "agent\n"), ["notes.txt"]);
+    await turn(2, () => {
+      // With another chat at work, the turn's own file list leaves this out.
+      vi.spyOn(harness.provider.service, "listSessions").mockReturnValue(
+        Effect.succeed([
+          {
+            provider: ProviderDriverKind.make("codex"),
+            status: "running",
+            runtimeMode: "full-access",
+            threadId: ThreadId.make("thread-2"),
+            cwd,
+            activeTurnId: asTurnId("turn-other-active"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ]),
+      );
+      fs.writeFileSync(notes, "the other chat's\n");
+    });
+    expect((await harness.readModel()).threads[0]?.checkpoints[1]?.files).toEqual([]);
+    expect(
+      await harness.getRevertPlan({ threadId: ThreadId.make("thread-1"), turnCount: 0 }),
+    ).toMatchObject({ files: [["notes.txt"]], revertPaths: [] });
   });
 
   it("leaves a selected file alone when something unselected is under its name", async () => {

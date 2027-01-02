@@ -744,6 +744,7 @@ describe("ChatView (full app): right panel and header actions", () => {
               : {
                   files: [["TODO.md"], ["old.md", "new.md"], ["docs/a.md"], ["docs/b.md"]],
                   expectedTurnId: "turn-seen",
+                  expectedCheckpoint: "snapshot-seen",
                 }),
             revertPaths: ["TODO.md", "old.md", "new.md"],
             revertFileCount: 3,
@@ -836,6 +837,7 @@ describe("ChatView (full app): right panel and header actions", () => {
           type: "thread.checkpoint.revert-files",
           files: ["old.md", "new.md", "docs/b.md"],
           expectedTurnId: "turn-seen",
+          expectedCheckpoint: "snapshot-seen",
         },
       ]);
     } finally {

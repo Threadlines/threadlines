@@ -5477,9 +5477,10 @@ const ThreadCheckpointRevertCommand = Schema.Struct({
   threadId: ThreadId,
   turnCount: NonNegativeInt,
   workspaceRestoreConfirmed: Schema.optionalKey(Schema.Boolean),
-  /** The paths left checked in the preview, and the preview's `expectedTurnId`. */
+  /** The paths left checked in the preview, and what the preview says it was made from. */
   files: Schema.optional(Schema.Array(Schema.String)),
   expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  expectedCheckpoint: Schema.optional(Schema.NullOr(Schema.String)),
   createdAt: IsoDateTime,
 });
 
@@ -8567,6 +8568,7 @@ export const ThreadCheckpointRevertRequestedPayload = Schema.Struct({
   workspaceRestoreConfirmed: Schema.optionalKey(Schema.Boolean),
   files: Schema.optional(Schema.Array(Schema.String)),
   expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  expectedCheckpoint: Schema.optional(Schema.NullOr(Schema.String)),
   createdAt: IsoDateTime,
 });
 
@@ -9893,6 +9895,8 @@ export const OrchestrationRevertPlan = Schema.Struct({
   files: Schema.optionalKey(Schema.Array(Schema.Array(Schema.String))),
   /** The latest turn: the revert is refused once there is another. */
   expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  /** The thread's latest snapshot, null when it is missing. The same turn can get a later one. */
+  expectedCheckpoint: Schema.optional(Schema.NullOr(Schema.String)),
   /** The paths to start with checked: the agent reported editing them. */
   revertPaths: Schema.Array(TrimmedNonEmptyString),
   revertFileCount: NonNegativeInt,

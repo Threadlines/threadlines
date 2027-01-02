@@ -24,6 +24,7 @@ import * as Schema from "effect/Schema";
 
 import { CheckpointUnavailableError } from "../Errors.ts";
 import { isGitRepository } from "../../git/Utils.ts";
+import { checkpointHandover, HandoverCaptureWait } from "../../orchestration/checkpointHandover.ts";
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import {
@@ -132,6 +133,7 @@ function emptySelectiveOutcome(
     noopPathCount: 0,
     files: [],
     staged: [],
+    latestCheckpoint: null,
     ...(skippedReason !== undefined ? { skippedReason } : {}),
   };
 }
@@ -717,18 +719,30 @@ const make = Effect.gen(function* () {
    * snapshots can't tell those apart.
    */
   const reportedByAgent = Effect.fn("reportedByAgent")(function* (
-    { cwd, threadId, thread, turnCount }: CheckpointRevertContext,
+    context: CheckpointRevertContext,
     choices: ReadonlyArray<ReadonlyArray<string>>,
   ) {
+    const { cwd, threadId, thread, turnCount } = context;
     const roots = [cwd, yield* Effect.promise(() => safeRealPath(cwd))];
+    const snapshotsAroundTurn = snapshotsAroundTurns(context);
     const reported = new Map<string, boolean>();
-    for (const { turnId, files, checkpointTurnCount } of thread.checkpoints) {
+    for (const checkpoint of thread.checkpoints) {
+      const { turnId, checkpointTurnCount } = checkpoint;
       if (checkpointTurnCount <= turnCount) continue;
+      // By its snapshots, because the turn's own file list leaves out what changed
+      // while another chat worked in the same folder.
+      const snapshots = yield* snapshotsAroundTurn(checkpoint);
+      if (snapshots === null) return [];
+      const changed = yield* checkpointStore.diffCheckpointEntries({
+        cwd,
+        fromCommit: snapshots.before,
+        toCommit: snapshots.after,
+      });
       const edited = pathsReportedEdited(
         yield* projectionSnapshotQuery.getTurnActivities({ threadId, turnId }, { offThread: true }),
         roots,
       );
-      for (const name of files.flatMap(namesOf)) {
+      for (const { path: name } of changed) {
         reported.set(name, edited.has(name) && reported.get(name) !== false);
       }
     }
@@ -1025,6 +1039,7 @@ const make = Effect.gen(function* () {
       noopPathCount: plan.noopPaths.length,
       files: [],
       staged,
+      latestCheckpoint: currentCommit,
     };
 
     if (apply) {
@@ -1066,7 +1081,7 @@ const make = Effect.gen(function* () {
 
   const confirmFiles: CheckpointRevertShape["confirmFiles"] = Effect.fn("confirmFiles")(function* (
     context,
-    { files, expectedTurnId },
+    { files, expectedTurnId, expectedCheckpoint },
   ) {
     const plan = yield* executeSelectiveRevert(context);
     if (plan === null) {
@@ -1075,6 +1090,7 @@ const make = Effect.gen(function* () {
     const selected = new Set(files);
     const reviewed = plan.files.filter((names) => names.every((name) => selected.has(name)));
     return (context.thread.latestTurn?.turnId ?? null) === expectedTurnId &&
+      plan.latestCheckpoint === expectedCheckpoint &&
       reviewed.flat().length === selected.size
       ? planFor(plan, reviewed)
       : {
@@ -1184,6 +1200,17 @@ const make = Effect.gen(function* () {
 
   const getRevertPlan: CheckpointRevertShape["getRevertPlan"] = Effect.fn("getRevertPlan")(
     function* (input) {
+      // A chat reads as idle a moment before its last turn's snapshot is taken. Until
+      // then that turn's files would be missing here.
+      if (
+        !(yield* checkpointHandover.dueCapturesTaken(input.threadId, yield* HandoverCaptureWait))
+      ) {
+        return yield* new CheckpointUnavailableError({
+          threadId: input.threadId,
+          turnCount: input.turnCount,
+          detail: "The last turn's changes are still being saved. Try again in a moment.",
+        });
+      }
       const contextResult = yield* resolveContext({
         threadId: input.threadId,
         turnCount: input.turnCount,
@@ -1232,6 +1259,7 @@ const make = Effect.gen(function* () {
         mode: "selective" as const,
         files,
         expectedTurnId: context.thread.latestTurn?.turnId ?? null,
+        expectedCheckpoint: outcome.latestCheckpoint,
         revertPaths,
         revertFileCount: revertPaths.length,
         conflicts: conflicts.slice(0, MAX_PLAN_TRANSPORT_ITEMS),

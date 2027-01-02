@@ -324,6 +324,21 @@ export const checkpointHandover = {
       }
     }),
 
+  /**
+   * Waits up to `wait` for the final captures of turns that are over, and closes
+   * none of them. False when one is still to come.
+   */
+  dueCapturesTaken: (threadId: string, wait: Duration.Input) =>
+    Effect.gen(function* () {
+      const gate = yield* gateFor(threadId);
+      const owed = [...gate.due.keys()].flatMap((turnId) => gate.pending.get(turnId) ?? []);
+      const taken = yield* Effect.forEach(owed, (capture) => Deferred.await(capture), {
+        concurrency: "unbounded",
+        discard: true,
+      }).pipe(Effect.timeoutOption(wait));
+      return Option.isSome(taken);
+    }),
+
   /** Whether the next turn went ahead without this one's capture. */
   isClosed: (threadId: string, turnId: string) =>
     Effect.map(gateFor(threadId), (gate) => gate.closed.has(turnId)),

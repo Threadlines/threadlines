@@ -60,6 +60,8 @@ export interface SelectiveRevertOutcome {
   readonly unattributedPathCount: number;
   readonly noopPathCount: number;
   readonly skippedReason?: "missing-latest-checkpoint";
+  /** The commit of the thread's latest snapshot, or null when it is missing. */
+  readonly latestCheckpoint: string | null;
   /** On a dry run, every file it can touch, with all names of a renamed one together. */
   readonly files: ReadonlyArray<ReadonlyArray<string>>;
   /** Every path that is staged otherwise than in HEAD. */
@@ -100,11 +102,15 @@ export interface CheckpointRevertShape {
 
   /**
    * Narrow the plan to what the user checked, before anything is written. Resolves to
-   * why not when the thread has another turn since, or a file is no longer in the plan.
+   * why not when the thread has another turn or snapshot since, or a file is no longer in
+   * the plan.
    */
   readonly confirmFiles: (
     context: CheckpointRevertContext,
-    reviewed: Pick<typeof ThreadCheckpointRevertRequestedPayload.Type, "files" | "expectedTurnId">,
+    reviewed: Pick<
+      typeof ThreadCheckpointRevertRequestedPayload.Type,
+      "files" | "expectedTurnId" | "expectedCheckpoint"
+    >,
   ) => Effect.Effect<SelectiveRevertOutcome | { readonly refused: string }, CheckpointServiceError>;
 
   /**
