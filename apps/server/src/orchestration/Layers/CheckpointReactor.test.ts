@@ -1323,6 +1323,155 @@ describe("CheckpointReactor", () => {
     expect(checkpoint?.threadDiffStat).toEqual({ additions: 1, deletions: 1 });
   });
 
+  it("keeps the pending file summary when a later turn is projected before its capture", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const first = asTurnId("initial-turn");
+    const next = asTurnId("provider-check-back");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const provider = ProviderDriverKind.make("codex");
+    const setSession = (id: string, activeTurnId: TurnId | null) =>
+      Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(id),
+          threadId,
+          session: {
+            threadId,
+            status: activeTurnId === null ? "ready" : "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+    const event = { provider, threadId, createdAt };
+    await setSession("first-running", first);
+    harness.provider.emit({
+      ...event,
+      type: "turn.started",
+      eventId: EventId.make("first-started"),
+      turnId: first,
+    });
+    await harness.drain();
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "pending edit\n", "utf8");
+    // The session stream is ahead of the checkpoint queue. The check-back made no edits.
+    await setSession("first-ready", null);
+    await setSession("next-running", next);
+    await setSession("next-ready", null);
+    const latest = async () =>
+      (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+    expect((await latest()).latestTurn?.turnId).toBe(next);
+    harness.provider.emit({
+      ...event,
+      type: "turn.completed",
+      eventId: EventId.make("first-ended"),
+      turnId: first,
+      payload: { state: "completed" },
+    });
+    harness.provider.emit({
+      ...event,
+      type: "turn.started",
+      eventId: EventId.make("next-started"),
+      turnId: next,
+    });
+    harness.provider.emit({
+      ...event,
+      type: "turn.completed",
+      eventId: EventId.make("next-ended"),
+      turnId: next,
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+
+    const thread = await latest();
+    expect(thread.latestTurn?.turnId).toBe(next);
+    expect(
+      thread.checkpoints.find((c) => c.turnId === first)?.files.map((file) => file.path),
+    ).toEqual(["README.md"]);
+  });
+
+  it("refreshes a new turn's early diff before its own session start is projected", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const previous = asTurnId("previous");
+    const turnId = asTurnId("new-with-early-diff");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const provider = ProviderDriverKind.make("codex");
+    const read = async () =>
+      (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("previous-start"),
+      provider,
+      threadId,
+      createdAt,
+      turnId: previous,
+    });
+    await harness.drain();
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.make("previous-end"),
+      provider,
+      threadId,
+      createdAt,
+      turnId: previous,
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("new-start"),
+      provider,
+      threadId,
+      createdAt,
+      turnId,
+    });
+    await harness.drain();
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "early\n", "utf8");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("new-placeholder"),
+        threadId,
+        turnId,
+        completedAt: createdAt,
+        checkpointRef: asCheckpointRef("provider-diff:new"),
+        status: "missing",
+        files: [],
+        checkpointTurnCount: 2,
+        completesTurn: false,
+        createdAt,
+      }),
+    );
+    await harness.drain();
+    const before = await read();
+    expect(before.latestTurn).toMatchObject({ turnId: previous, state: "completed" });
+    expect(before.session?.activeTurnId ?? null).toBeNull();
+    const ref = checkpointRefForThreadTurn(threadId, 2);
+    expect(gitShowFileAtRef(harness.cwd, ref, "README.md")).toBe("early\n");
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "final\n", "utf8");
+
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.make("new-end"),
+      provider,
+      threadId,
+      createdAt,
+      turnId,
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+
+    const after = await read();
+    expect(gitShowFileAtRef(harness.cwd, ref, "README.md")).toBe("final\n");
+    expect(after.latestTurn).toMatchObject({ turnId, state: "completed" });
+    expect(after.checkpoints).toMatchObject([{ turnId: previous }, { turnId }]);
+  });
+
   it("refreshes an early diff checkpoint when the turn completes", async () => {
     const harness = await createHarness({ seedFilesystemCheckpoints: false });
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -1557,6 +1706,9 @@ describe("CheckpointReactor", () => {
     const midReadModel = await harness.readModel();
     const midThread = midReadModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
     expect(midThread?.checkpoints).toHaveLength(0);
+    expect(
+      (await harness.turns(ThreadId.make("thread-1"))).map((turn) => turn.turnId),
+    ).not.toContain("turn-aux");
 
     harness.provider.emit({
       type: "turn.completed",
@@ -2467,6 +2619,91 @@ describe("CheckpointReactor", () => {
     const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
     expect(thread?.checkpoints).toEqual([]);
   });
+
+  it.each([
+    ["failed", "error"],
+    ["completed", "completed"],
+    // Only ingestion ends an interrupted turn. This harness runs the checkpoint reactor alone.
+    ["interrupted", "running"],
+  ] as const)(
+    "keeps a finished replacement's checkpoint after a late %s event",
+    async (state, expected) => {
+      const harness = await createHarness({ seedFilesystemCheckpoints: false });
+      const threadId = ThreadId.make("thread-1");
+      const oldTurn = asTurnId("turn-before-replacement");
+      const replacement = asTurnId("turn-finished-replacement");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const setSession = (id: string, activeTurnId: TurnId | null) =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(id),
+            threadId,
+            session: {
+              threadId,
+              status: activeTurnId === null ? "ready" : "running",
+              providerName: "codex",
+              runtimeMode: "approval-required",
+              activeTurnId,
+              lastError: null,
+              updatedAt: createdAt,
+            },
+            createdAt,
+          }),
+        );
+      await setSession("old-running", oldTurn);
+      await setSession("old-cleared", null);
+      await setSession("next-running", replacement);
+      harness.provider.emit({
+        type: "turn.started",
+        eventId: EventId.make("replacement-started"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId: replacement,
+      });
+      await harness.drain();
+      fs.writeFileSync(path.join(harness.cwd, "replacement.txt"), "replacement edits\n", "utf8");
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.make("replacement-done"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId: replacement,
+        payload: { state: "completed" },
+      });
+      await harness.drain();
+      await setSession("next-ready", null);
+      const read = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+      const before = await read();
+      expect(before.latestTurn).toMatchObject({ turnId: replacement, state: "completed" });
+      expect(before.checkpoints).toMatchObject([{ turnId: replacement }]);
+
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.make("old-failed"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId: oldTurn,
+        payload: { state },
+      });
+      await harness.drain();
+
+      const after = await read();
+      expect(after.latestTurn).toEqual(before.latestTurn);
+      expect(after.checkpoints).toEqual(before.checkpoints);
+      expect(
+        gitShowFileAtRef(harness.cwd, checkpointRefForThreadTurn(threadId, 1), "replacement.txt"),
+      ).toBe("replacement edits\n");
+      expect(gitRefExists(harness.cwd, checkpointRefForThreadTurn(threadId, 2))).toBe(false);
+      expect((await harness.turns(threadId)).find((turn) => turn.turnId === oldTurn)?.state).toBe(
+        expected,
+      );
+    },
+  );
 
   it("continues processing runtime events after a single checkpoint runtime failure", async () => {
     const nonRepositorySessionCwd = fs.mkdtempSync(

@@ -453,7 +453,9 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map(Option.getOrUndefined));
     // Gone since the read above. Without its checkpoints, this turn would
     // count as the first and overwrite that one's snapshot.
-    return context ? { ...thread, checkpoints: context.checkpoints } : undefined;
+    return context
+      ? { ...thread, checkpoints: context.checkpoints, checkpointContext: context }
+      : undefined;
   });
 
   // When the completing turn's diff window opened. The pre-turn baseline is
@@ -969,24 +971,23 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      // When a primary turn is active, only that turn may produce completion
-      // checkpoints. In a room, a completion that arrives after the thread
-      // changed hands is dropped: the checkout already holds the next agent's
-      // edits. The handover barrier (checkpointHandover) covers the capture
-      // that is already under way when the thread changes hands.
-      if (thread.session?.activeTurnId && !sameId(thread.session.activeTurnId, turnId)) {
-        // A turn that a rejected steer or a handover cleared still ends, without a
-        // capture. Ingestion ends a stopped one, and all of them in a checkout without git.
-        const cleared = yield* projectionTurns.getByTurnId({ threadId: thread.id, turnId });
+      // Clearing the session after a replacement finishes does not give the old
+      // turn its checkout back. A capture would make that old turn latest again.
+      const active = thread.session?.activeTurnId;
+      const owner = active ?? thread.latestTurn?.turnId;
+      if (owner && !sameId(owner, turnId)) {
+        const key = { threadId: thread.id, turnId };
+        // When idle, protect a finished replacement's checkpoint. A newer
+        // turn may already have an early diff before its session start.
+        const cleared = active
+          ? yield* projectionTurns.getByTurnId(key).pipe(Effect.map(Option.map((row) => row.state)))
+          : yield* projectionTurns.getStateBeforeLatest(key);
+        // Ingestion owns interrupted turns and checkouts without git.
         if (
           Option.isSome(cleared) &&
-          cleared.value.state === "running" &&
+          cleared.value === "running" &&
           turnEndStateFromRuntime(event.payload.state) !== "interrupted" &&
-          checkoutEndsTurnsWithCheckpoints(
-            yield* projectionSnapshotQuery
-              .getThreadCheckpointContext(thread.id)
-              .pipe(Effect.map(Option.getOrUndefined)),
-          )
+          checkoutEndsTurnsWithCheckpoints(thread.checkpointContext)
         ) {
           yield* settleTurnWithoutCheckpoint({
             threadId: thread.id,
@@ -995,7 +996,8 @@ const make = Effect.gen(function* () {
             createdAt: event.createdAt,
           });
         }
-        return;
+        // An unknown id can be auxiliary while another turn holds the thread.
+        if (active || Option.isSome(cleared)) return;
       }
 
       const projects = yield* resolveThreadProjects(thread.projectId);

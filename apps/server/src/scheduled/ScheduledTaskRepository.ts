@@ -518,6 +518,13 @@ export interface ScheduledTaskRepositoryShape {
     ReadonlyArray<ScheduledRunRow>,
     ScheduledTaskRepositoryError
   >;
+  /** Runs still eligible for launch recovery, in creation order. */
+  readonly listLaunchingRuns: ScheduledTaskRepositoryShape["listWorkingRuns"];
+  /** One reference per active run, including concurrent runs of one task. */
+  readonly listWorkingRunRefs: Effect.Effect<
+    ReadonlyArray<Pick<ScheduledRunRow, "taskId" | "threadId">>,
+    ScheduledTaskRepositoryError
+  >;
   readonly listRunsByThread: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ScheduledRunRow>, ScheduledTaskRepositoryError>;
@@ -1149,6 +1156,27 @@ const make = Effect.gen(function* () {
     [],
   ).pipe(wrap("listWorkingRuns"));
 
+  // Keep the partial index predicate so SQLite can skip finished runs.
+  const listLaunchingRuns: ScheduledTaskRepositoryShape["listLaunchingRuns"] = findRuns(
+    `WHERE status IN ${working} AND status = 'launching' ORDER BY created_at`,
+    [],
+  ).pipe(wrap("listLaunchingRuns"));
+
+  // Membership and capacity checks do not need launch snapshots or results.
+  const listWorkingRunRefs: ScheduledTaskRepositoryShape["listWorkingRunRefs"] = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: Schema.Struct({
+      taskId: ScheduledRunRow.fields.taskId,
+      threadId: ScheduledRunRow.fields.threadId,
+    }),
+    execute: () =>
+      sql.unsafe(
+        `SELECT task_id AS "taskId", thread_id AS "threadId"
+         FROM scheduled_runs WHERE status IN ${working}`,
+        [],
+      ),
+  })(undefined).pipe(wrap("listWorkingRunRefs"));
+
   const listRunsByThread: ScheduledTaskRepositoryShape["listRunsByThread"] = (threadId) =>
     findRuns("WHERE thread_id = ? ORDER BY slot_utc", [threadId]).pipe(wrap("listRunsByThread"));
 
@@ -1352,6 +1380,8 @@ const make = Effect.gen(function* () {
     claimEventRun,
     runSummaries,
     listWorkingRuns,
+    listLaunchingRuns,
+    listWorkingRunRefs,
     listRunsByThread,
     updateRun,
     recordRunFinish,
