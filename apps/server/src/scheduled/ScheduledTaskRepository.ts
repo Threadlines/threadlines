@@ -111,6 +111,8 @@ export const ScheduledRunFinish = Schema.Struct({
   turnId: TurnId,
   /** Present only for a follow-up whose runtime and dispatch both matched. */
   followUpMessageId: Schema.optionalKey(MessageId),
+  /** When a follow-up's latest finish call was recorded. A reply before it always shows. */
+  recordedAt: Schema.optionalKey(IsoDateTime),
   providerCompleted: Schema.optionalKey(Schema.Boolean),
   quietConfirmed: Schema.optionalKey(Schema.Boolean),
   problems: Schema.optionalKey(Schema.Array(ScheduledRunProblem)),
@@ -1278,7 +1280,7 @@ const make = Effect.gen(function* () {
           : undefined;
       const mergedProblems = mergeScheduledRunProblems(existingProblems, input.problems);
       const nextFinish: ScheduledRunFinish = {
-        ...(continued ? { followUpMessageId: input.messageId } : {}),
+        ...(continued ? { followUpMessageId: input.messageId, recordedAt: input.now } : {}),
         nothingToReport: input.nothingToReport,
         summary: input.summary,
         turnId: input.turnId,

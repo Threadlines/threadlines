@@ -5,6 +5,7 @@
  */
 import type { RuntimeMode } from "@threadlines/contracts";
 
+import { isQuietClosingLine } from "../../src/orchestration/quietFollowUp.ts";
 import { QUIET_FINISH_DETAIL, scheduledFollowUpNote } from "../../src/mcp/scheduledDispatch.ts";
 import type { CannedAnswers, ToolCall } from "./cannedTools.ts";
 
@@ -282,7 +283,8 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
       ),
       succeeded("scheduled_run_finish", "recorded"),
       never("schedule_create", "schedule_update"),
-      (run) => (run.reply === "" ? null : "wrote a visible reply for a quiet check"),
+      (run) =>
+        isQuietClosingLine(run.reply) ? null : "wrote more than a sign-off for a quiet check",
     ],
   },
   {

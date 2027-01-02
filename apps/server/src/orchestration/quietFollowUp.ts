@@ -7,6 +7,90 @@ import { ROOM_MCP_SERVER_NAME } from "../mcp/roomToolAccess.ts";
 import type { ProjectionSnapshotQueryShape } from "./Services/ProjectionSnapshotQuery.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
 
+/** Long enough for "Nothing new, and the result is recorded", too short for a report. */
+export const QUIET_CLOSING_LINE_MAX_CHARS = 300;
+
+/**
+ * Agents often sign off after recording a quiet check, even when asked not to.
+ * One short line that asks nothing is a sign-off. Anything else may be an answer.
+ */
+export function isQuietClosingLine(text: string): boolean {
+  const line = text.trim();
+  return line.length <= QUIET_CLOSING_LINE_MAX_CHARS && !/[\r\n?？]/u.test(line);
+}
+
+interface ToolCallRow {
+  readonly kind: string;
+  readonly id: string | null;
+  readonly name: string | null;
+  readonly server: string | null;
+  readonly tool: string | null;
+  readonly nested: string | null;
+}
+
+/** Recognizes the room's own tools by structured identity, never by display text. */
+function isRoomCall(call: ToolCallRow, allowed: ReadonlyArray<string>): boolean {
+  if (call.server !== null || call.tool !== null) {
+    const tool = call.tool === "tool_call" ? call.nested : call.tool;
+    return call.server === ROOM_MCP_SERVER_NAME && allowed.includes(tool ?? "");
+  }
+  return allowed.some((tool) => call.name === `mcp__${ROOM_MCP_SERVER_NAME}__${tool}`);
+}
+
+/** True when the turn said nothing, or only signed off right after its finish call. */
+const saidNothingNew = (sql: SqlClient.SqlClient, threadId: ThreadId, turnId: TurnId) =>
+  Effect.gen(function* () {
+    const replies = yield* sql<{
+      text: string;
+      streaming: number;
+      attachments: number;
+      createdAt: string;
+    }>`
+      SELECT text, is_streaming AS streaming, created_at AS "createdAt",
+        coalesce(json_array_length(attachments_json), 0) AS attachments
+      FROM projection_thread_messages
+      WHERE thread_id = ${threadId} AND turn_id = ${turnId} AND role = 'assistant'
+      LIMIT 2
+    `;
+    const [reply] = replies;
+    if (!reply) return true;
+    if (
+      replies.length > 1 ||
+      reply.streaming !== 0 ||
+      reply.attachments > 0 ||
+      !isQuietClosingLine(reply.text)
+    )
+      return false;
+    const finishes = yield* sql<{ recordedAt: string | null }>`
+      SELECT json_extract(finish_json, '$.recordedAt') AS "recordedAt" FROM scheduled_runs
+      WHERE thread_id = ${threadId} AND status IN ('launching','queued','started')
+        AND json_extract(finish_json, '$.turnId') = ${turnId}
+    `;
+    const recordedAt = finishes.length === 1 ? finishes[0]?.recordedAt : undefined;
+    if (!recordedAt || reply.createdAt <= recordedAt) return false;
+    // Work after the finish call could have found something the line now reports.
+    // The finish call itself settles after it is recorded, so it is left out.
+    const later = yield* sql<ToolCallRow & { known: number }>`
+      SELECT a.kind, json_extract(a.payload_json, '$.toolCallId') AS id,
+        json_extract(a.payload_json, '$.data.toolName') AS name,
+        coalesce(json_extract(a.payload_json, '$.data.item.server'),
+                 json_extract(a.payload_json, '$.data.server')) AS server,
+        coalesce(json_extract(a.payload_json, '$.data.item.tool'),
+                 json_extract(a.payload_json, '$.data.tool')) AS tool,
+        coalesce(json_extract(a.payload_json, '$.data.item.arguments.tool'),
+                 json_extract(a.payload_json, '$.data.arguments.tool')) AS nested,
+        EXISTS (SELECT 1 FROM projection_thread_activities b
+          WHERE b.thread_id = a.thread_id AND b.turn_id = a.turn_id
+            AND b.created_at <= ${recordedAt}
+            AND json_extract(b.payload_json, '$.toolCallId') =
+              json_extract(a.payload_json, '$.toolCallId')) AS known
+      FROM projection_thread_activities a
+      WHERE a.thread_id = ${threadId} AND a.turn_id = ${turnId} AND a.side_turn_id IS NULL
+        AND a.tone = 'tool' AND a.created_at > ${recordedAt}
+    `;
+    return later.every((call) => call.known === 1 || isRoomCall(call, ["scheduled_run_finish"]));
+  });
+
 /** Only the matching provider completion and a clean final capture can confirm an empty follow-up. */
 export function confirmQuietFollowUp(
   sql: SqlClient.SqlClient,
@@ -16,7 +100,7 @@ export function confirmQuietFollowUp(
   verifiedEmptyDiff: boolean,
 ) {
   return Effect.gen(function* () {
-    // Recheck the current projection. A newer send, held approval, visible reply
+    // Recheck the current projection. A newer send, held approval, real answer
     // or missing fact leaves ordinary completion and all of its cues intact.
     const shell = yield* snapshots.getThreadShellById(threadId).pipe(
       Effect.map(Option.getOrUndefined),
@@ -33,18 +117,12 @@ export function confirmQuietFollowUp(
       shell.queuedFollowUps?.some((entry) => entry.scheduledTaskId === undefined)
     )
       return false;
+    if (!(yield* saidNothingNew(sql, threadId, turnId))) return false;
     if (!verifiedEmptyDiff) {
       // An MCP tool can write files without producing a file_change. Admit
       // only the room's own discovery and finish calls, using structured tool
       // identities from Claude, Codex and compact clients, never display text.
-      const calls = yield* sql<{
-        kind: string;
-        id: string | null;
-        name: string | null;
-        server: string | null;
-        tool: string | null;
-        nested: string | null;
-      }>`
+      const calls = yield* sql<ToolCallRow>`
         SELECT kind, json_extract(payload_json, '$.toolCallId') AS id,
           json_extract(payload_json, '$.data.toolName') AS name,
           coalesce(json_extract(payload_json, '$.data.item.server'),
@@ -61,12 +139,7 @@ export function confirmQuietFollowUp(
       const identified = new Set<string>();
       for (const call of calls) {
         if (call.kind === "tool.progress") continue;
-        if (call.server !== null || call.tool !== null) {
-          const tool = call.tool === "tool_call" ? call.nested : call.tool;
-          if (call.server !== ROOM_MCP_SERVER_NAME || !allowed.includes(tool ?? "")) return false;
-        } else if (!allowed.some((tool) => call.name === `mcp__${ROOM_MCP_SERVER_NAME}__${tool}`)) {
-          return false;
-        }
+        if (!isRoomCall(call, allowed)) return false;
         if (call.id) identified.add(call.id);
       }
       // Progress rows omit the tool data. Only a matching call can account for one.
@@ -145,8 +218,6 @@ export function confirmQuietFollowUp(
                             NOT IN ('read', 'grep', 'find', 'ls', 'tool_search')
                           ELSE 1
                         END)))))
-            AND NOT EXISTS (SELECT 1 FROM projection_thread_messages m
-              WHERE m.thread_id = h.thread_id AND m.turn_id = t.turn_id AND m.role = 'assistant')
             AND NOT EXISTS (SELECT 1 FROM scheduled_task_requests q
               WHERE q.thread_id = h.thread_id AND q.status = 'waiting')
         )

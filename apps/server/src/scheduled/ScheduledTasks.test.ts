@@ -21,6 +21,7 @@ import {
   TurnId,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -947,6 +948,13 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
     "checkpoint subscriber",
     "fallback",
     "late answer",
+    "closing line",
+    "answer before finish",
+    "long answer",
+    "answer on two lines",
+    "question after finish",
+    "two closing lines",
+    "answer after more work",
     "left running",
     "blocking input",
     "planning",
@@ -1304,6 +1312,73 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
             createdAt: AT,
           });
         }
+        const recordedAt = (yield* computer.runs(task.id))[0]!.finish!.recordedAt!;
+        const fromFinish = (millis: number) =>
+          DateTime.formatIso(
+            DateTime.add(DateTime.makeUnsafe(recordedAt), { milliseconds: millis }),
+          );
+        const line = "Nothing new, and the result is recorded.";
+        const replies = new Map<string, ReadonlyArray<[text: string, millis: number]>>([
+          ["closing line", [[line, 20]]],
+          ["answer before finish", [[line, -20]]],
+          ["long answer", [["The release notes changed. ".repeat(20), 20]]],
+          ["answer on two lines", [["Two reviews arrived:\n- Fix the title", 20]]],
+          ["question after finish", [["Should I keep checking?", 20]]],
+          [
+            "two closing lines",
+            [
+              [line, 20],
+              ["Done.", 30],
+            ],
+          ],
+          ["answer after more work", [["The build failed.", 20]]],
+        ]).get(scenario);
+        if (replies) {
+          // The finish call settles just after it is recorded, before any sign-off.
+          const tools = ["scheduled_run_finish"];
+          if (scenario === "answer after more work") tools.push("app_guide");
+          for (const tool of tools) {
+            yield* computer.engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(`after-${tool}`),
+              threadId,
+              activity: {
+                id: EventId.make(`after-${tool}`),
+                tone: "tool",
+                kind: "tool.completed",
+                summary: "Tool ran",
+                payload: {
+                  itemType: "mcp_tool_call",
+                  toolCallId: tool,
+                  data: { toolName: `mcp__threadlines_room__${tool}` },
+                },
+                turnId,
+                createdAt: fromFinish(10),
+              },
+              createdAt: fromFinish(10),
+            });
+          }
+          for (const [index, [delta, millis]] of replies.entries()) {
+            const reply = {
+              threadId,
+              turnId,
+              messageId: MessageId.make(`reply-${index}`),
+              createdAt: fromFinish(millis),
+            };
+            yield* computer.engine.dispatch({
+              ...reply,
+              type: "thread.message.assistant.delta",
+              commandId: CommandId.make(`reply-${index}`),
+              delta,
+            });
+            yield* computer.engine.dispatch({
+              ...reply,
+              type: "thread.message.assistant.complete",
+              commandId: CommandId.make(`reply-${index}-end`),
+              completesTurn: false,
+            });
+          }
+        }
         if (scenario === "late answer") {
           yield* computer.engine.dispatch({
             type: "thread.message.assistant.delta",
@@ -1555,6 +1630,7 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
           scenario === "Muse read without git" ||
           scenario === "image read without git" ||
           scenario === "ACP read without git" ||
+          scenario === "closing line" ||
           (checkpoint &&
             scenario !== "open Run card" &&
             scenario !== "child approval" &&
