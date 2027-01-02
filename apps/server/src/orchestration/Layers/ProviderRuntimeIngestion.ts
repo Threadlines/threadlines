@@ -1310,8 +1310,9 @@ const make = Effect.gen(function* () {
   });
 
   const resolveThreadShell = Effect.fn("resolveThreadShell")(function* (threadId: ThreadId) {
+    // Provider events do not use sidebar line totals. Avoid expanding every turn's file list.
     return yield* projectionSnapshotQuery
-      .getThreadShellById(threadId)
+      .getThreadShellById(threadId, { includeDiffStat: false })
       .pipe(Effect.map(Option.getOrUndefined));
   });
 

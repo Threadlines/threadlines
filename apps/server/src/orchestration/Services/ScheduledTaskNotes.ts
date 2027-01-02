@@ -1,6 +1,6 @@
 /**
  * ScheduledTaskNotes - what an agent asked of the scheduled tasks
- * (schedule_create, schedule_update) and the user answered since its last
+ * (schedule_create, schedule_update, schedule_delete) and the user answered since its last
  * turn, as the lines that turn carries. The
  * provider command reactor reads them when it builds a turn and marks them
  * delivered once the provider took it, the way child threads' notes go.

@@ -1,6 +1,6 @@
 {
-  "claudeSystemAppendBytes": 10773,
-  "claudeSystemAppendWithComputerBytes": 11794,
+  "claudeSystemAppendBytes": 10964,
+  "claudeSystemAppendWithComputerBytes": 11985,
   "upFrontTools": [
     "app_guide",
     "ask_user_to_run",
@@ -18,8 +18,8 @@
     "secret_request",
     "show_page"
   ],
-  "upFrontToolDefinitionBytes": 10742,
-  "onDemandToolDefinitionBytes": 32700,
+  "upFrontToolDefinitionBytes": 10708,
+  "onDemandToolDefinitionBytes": 33196,
   "deviceToolDefinitionBytes": 4990,
   "computerUpFrontTools": [
     "chrome_connect",

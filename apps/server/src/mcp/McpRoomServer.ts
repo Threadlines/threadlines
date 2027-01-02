@@ -174,6 +174,7 @@ const ROOM_TOOL_REACH = {
   schedule_list: "project",
   schedule_create: "changes",
   schedule_update: "changes",
+  schedule_delete: "changes",
   // Records that the caller's own scheduled run is done: its own thread only.
   scheduled_run_finish: "own",
   // An answer goes to the caller's own chat, never another agent's thread.
@@ -338,7 +339,9 @@ const makeRoomListingResolver = Effect.gen(function* () {
       // A shared directory cannot identify the chat that would receive a user decision.
       if (
         scope.toolDirectory !== undefined &&
-        (tool === CHOICE_TOOL_NAME || THREAD_ACTION_TOOL_NAMES.some((name) => name === tool))
+        (tool === CHOICE_TOOL_NAME ||
+          tool === "schedule_delete" ||
+          THREAD_ACTION_TOOL_NAMES.some((name) => name === tool))
       )
         continue;
       if (
@@ -481,10 +484,12 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const requests = makeRoomRequestRegistry(yield* Effect.scope);
     const readThread = (threadId: ThreadId) =>
       snapshots.getThreadDetailById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
+    // Schedule and PR watch tools check the caller without loading the chat's history.
+    const readCallerState = (id: ThreadId) =>
+      readThreadState(snapshots, id).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
     const watchPullRequest = makePullRequestWatchHandler({
       watcher: yield* PullRequestAutomationWatcher,
-      readThread: (id) =>
-        readThreadState(snapshots, id).pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
+      readThread: readCallerState,
       isLive: (scope) => mcpSessionRegistry.isLive(scope.sessionKey, scope.generation),
     });
     const askChoice = makeChoiceToolHandler({
@@ -550,8 +555,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const threadHandlers = makeThreadToolHandlers({
       engine,
       readThread,
-      readThreadState: (threadId) =>
-        readThreadState(snapshots, threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
+      readThreadState: readCallerState,
       readThreadShell,
       // The sidebar's snapshot, narrowed to one project: open threads only.
       listProjectThreads: (projectId) =>
@@ -594,7 +598,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     });
     const scheduleHandlers = makeScheduleToolHandlers({
       scheduledTasks: Option.getOrUndefined(scheduledTasks),
-      readThread,
+      readThread: readCallerState,
       threadsMode: settings.getSettings.pipe(
         Effect.map(agentThreadsMode),
         Effect.orElseSucceed(() => "off" as const),
@@ -956,6 +960,10 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
       schedule_update: (input) =>
         changes("schedule_update", input, (scope) =>
           scheduleHandlers.schedule_update(scope, input),
+        ),
+      schedule_delete: (input) =>
+        changes("schedule_delete", input, (scope) =>
+          scheduleHandlers.schedule_delete(scope, input),
         ),
       scheduled_run_finish: (input) =>
         own("scheduled_run_finish", (scope) =>

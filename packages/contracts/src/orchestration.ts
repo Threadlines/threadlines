@@ -3063,6 +3063,8 @@ export type FollowUpDelivery = typeof FollowUpDelivery.Type;
  */
 export const OrchestrationQueuedFollowUp = Schema.Struct({
   messageId: MessageId,
+  /** When the host first received a person's message, before it waited for a turn. */
+  ingestedAt: Schema.optionalKey(IsoDateTime),
   text: Schema.String,
   attachments: Schema.Array(ChatAttachment),
   skills: Schema.optional(ChatSkillReferenceList),
@@ -5086,6 +5088,8 @@ export const ThreadFollowUpSubmitCommand = Schema.Struct({
    * thread (a question asked since stays open).
    */
   requeued: Schema.optional(Schema.Literal(true)),
+  /** Server only: the original host receipt when a steer goes back into the queue. */
+  requeuedIngestedAt: Schema.optional(IsoDateTime),
   createdAt: IsoDateTime,
 });
 
@@ -5488,11 +5492,16 @@ const ThreadChildrenStopCommand = Schema.Struct({
 });
 
 const ThreadCheckpointRevertCommand = Schema.Struct({
-  type: Schema.Literal("thread.checkpoint.revert"),
+  /** The second restores only `files`. Older servers refuse its name; a field they would ignore. */
+  type: Schema.Literals(["thread.checkpoint.revert", "thread.checkpoint.revert-files"]),
   commandId: CommandId,
   threadId: ThreadId,
   turnCount: NonNegativeInt,
   workspaceRestoreConfirmed: Schema.optionalKey(Schema.Boolean),
+  /** The paths left checked in the preview, and what the preview says it was made from. */
+  files: Schema.optional(Schema.Array(Schema.String)),
+  expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  expectedCheckpoint: Schema.optional(Schema.NullOr(Schema.String)),
   createdAt: IsoDateTime,
 });
 
@@ -8583,6 +8592,9 @@ export const ThreadCheckpointRevertRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   turnCount: NonNegativeInt,
   workspaceRestoreConfirmed: Schema.optionalKey(Schema.Boolean),
+  files: Schema.optional(Schema.Array(Schema.String)),
+  expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  expectedCheckpoint: Schema.optional(Schema.NullOr(Schema.String)),
   createdAt: IsoDateTime,
 });
 
@@ -9904,7 +9916,16 @@ export const OrchestrationRevertPlan = Schema.Struct({
   turnCount: NonNegativeInt,
   currentTurnCount: NonNegativeInt,
   mode: OrchestrationRevertPlanMode,
-  /** Paths that will be reverted (capped for transport). */
+  /**
+   * Every file a selective revert can touch, on disk or staged. Names a rename
+   * ties together are one choice. Absent from older servers.
+   */
+  files: Schema.optionalKey(Schema.Array(Schema.Array(Schema.String))),
+  /** The latest turn: the revert is refused once there is another. */
+  expectedTurnId: Schema.optional(Schema.NullOr(TurnId)),
+  /** The thread's latest snapshot, null when it is missing. The same turn can get a later one. */
+  expectedCheckpoint: Schema.optional(Schema.NullOr(Schema.String)),
+  /** The paths to start with checked: the agent reported editing them. */
   revertPaths: Schema.Array(TrimmedNonEmptyString),
   revertFileCount: NonNegativeInt,
   /** Conflicting paths left untouched (capped for transport). */

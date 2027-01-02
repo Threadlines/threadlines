@@ -5456,7 +5456,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     `,
   });
 
-  const getThreadShellById: ProjectionSnapshotQueryShape["getThreadShellById"] = (threadId) =>
+  const getThreadShellById: ProjectionSnapshotQueryShape["getThreadShellById"] = (
+    threadId,
+    options,
+  ) =>
     Effect.gen(function* () {
       const [threadRow, latestTurnRow, sessionRow, diffStatRow] = yield* Effect.all([
         getActiveThreadShellRowById({ threadId }).pipe(
@@ -5483,14 +5486,16 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             ),
           ),
         ),
-        getThreadDiffStatRow({ threadId }).pipe(
-          Effect.mapError(
-            toPersistenceSqlOrDecodeError(
-              "ProjectionSnapshotQuery.getThreadShellById:getThreadDiffStat:query",
-              "ProjectionSnapshotQuery.getThreadShellById:getThreadDiffStat:decodeRow",
+        options?.includeDiffStat === false
+          ? Effect.succeed(Option.none())
+          : getThreadDiffStatRow({ threadId }).pipe(
+              Effect.mapError(
+                toPersistenceSqlOrDecodeError(
+                  "ProjectionSnapshotQuery.getThreadShellById:getThreadDiffStat:query",
+                  "ProjectionSnapshotQuery.getThreadShellById:getThreadDiffStat:decodeRow",
+                ),
+              ),
             ),
-          ),
-        ),
       ]);
 
       if (Option.isNone(threadRow)) {

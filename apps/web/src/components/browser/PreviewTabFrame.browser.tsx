@@ -1,7 +1,10 @@
+import "../../index.css";
+
 import { scopeThreadRef, scopedThreadKey } from "@threadlines/client-runtime";
 import { EnvironmentId, type ProjectId, ThreadId } from "@threadlines/contracts";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { cdp } from "vite-plus/test/browser";
 import { render } from "vitest-browser-react";
 
 import { resetBrowserLiveStoreForTests, useBrowserLiveStore } from "../../browserLiveStore";
@@ -729,6 +732,74 @@ describe("PreviewTabFrame attach and initial load", () => {
 
       webview.dispatchEvent(new Event("did-navigate"));
       await expect.element(state).not.toBeInTheDocument();
+    } finally {
+      screen.unmount();
+    }
+  });
+
+  it("ends an edge resize when the release is missed, and only starts one on the main button", async () => {
+    window.desktopBridge = {
+      previewAttach: vi.fn(async () => ({
+        url: "about:blank",
+        title: "",
+        loading: false,
+        controlEpoch: 0,
+      })),
+      previewDetach: vi.fn(async () => {}),
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+    const onResize = vi.fn();
+    const tab = { ...makeBrowserTab(), viewport: { width: 200, height: 160 } };
+    const screen = await render(
+      <div style={{ position: "relative", width: 600, height: 400 }}>
+        <PreviewTabFrame
+          tab={tab}
+          threadRef={THREAD}
+          partition={PARTITION}
+          scope={PARTITION}
+          isActive={true}
+          mode="visible"
+          viewport={tab.viewport}
+          zoomFactor={1}
+          colorScheme="dark"
+          onResize={onResize}
+        />
+      </div>,
+    );
+    try {
+      await expect.element(screen.getByTestId("browser-resize-right")).toBeInTheDocument();
+      const handle = screen.getByTestId("browser-resize-right").element();
+      // The page is laid out once its container has been measured.
+      await expect.poll(() => handle.getBoundingClientRect().height).toBe(160);
+      const rect = handle.getBoundingClientRect();
+      const grip = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      const away = { x: grip.x + 60, y: grip.y };
+      const mouse = (
+        type: "mouseMoved" | "mousePressed" | "mouseReleased",
+        point: typeof grip,
+        button: "left" | "right" | "none",
+        buttons: number,
+      ) =>
+        cdp().send("Input.dispatchMouseEvent", { ...point, type, button, buttons, clickCount: 1 });
+      // The full-window layer a drag puts up.
+      const shield = () => document.querySelector(".fixed.inset-0");
+
+      await mouse("mouseMoved", grip, "none", 0);
+      await mouse("mousePressed", grip, "right", 2);
+      await mouse("mouseReleased", grip, "right", 0);
+      expect(shield()).toBeNull();
+
+      await mouse("mousePressed", grip, "left", 1);
+      await expect.poll(shield).not.toBeNull();
+      await mouse("mouseMoved", away, "none", 0);
+      await expect.poll(shield).toBeNull();
+      expect(onResize).not.toHaveBeenCalled();
+
+      await mouse("mouseMoved", grip, "none", 0);
+      await mouse("mousePressed", grip, "left", 1);
+      await mouse("mouseMoved", away, "left", 1);
+      await mouse("mouseReleased", away, "left", 0);
+      await expect.poll(() => onResize.mock.lastCall?.[0]).toEqual({ width: 260, height: 160 });
+      await expect.poll(shield).toBeNull();
     } finally {
       screen.unmount();
     }

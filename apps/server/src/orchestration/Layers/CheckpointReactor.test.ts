@@ -20,6 +20,7 @@ import {
   MessageId,
   ScheduledTaskId,
   type OrchestrationCheckpointFile,
+  type OrchestrationCommand,
   ProjectId,
   ThreadId,
   TurnId,
@@ -571,6 +572,15 @@ describe("CheckpointReactor", () => {
       );
     }
 
+    const getRevertPlan = (input: { threadId: ThreadId; turnCount: number }) =>
+      runtime === null
+        ? Promise.reject(new Error("Harness runtime is unavailable."))
+        : runtime.runPromise(
+            Effect.flatMap(Effect.service(CheckpointRevert), (revert) =>
+              revert.getRevertPlan(input),
+            ),
+          );
+
     return {
       engine,
       snapshotQuery,
@@ -602,14 +612,18 @@ describe("CheckpointReactor", () => {
                 revert.undoTurnPaths({ threadId, edits: [{ turnId, paths }] }),
               ),
             ),
-      getRevertPlan: (input: { threadId: ThreadId; turnCount: number }) =>
-        runtime === null
-          ? Promise.reject(new Error("Harness runtime is unavailable."))
-          : runtime.runPromise(
-              Effect.flatMap(Effect.service(CheckpointRevert), (revert) =>
-                revert.getRevertPlan(input),
-              ),
-            ),
+      getRevertPlan,
+      /** What the dialog sends with every box checked. */
+      selectAll: async (turnCount: number) => {
+        const plan = await getRevertPlan({ threadId: ThreadId.make("thread-1"), turnCount });
+        return {
+          type: "thread.checkpoint.revert-files" as const,
+          turnCount,
+          files: (plan.files ?? []).flat(),
+          expectedTurnId: plan.expectedTurnId,
+          expectedCheckpoint: plan.expectedCheckpoint,
+        };
+      },
     };
   }
 
@@ -1337,6 +1351,155 @@ describe("CheckpointReactor", () => {
     expect(checkpoint?.threadDiffStat).toEqual({ additions: 1, deletions: 1 });
   });
 
+  it("keeps the pending file summary when a later turn is projected before its capture", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const first = asTurnId("initial-turn");
+    const next = asTurnId("provider-check-back");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const provider = ProviderDriverKind.make("codex");
+    const setSession = (id: string, activeTurnId: TurnId | null) =>
+      Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(id),
+          threadId,
+          session: {
+            threadId,
+            status: activeTurnId === null ? "ready" : "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+    const event = { provider, threadId, createdAt };
+    await setSession("first-running", first);
+    harness.provider.emit({
+      ...event,
+      type: "turn.started",
+      eventId: EventId.make("first-started"),
+      turnId: first,
+    });
+    await harness.drain();
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "pending edit\n", "utf8");
+    // The session stream is ahead of the checkpoint queue. The check-back made no edits.
+    await setSession("first-ready", null);
+    await setSession("next-running", next);
+    await setSession("next-ready", null);
+    const latest = async () =>
+      (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+    expect((await latest()).latestTurn?.turnId).toBe(next);
+    harness.provider.emit({
+      ...event,
+      type: "turn.completed",
+      eventId: EventId.make("first-ended"),
+      turnId: first,
+      payload: { state: "completed" },
+    });
+    harness.provider.emit({
+      ...event,
+      type: "turn.started",
+      eventId: EventId.make("next-started"),
+      turnId: next,
+    });
+    harness.provider.emit({
+      ...event,
+      type: "turn.completed",
+      eventId: EventId.make("next-ended"),
+      turnId: next,
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+
+    const thread = await latest();
+    expect(thread.latestTurn?.turnId).toBe(next);
+    expect(
+      thread.checkpoints.find((c) => c.turnId === first)?.files.map((file) => file.path),
+    ).toEqual(["README.md"]);
+  });
+
+  it("refreshes a new turn's early diff before its own session start is projected", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const previous = asTurnId("previous");
+    const turnId = asTurnId("new-with-early-diff");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const provider = ProviderDriverKind.make("codex");
+    const read = async () =>
+      (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("previous-start"),
+      provider,
+      threadId,
+      createdAt,
+      turnId: previous,
+    });
+    await harness.drain();
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.make("previous-end"),
+      provider,
+      threadId,
+      createdAt,
+      turnId: previous,
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("new-start"),
+      provider,
+      threadId,
+      createdAt,
+      turnId,
+    });
+    await harness.drain();
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "early\n", "utf8");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("new-placeholder"),
+        threadId,
+        turnId,
+        completedAt: createdAt,
+        checkpointRef: asCheckpointRef("provider-diff:new"),
+        status: "missing",
+        files: [],
+        checkpointTurnCount: 2,
+        completesTurn: false,
+        createdAt,
+      }),
+    );
+    await harness.drain();
+    const before = await read();
+    expect(before.latestTurn).toMatchObject({ turnId: previous, state: "completed" });
+    expect(before.session?.activeTurnId ?? null).toBeNull();
+    const ref = checkpointRefForThreadTurn(threadId, 2);
+    expect(gitShowFileAtRef(harness.cwd, ref, "README.md")).toBe("early\n");
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "final\n", "utf8");
+
+    harness.provider.emit({
+      type: "turn.completed",
+      eventId: EventId.make("new-end"),
+      provider,
+      threadId,
+      createdAt,
+      turnId,
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+
+    const after = await read();
+    expect(gitShowFileAtRef(harness.cwd, ref, "README.md")).toBe("final\n");
+    expect(after.latestTurn).toMatchObject({ turnId, state: "completed" });
+    expect(after.checkpoints).toMatchObject([{ turnId: previous }, { turnId }]);
+  });
+
   it("refreshes an early diff checkpoint when the turn completes", async () => {
     const harness = await createHarness({ seedFilesystemCheckpoints: false });
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -1598,6 +1761,9 @@ describe("CheckpointReactor", () => {
     const midReadModel = await harness.readModel();
     const midThread = midReadModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
     expect(midThread?.checkpoints).toHaveLength(0);
+    expect(
+      (await harness.turns(ThreadId.make("thread-1"))).map((turn) => turn.turnId),
+    ).not.toContain("turn-aux");
 
     harness.provider.emit({
       type: "turn.completed",
@@ -2611,6 +2777,91 @@ describe("CheckpointReactor", () => {
     expect(thread?.checkpoints).toEqual([]);
   });
 
+  it.each([
+    ["failed", "error"],
+    ["completed", "completed"],
+    // Only ingestion ends an interrupted turn. This harness runs the checkpoint reactor alone.
+    ["interrupted", "running"],
+  ] as const)(
+    "keeps a finished replacement's checkpoint after a late %s event",
+    async (state, expected) => {
+      const harness = await createHarness({ seedFilesystemCheckpoints: false });
+      const threadId = ThreadId.make("thread-1");
+      const oldTurn = asTurnId("turn-before-replacement");
+      const replacement = asTurnId("turn-finished-replacement");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const setSession = (id: string, activeTurnId: TurnId | null) =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(id),
+            threadId,
+            session: {
+              threadId,
+              status: activeTurnId === null ? "ready" : "running",
+              providerName: "codex",
+              runtimeMode: "approval-required",
+              activeTurnId,
+              lastError: null,
+              updatedAt: createdAt,
+            },
+            createdAt,
+          }),
+        );
+      await setSession("old-running", oldTurn);
+      await setSession("old-cleared", null);
+      await setSession("next-running", replacement);
+      harness.provider.emit({
+        type: "turn.started",
+        eventId: EventId.make("replacement-started"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId: replacement,
+      });
+      await harness.drain();
+      fs.writeFileSync(path.join(harness.cwd, "replacement.txt"), "replacement edits\n", "utf8");
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.make("replacement-done"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId: replacement,
+        payload: { state: "completed" },
+      });
+      await harness.drain();
+      await setSession("next-ready", null);
+      const read = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+      const before = await read();
+      expect(before.latestTurn).toMatchObject({ turnId: replacement, state: "completed" });
+      expect(before.checkpoints).toMatchObject([{ turnId: replacement }]);
+
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.make("old-failed"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId: oldTurn,
+        payload: { state },
+      });
+      await harness.drain();
+
+      const after = await read();
+      expect(after.latestTurn).toEqual(before.latestTurn);
+      expect(after.checkpoints).toEqual(before.checkpoints);
+      expect(
+        gitShowFileAtRef(harness.cwd, checkpointRefForThreadTurn(threadId, 1), "replacement.txt"),
+      ).toBe("replacement edits\n");
+      expect(gitRefExists(harness.cwd, checkpointRefForThreadTurn(threadId, 2))).toBe(false);
+      expect((await harness.turns(threadId)).find((turn) => turn.turnId === oldTurn)?.state).toBe(
+        expected,
+      );
+    },
+  );
+
   it("continues processing runtime events after a single checkpoint runtime failure", async () => {
     const nonRepositorySessionCwd = fs.mkdtempSync(
       path.join(os.tmpdir(), "t3-checkpoint-runtime-non-repo-"),
@@ -3165,19 +3416,18 @@ describe("CheckpointReactor", () => {
 
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-sequenced-revert-request-1"),
         threadId: ThreadId.make("thread-1"),
-        turnCount: 1,
+        ...(await harness.selectAll(1)),
         createdAt,
       }),
     );
+    await harness.drain();
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-sequenced-revert-request-0"),
         threadId: ThreadId.make("thread-1"),
-        turnCount: 0,
+        ...(await harness.selectAll(0)),
         createdAt,
       }),
     );
@@ -3200,39 +3450,321 @@ describe("CheckpointReactor", () => {
     const { cwd } = harness;
     const threadId = ThreadId.make("thread-1");
     const createdAt = "2026-01-01T00:00:00.000Z";
-    const turn = async (turnCount: number, edit: () => void) => {
-      const turnId = asTurnId(`turn-${turnCount}`);
+    const turn = async (
+      turnCount: number,
+      edit: () => void,
+      reported: ReadonlyArray<string> = [],
+      turnId = asTurnId(`turn-${turnCount}`),
+    ) => {
       const event = { threadId, turnId, createdAt, provider: ProviderDriverKind.make("codex") };
       harness.provider.emit({
         ...event,
         type: "turn.started",
-        eventId: EventId.make(`start-${turnCount}`),
+        eventId: EventId.make(`start-${turnId}`),
       });
       await waitForGitRefExists(cwd, checkpointPreTurnRefForThreadTurn(threadId, turnId));
       edit();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make(`edited-${turnId}`),
+          threadId,
+          activity: {
+            id: EventId.make(`edited-${turnId}`),
+            tone: "tool",
+            kind: "tool.completed",
+            summary: "File change",
+            payload: {
+              itemType: "file_change",
+              status: "completed",
+              data: { changes: reported.map((name) => ({ path: path.join(cwd, name) })) },
+            },
+            turnId,
+            createdAt,
+          },
+          createdAt,
+        }),
+      );
       harness.provider.emit({
         ...event,
         type: "turn.completed",
-        eventId: EventId.make(`end-${turnCount}`),
+        eventId: EventId.make(`end-${turnId}`),
         payload: { state: "completed" },
       });
       await waitForThread(harness.readModel, (thread) => thread.checkpoints.length === turnCount);
     };
-    const revert = async (workspaceRestoreConfirmed = false) => {
-      await Effect.runPromise(
+    const requestRevert = (
+      input: Partial<
+        Extract<
+          OrchestrationCommand,
+          { type: "thread.checkpoint.revert" | "thread.checkpoint.revert-files" }
+        >
+      >,
+    ) =>
+      Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.checkpoint.revert",
-          commandId: CommandId.make("revert-to-start"),
+          commandId: CommandId.make(`revert-${input.expectedTurnId}`),
           threadId,
-          workspaceRestoreConfirmed,
           turnCount: 0,
+          createdAt,
+          ...input,
+        }),
+      );
+    const revert = async () => {
+      await requestRevert(await harness.selectAll(0));
+      await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
+    };
+    return { cwd, turn, revert, requestRevert, harness };
+  }
+
+  it.each(["README.md", "notes/draft.txt"])(
+    "changes no file but the selected %s, on disk or staged",
+    async (selected) => {
+      const { cwd, turn, requestRevert, harness } = await createStagedRevertHarness();
+      const file = (name: string) => path.join(cwd, name);
+      await turn(
+        1,
+        () => {
+          fs.writeFileSync(file("README.md"), "agent\n");
+          // Meanwhile the user starts a note.
+          fs.mkdirSync(file("notes"));
+          fs.writeFileSync(file("notes/draft.txt"), "Ship on Monday.\n");
+          runGit(cwd, ["add", "notes/draft.txt"]);
+          fs.writeFileSync(file("notes/draft.txt"), "Ship on Friday.\n");
+        },
+        ["README.md"],
+      );
+      expect(
+        await harness.getRevertPlan({ threadId: ThreadId.make("thread-1"), turnCount: 0 }),
+      ).toMatchObject({
+        files: [["README.md"], ["notes/draft.txt"]],
+        revertPaths: ["README.md"],
+      });
+      await requestRevert({ ...(await harness.selectAll(0)), files: [selected] });
+      await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
+
+      const draftStays = selected === "README.md";
+      expect(fs.readFileSync(file("README.md"), "utf8")).toBe(draftStays ? "v1\n" : "agent\n");
+      expect(fs.existsSync(file("notes/draft.txt"))).toBe(draftStays);
+      expect(runGit(cwd, ["diff", "--cached"]).includes("+Ship on Monday.")).toBe(draftStays);
+    },
+  );
+
+  it.each([
+    { reason: "no files were reviewed", detail: "update this app" },
+    { reason: "another turn took the place of the reviewed one", detail: "changed after" },
+    { reason: "a selected file can't be undone any more", detail: "changed after" },
+  ])("reverts nothing when $reason", async ({ reason, detail }) => {
+    const { cwd, turn, requestRevert, harness } = await createStagedRevertHarness();
+    const readme = path.join(cwd, "README.md");
+    await turn(1, () => fs.writeFileSync(readme, "agent\n"), ["README.md"]);
+    runGit(cwd, ["add", "README.md"]);
+    const reviewed = await harness.selectAll(0);
+    if (reason.startsWith("another turn")) {
+      await requestRevert(reviewed);
+      await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
+      await turn(1, () => fs.writeFileSync(readme, "user\n"), [], asTurnId("turn-1-again"));
+      harness.provider.rollbackConversation.mockClear();
+    } else if (reason.startsWith("a selected")) {
+      fs.writeFileSync(readme, "user\n");
+    }
+    const before = [fs.readFileSync(readme, "utf8"), runGit(cwd, ["ls-files", "--stage"])];
+
+    await requestRevert({
+      ...(reason.startsWith("no files") ? {} : reviewed),
+      commandId: CommandId.make("stale-revert"),
+    });
+    const thread = await waitForThread(harness.readModel, ({ activities }) =>
+      activities.some(({ kind }) => kind === "checkpoint.revert.failed"),
+    );
+    const failure = thread.activities.find(({ kind }) => kind === "checkpoint.revert.failed");
+    expect(failure?.payload).toMatchObject({ detail: expect.stringContaining(detail) });
+    expect(thread.checkpoints).toHaveLength(1);
+    expect([fs.readFileSync(readme, "utf8"), runGit(cwd, ["ls-files", "--stage"])]).toEqual(before);
+    expect(harness.provider.rollbackConversation).not.toHaveBeenCalled();
+  });
+
+  it("waits for the last turn's snapshot, and refuses a preview from before it", async () => {
+    const { cwd, turn, requestRevert, harness } = await createStagedRevertHarness();
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-2");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const readme = path.join(cwd, "README.md");
+    await turn(1, () => fs.writeFileSync(readme, "agent\n"), ["README.md"]);
+
+    const event = { threadId, turnId, createdAt, provider: ProviderDriverKind.make("codex") };
+    for (const activeTurnId of [turnId, null]) {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make(`session-${activeTurnId}`),
+          threadId,
+          session: {
+            threadId,
+            status: activeTurnId === null ? "ready" : "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
           createdAt,
         }),
       );
-      await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
-    };
-    return { cwd, turn, revert, harness };
-  }
+    }
+    harness.provider.emit({ ...event, type: "turn.started", eventId: EventId.make("start-2") });
+    await waitForGitRefExists(cwd, checkpointPreTurnRefForThreadTurn(threadId, turnId));
+    fs.writeFileSync(path.join(cwd, "made.md"), "agent\n");
+    fs.appendFileSync(readme, "user\n");
+
+    const early = await harness.selectAll(0);
+    await Effect.runPromise(checkpointHandover.finalCaptureDue(threadId, turnId));
+    const waiting = harness.selectAll(0);
+    harness.provider.emit({
+      ...event,
+      type: "turn.completed",
+      eventId: EventId.make("end-2"),
+      payload: { state: "completed" },
+    });
+    const late = await waiting;
+    expect(early.files).toEqual(["README.md"]);
+    expect(late.files).toEqual(["README.md", "made.md"]);
+    expect(early.expectedTurnId).toBe(late.expectedTurnId);
+
+    await requestRevert(early);
+    const { activities, checkpoints } = await waitForThread(harness.readModel, (thread) =>
+      thread.activities.some(({ kind }) => kind.startsWith("checkpoint.revert")),
+    );
+    expect(activities.map(({ kind }) => kind)).toContain("checkpoint.revert.failed");
+    expect(checkpoints).toHaveLength(2);
+    expect(fs.readFileSync(readme, "utf8")).toBe("agent\nuser\n");
+  });
+
+  it("goes by the snapshot before when a turn's own starting one is missing", async () => {
+    const { cwd, turn, harness } = await createStagedRevertHarness();
+    const threadId = ThreadId.make("thread-1");
+    const [readme, notes] = [path.join(cwd, "README.md"), path.join(cwd, "notes.txt")];
+    await turn(
+      1,
+      () => {
+        fs.writeFileSync(readme, "agent\n");
+        fs.writeFileSync(notes, "agent\n");
+      },
+      ["README.md", "notes.txt"],
+    );
+    await turn(
+      2,
+      () => {
+        fs.appendFileSync(readme, "agent again\n");
+        fs.appendFileSync(notes, "user\n");
+      },
+      ["README.md"],
+    );
+    for (const ref of [
+      checkpointPreTurnRefForThreadTurn(threadId, asTurnId("turn-2")),
+      checkpointPreTurnRefForThreadTurnCount(threadId, 2),
+    ]) {
+      runGit(cwd, ["update-ref", "-d", ref]);
+    }
+    expect(await harness.getRevertPlan({ threadId, turnCount: 0 })).toMatchObject({
+      files: [["README.md"], ["notes.txt"]],
+      revertPaths: ["README.md"],
+    });
+  });
+
+  it("leaves a file unchecked when another chat replaced it during a later turn", async () => {
+    const { cwd, turn, harness } = await createStagedRevertHarness();
+    const notes = path.join(cwd, "notes.txt");
+    await turn(1, () => fs.writeFileSync(notes, "agent\n"), ["notes.txt"]);
+    await turn(2, () => {
+      // With another chat at work, the turn's own file list leaves this out.
+      vi.spyOn(harness.provider.service, "listSessions").mockReturnValue(
+        Effect.succeed([
+          {
+            provider: ProviderDriverKind.make("codex"),
+            status: "running",
+            runtimeMode: "full-access",
+            threadId: ThreadId.make("thread-2"),
+            cwd,
+            activeTurnId: asTurnId("turn-other-active"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ]),
+      );
+      fs.writeFileSync(notes, "the other chat's\n");
+    });
+    expect((await harness.readModel()).threads[0]?.checkpoints[1]?.files).toEqual([]);
+    expect(
+      await harness.getRevertPlan({ threadId: ThreadId.make("thread-1"), turnCount: 0 }),
+    ).toMatchObject({ files: [["notes.txt"]], revertPaths: [] });
+  });
+
+  it("leaves a selected file alone when something unselected is under its name", async () => {
+    const { cwd, turn, requestRevert, harness } = await createStagedRevertHarness();
+    const [readme, draft] = [path.join(cwd, "README.md"), path.join(cwd, "README.md/draft.txt")];
+    await turn(
+      1,
+      () => {
+        // The agent deletes the file. The user starts a folder of that name.
+        fs.rmSync(readme);
+        fs.mkdirSync(readme);
+        fs.writeFileSync(draft, "only here\n");
+        runGit(cwd, ["add", "-A"]);
+      },
+      ["README.md"],
+    );
+    fs.rmSync(readme, { recursive: true });
+    const reviewed = await harness.selectAll(0);
+    expect(reviewed.files).toEqual(["README.md", "README.md/draft.txt"]);
+    await requestRevert({ ...reviewed, files: ["README.md"] });
+    const { activities } = await waitForThread(harness.readModel, (thread) =>
+      thread.activities.some(({ kind }) => kind === "checkpoint.reverted"),
+    );
+    expect(activities.find(({ kind }) => kind === "checkpoint.reverted")?.summary).toBe(
+      "Reverted 0 files; left 1 file alone: README.md",
+    );
+    expect(fs.existsSync(readme)).toBe(false);
+    expect(runGit(cwd, ["diff", "--cached", "--name-status"])).toBe(
+      "D\tREADME.md\nA\tREADME.md/draft.txt\n",
+    );
+  });
+
+  it("offers a renamed file as one choice, as the agent's if it reported every turn", async () => {
+    const { cwd, turn, requestRevert, harness } = await createStagedRevertHarness();
+    const file = (name: string) => path.join(cwd, name);
+    await turn(
+      1,
+      () => {
+        fs.renameSync(file("README.md"), file("DRAFT.md"));
+        fs.writeFileSync(file("both.md"), "agent\n");
+        fs.writeFileSync(file("gone.md"), "agent\n");
+      },
+      ["README.md", "DRAFT.md", "both.md", "gone.md"],
+    );
+    runGit(cwd, ["add", "-A"]);
+    await turn(
+      2,
+      () => {
+        fs.renameSync(file("DRAFT.md"), file("GUIDE.md"));
+        fs.appendFileSync(file("both.md"), "user\n");
+        fs.rmSync(file("gone.md"));
+      },
+      ["DRAFT.md", "GUIDE.md", "gone.md"],
+    );
+    // DRAFT.md and gone.md are only staged.
+    const { files, revertPaths } = await harness.getRevertPlan({
+      threadId: ThreadId.make("thread-1"),
+      turnCount: 0,
+    });
+    expect(files).toEqual([["README.md", "DRAFT.md", "GUIDE.md"], ["both.md"], ["gone.md"]]);
+    expect(revertPaths).toEqual(["README.md", "DRAFT.md", "GUIDE.md", "gone.md"]);
+    await requestRevert({ ...(await harness.selectAll(0)), files: revertPaths });
+    await waitForEvent(harness.engine, (event) => event.type === "thread.reverted");
+    expect(fs.readFileSync(file("both.md"), "utf8")).toBe("agent\nuser\n");
+    expect(runGit(cwd, ["status", "--short"])).toBe("AM both.md\n");
+  });
 
   it.each([
     { kind: "worktree", removed: false },
@@ -3242,11 +3774,11 @@ describe("CheckpointReactor", () => {
   ])(
     "keeps drafts when a $kind is open as a project at preview (removed before confirmation: $removed)",
     async ({ kind, removed }) => {
-      const { cwd, turn, revert, harness } = await createStagedRevertHarness({
+      const { cwd, turn, requestRevert, harness } = await createStagedRevertHarness({
         projectWorkspaceRoot: path.join(os.tmpdir(), "t3-main-project"),
       });
       const readme = path.join(cwd, "README.md");
-      await turn(1, () => fs.writeFileSync(readme, "agent\n"));
+      await turn(1, () => fs.writeFileSync(readme, "agent\n"), ["README.md"]);
       const preview = () =>
         harness.getRevertPlan({ threadId: ThreadId.make("thread-1"), turnCount: 0 });
       const privatePlan = await preview();
@@ -3278,6 +3810,7 @@ describe("CheckpointReactor", () => {
       runGit(folder, ["add", "draft.txt"]);
       fs.writeFileSync(draft, "still editing\n");
       const plan = await preview();
+      const reviewed = await harness.selectAll(0);
       if (removed) {
         await Effect.runPromise(
           harness.engine.dispatch({
@@ -3288,12 +3821,13 @@ describe("CheckpointReactor", () => {
         );
         expect((await preview()).mode).toBe("workspace");
       }
-      // Even confirmation of the earlier whole-worktree preview must respect
-      // a project that opened in the meantime.
-      const confirmed = removed ? plan : privatePlan;
-      await revert(confirmed.mode === "workspace");
+      // A choice of files must not turn into the whole folder, nor the other way round.
+      await requestRevert(removed ? reviewed : { workspaceRestoreConfirmed: true });
+      await waitForThread(harness.readModel, ({ activities }) =>
+        activities.some(({ kind }) => kind.startsWith("checkpoint.revert")),
+      );
 
-      expect(fs.readFileSync(readme, "utf8")).toBe("v1\n");
+      expect(fs.readFileSync(readme, "utf8")).toBe(removed ? "v1\n" : "agent\n");
       expect(fs.readFileSync(draft, "utf8")).toBe("still editing\n");
       expect(runGit(folder, ["show", ":./draft.txt"])).toBe("staged\n");
       expect(plan).toMatchObject({ mode: "selective", revertPaths: ["README.md"] });
@@ -3453,10 +3987,9 @@ describe("CheckpointReactor", () => {
 
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-shared-revert"),
         threadId,
-        turnCount: 1,
+        ...(await harness.selectAll(1)),
         createdAt,
       }),
     );
@@ -3669,10 +4202,9 @@ describe("CheckpointReactor", () => {
 
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-unrecorded-rename-revert"),
         threadId,
-        turnCount: 0,
+        ...(await harness.selectAll(0)),
         createdAt,
       }),
     );
@@ -3772,10 +4304,9 @@ describe("CheckpointReactor", () => {
 
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-conflict-revert"),
         threadId,
-        turnCount: 1,
+        ...(await harness.selectAll(1)),
         createdAt,
       }),
     );
@@ -3873,10 +4404,9 @@ describe("CheckpointReactor", () => {
 
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-hunk-revert"),
         threadId,
-        turnCount: 0,
+        ...(await harness.selectAll(0)),
         createdAt,
       }),
     );
@@ -3964,10 +4494,9 @@ describe("CheckpointReactor", () => {
 
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-eof-append-revert"),
         threadId,
-        turnCount: 0,
+        ...(await harness.selectAll(0)),
         createdAt,
       }),
     );
@@ -4108,10 +4637,9 @@ describe("CheckpointReactor", () => {
 
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-contested-revert"),
         threadId,
-        turnCount: 1,
+        ...(await harness.selectAll(1)),
         createdAt,
       }),
     );
@@ -4221,12 +4749,11 @@ describe("CheckpointReactor", () => {
       mode: "selective",
       turnCount: 1,
       currentTurnCount: 2,
-      revertFileCount: 2,
+      files: [["README.md"], ["created-by-thread.txt"]],
       conflictCount: 0,
       unattributedPathCount: 1,
       hasProviderSession: true,
     });
-    expect([...plan.revertPaths].toSorted()).toEqual(["README.md", "created-by-thread.txt"]);
 
     // Dry run: the workspace is untouched and checkpoints are preserved.
     expect(
@@ -4262,10 +4789,9 @@ describe("CheckpointReactor", () => {
 
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-sessionless-revert"),
         threadId,
-        turnCount: 1,
+        ...(await harness.selectAll(1)),
         createdAt,
       }),
     );
@@ -4309,10 +4835,9 @@ describe("CheckpointReactor", () => {
     }
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-capabilities-revert"),
         threadId,
-        turnCount: 1,
+        ...(await harness.selectAll(1)),
         createdAt,
       }),
     );
@@ -4365,16 +4890,17 @@ describe("CheckpointReactor", () => {
         }),
       );
     }
-    // The checkpoint to restore is gone: the restore fails.
+    runGit(harness.cwd, ["add", "README.md"]);
+    const reviewed = await harness.selectAll(1);
+    // Another Git command holds the index, so nothing can be unstaged.
     if (!stopFails) {
-      runGit(harness.cwd, ["update-ref", "-d", checkpointRefForThreadTurn(threadId, 1)]);
+      fs.writeFileSync(path.join(harness.cwd, ".git/index.lock"), "");
     }
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.checkpoint.revert",
         commandId: CommandId.make("cmd-stop-case-revert"),
         threadId,
-        turnCount: 1,
+        ...reviewed,
         createdAt,
       }),
     );
@@ -4388,6 +4914,7 @@ describe("CheckpointReactor", () => {
     if (stopFails) {
       expect(detail).toContain("couldn't be stopped, so no file was restored");
     } else {
+      expect(detail).toContain("index.lock");
       expect(detail).toContain("no longer remembers the turns after this point");
     }
     // Either way the files are as the agent left them.
@@ -4440,10 +4967,9 @@ describe("CheckpointReactor", () => {
 
       await Effect.runPromise(
         harness.engine.dispatch({
-          type: "thread.checkpoint.revert",
           commandId: CommandId.make("cmd-new-session-revert"),
           threadId,
-          turnCount: 1,
+          ...(await harness.selectAll(1)),
           createdAt,
         }),
       );

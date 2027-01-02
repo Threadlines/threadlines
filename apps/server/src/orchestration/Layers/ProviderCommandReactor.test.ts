@@ -14275,6 +14275,11 @@ describe("ProviderCommandReactor", () => {
     );
     await harness.drain();
 
+    const original = (await harness.readModel()).threads.find(
+      (entry) => entry.id === ThreadId.make("thread-1"),
+    )?.queuedFollowUps?.[0]?.ingestedAt;
+    expect(original).toBeDefined();
+
     harness.steerTurn.mockImplementationOnce(() =>
       Effect.fail(
         new ProviderAdapterRequestError({
@@ -14311,6 +14316,7 @@ describe("ProviderCommandReactor", () => {
     const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
     expect(thread?.queuedFollowUps?.[0]).toMatchObject({
       messageId: asMessageId("queued-with-settings"),
+      ingestedAt: original,
       attachments: [{ id: "att-1", name: "diagram.png" }],
       skills: [{ name: "test-skill", path: "/skills/test-skill/SKILL.md" }],
       modelSelection: customModel,

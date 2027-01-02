@@ -23,7 +23,7 @@ import {
   pullRequestCommentUpdateMutationOptions,
   pullRequestThreadReplyMutationOptions,
   pullRequestThreadResolutionMutationOptions,
-} from "../../lib/pullRequestsReactQuery";
+} from "../../lib/pullRequestWrites";
 import { cn, pluralize } from "../../lib/utils";
 import ChatMarkdown from "../ChatMarkdown";
 import { DiffCommentAnnotation, isCommentSubmitShortcut } from "../diffs/DiffCommentAnnotation";

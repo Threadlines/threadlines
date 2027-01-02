@@ -62,6 +62,7 @@ export const THREADLINES_MCP_TOOL_INVENTORY = {
     "schedule_list",
     "schedule_create",
     "schedule_update",
+    "schedule_delete",
     "scheduled_run_finish",
     "app_guide",
     "setup_status",

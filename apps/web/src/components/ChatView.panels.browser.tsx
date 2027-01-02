@@ -2,6 +2,7 @@ import {
   CommandRequestId,
   EventId,
   ORCHESTRATION_WS_METHODS,
+  OrchestrationGetRevertPlanError,
   MessageId,
   type OrchestrationReadModel,
   type ThreadId,
@@ -9,6 +10,7 @@ import {
   WS_METHODS,
 } from "@threadlines/contracts";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
+import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
 
@@ -720,19 +722,32 @@ describe("ChatView (full app): right panel and header actions", () => {
     }
   });
 
-  it("previews shared-checkout reverts in a styled dialog and shows conflict outcomes", async () => {
+  it("reverts only the files left checked in the preview", async () => {
+    let server: "failing" | "older" | "current" = "failing";
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: createSnapshotForRevertPreview(),
       resolveRpc: (body) => {
         if (body._tag === ORCHESTRATION_WS_METHODS.getRevertPlan) {
+          if (server === "failing") {
+            return Effect.fail(
+              new OrchestrationGetRevertPlanError({ message: "The checkpoint is missing." }),
+            );
+          }
           return {
             threadId: THREAD_ID,
             turnCount: 0,
             currentTurnCount: 1,
             mode: "selective",
-            revertPaths: ["TODO.md", "docs/notes.md"],
-            revertFileCount: 2,
+            ...(server === "older"
+              ? {}
+              : {
+                  files: [["TODO.md"], ["old.md", "new.md"], ["docs/a.md"], ["docs/b.md"]],
+                  expectedTurnId: "turn-seen",
+                  expectedCheckpoint: "snapshot-seen",
+                }),
+            revertPaths: ["TODO.md", "old.md", "new.md"],
+            revertFileCount: 3,
             conflicts: [{ path: "REVERT_TEST.md", reason: "interleaved" }],
             conflictCount: 1,
             unattributedPathCount: 3,
@@ -760,9 +775,27 @@ describe("ChatView (full app): right panel and header actions", () => {
           document.querySelector<HTMLButtonElement>('button[aria-label="Revert to this message"]'),
         "Revert affordance should render on the user message.",
       );
+      const revertCommands = () =>
+        wsRequests.filter(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            (request as { type?: string }).type === "thread.checkpoint.revert-files",
+        );
+      // Without a preview there is nothing to confirm.
       revertButton.click();
+      await expect
+        .element(page.getByText("so nothing was reverted. The checkpoint is missing."))
+        .toBeVisible();
+      // Nor when the server can't say what the files are.
+      server = "older";
+      revertButton.click();
+      await expect
+        .element(page.getByText("so nothing was reverted. Update Threadlines"))
+        .toBeVisible();
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
 
-      // The plan-driven preview renders in the styled in-app dialog.
+      server = "current";
+      revertButton.click();
       const dialog = await waitForElement(
         () =>
           Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).find(
@@ -770,27 +803,25 @@ describe("ChatView (full app): right panel and header actions", () => {
           ) ?? null,
         "Revert preview dialog should open with plan-driven title.",
       );
-      expect(dialog.textContent).toContain("2 files from this thread will be reverted:");
-      expect(dialog.textContent).toContain("TODO.md");
-      expect(dialog.textContent).toContain("docs/notes.md");
+      const box = (name: string) => page.getByRole("checkbox", { name, exact: true });
+      const reported = page.getByRole("group", { name: /^Edited by the agent/ });
+      const unsure = page.getByRole("group", { name: /^The agent didn't report/ });
+      const all = (group: typeof reported) => group.getByRole("checkbox", { name: "All 2 files" });
+      await expect.element(all(reported)).toBeChecked();
+      await expect.element(box("old.md → new.md")).toBeChecked();
+      await expect.element(all(unsure)).not.toBeChecked();
+      await expect.element(box("docs/a.md")).not.toBeChecked();
       expect(dialog.textContent).toContain("1 file with conflicting edits will be left untouched:");
       expect(dialog.textContent).toContain("REVERT_TEST.md");
       expect(dialog.textContent).toContain("interleaved with another session's edits");
-      expect(dialog.textContent).toContain(
-        "Changes from other threads, sessions, and manual edits are preserved.",
-      );
 
-      // The preview was requested over RPC.
-      expect(
-        wsRequests.some((request) => request._tag === ORCHESTRATION_WS_METHODS.getRevertPlan),
-      ).toBe(true);
-
-      // Cancelling closes the dialog without dispatching a revert.
-      const cancelButton = Array.from(dialog.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "Cancel",
-      );
-      expect(cancelButton).toBeDefined();
-      cancelButton?.click();
+      await all(unsure).click();
+      await expect.element(box("docs/a.md")).toBeChecked();
+      await box("docs/a.md").click();
+      await box("TODO.md").click();
+      await expect.element(all(unsure)).toBePartiallyChecked();
+      expect(revertCommands()).toHaveLength(0);
+      await page.getByRole("button", { name: "Revert", exact: true }).click();
       await vi.waitFor(
         () => {
           expect(
@@ -801,13 +832,14 @@ describe("ChatView (full app): right panel and header actions", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
-      expect(
-        wsRequests.some(
-          (request) =>
-            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-            (request as { type?: string }).type === "thread.checkpoint.revert",
-        ),
-      ).toBe(false);
+      expect(revertCommands()).toMatchObject([
+        {
+          type: "thread.checkpoint.revert-files",
+          files: ["old.md", "new.md", "docs/b.md"],
+          expectedTurnId: "turn-seen",
+          expectedCheckpoint: "snapshot-seen",
+        },
+      ]);
     } finally {
       await mounted.cleanup();
     }
@@ -834,6 +866,7 @@ describe("ChatView (full app): right panel and header actions", () => {
       turnCount: 0,
       currentTurnCount: 1,
       mode: "selective",
+      files: [["TODO.md"]],
       revertPaths: ["TODO.md"],
       revertFileCount: 1,
       conflicts: [],
@@ -855,7 +888,7 @@ describe("ChatView (full app): right panel and header actions", () => {
         }
         if (
           body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-          body.type === "thread.checkpoint.revert"
+          body.type === "thread.checkpoint.revert-files"
         ) {
           return revertDispatchPromise;
         }
@@ -982,7 +1015,7 @@ describe("ChatView (full app): right panel and header actions", () => {
             wsRequests.filter(
               (request) =>
                 request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-                (request as { type?: string }).type === "thread.checkpoint.revert",
+                (request as { type?: string }).type === "thread.checkpoint.revert-files",
             ),
           ).toHaveLength(1);
         },
@@ -1019,7 +1052,7 @@ describe("ChatView (full app): right panel and header actions", () => {
       const revertCommands = wsRequests.filter(
         (request) =>
           request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-          (request as { type?: string }).type === "thread.checkpoint.revert",
+          (request as { type?: string }).type === "thread.checkpoint.revert-files",
       ) as Array<{ threadId?: string }>;
       expect(revertCommands).toHaveLength(1);
       expect(revertCommands[0]).toMatchObject({

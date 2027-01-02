@@ -104,6 +104,12 @@ describe("checkpointHandover", () => {
     // Its agent never reports the end. The wait counts from the stop.
     await run(checkpointHandover.finalCaptureDue(thread, "turn-a"));
     await run(Effect.sleep(Duration.millis(60)));
+    // A revert preview goes on too, without closing the turn.
+    const [previewWait] = await run(
+      Effect.timed(checkpointHandover.awaitDueCaptures(thread, Duration.millis(50))),
+    );
+    expect(Duration.toMillis(previewWait)).toBeLessThan(40);
+    expect(await run(checkpointHandover.isClosed(thread, "turn-a"))).toBe(false);
     expect(await timedWait(Duration.millis(50))).toBeLessThan(40);
 
     // The end comes after all, with the next turn already editing: no capture,

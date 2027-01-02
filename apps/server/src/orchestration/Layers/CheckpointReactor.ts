@@ -191,12 +191,12 @@ function selectiveRevertSummary(outcome: SelectiveRevertOutcome): string {
     const suffix = overflow > 0 ? ` and ${overflow} more` : "";
     return `Reverted ${fileCount(outcome.revertedFileCount)}; left ${fileCount(
       outcome.conflicts.length,
-    )} with conflicting edits untouched: ${listed}${suffix}`;
+    )} alone: ${listed}${suffix}`;
   }
   if (outcome.revertedFileCount > 0) {
     return `Reverted ${fileCount(outcome.revertedFileCount)} for this thread`;
   }
-  return "No file changes to revert for this thread";
+  return "No files reverted for this thread";
 }
 
 const make = Effect.gen(function* () {
@@ -455,7 +455,9 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map(Option.getOrUndefined));
     // Gone since the read above. Without its checkpoints, this turn would
     // count as the first and overwrite that one's snapshot.
-    return context ? { ...thread, checkpoints: context.checkpoints } : undefined;
+    return context
+      ? { ...thread, checkpoints: context.checkpoints, checkpointContext: context }
+      : undefined;
   });
 
   // When the completing turn's diff window opened. The pre-turn baseline is
@@ -987,24 +989,23 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      // When a primary turn is active, only that turn may produce completion
-      // checkpoints. In a room, a completion that arrives after the thread
-      // changed hands is dropped: the checkout already holds the next agent's
-      // edits. The handover barrier (checkpointHandover) covers the capture
-      // that is already under way when the thread changes hands.
-      if (thread.session?.activeTurnId && !sameId(thread.session.activeTurnId, turnId)) {
-        // A turn that a rejected steer or a handover cleared still ends, without a
-        // capture. Ingestion ends a stopped one, and all of them in a checkout without git.
-        const cleared = yield* projectionTurns.getByTurnId({ threadId: thread.id, turnId });
+      // Clearing the session after a replacement finishes does not give the old
+      // turn its checkout back. A capture would make that old turn latest again.
+      const active = thread.session?.activeTurnId;
+      const owner = active ?? thread.latestTurn?.turnId;
+      if (owner && !sameId(owner, turnId)) {
+        const key = { threadId: thread.id, turnId };
+        // When idle, protect a finished replacement's checkpoint. A newer
+        // turn may already have an early diff before its session start.
+        const cleared = active
+          ? yield* projectionTurns.getByTurnId(key).pipe(Effect.map(Option.map((row) => row.state)))
+          : yield* projectionTurns.getStateBeforeLatest(key);
+        // Ingestion owns interrupted turns and checkouts without git.
         if (
           Option.isSome(cleared) &&
-          cleared.value.state === "running" &&
+          cleared.value === "running" &&
           turnEndStateFromRuntime(event.payload.state) !== "interrupted" &&
-          checkoutEndsTurnsWithCheckpoints(
-            yield* projectionSnapshotQuery
-              .getThreadCheckpointContext(thread.id)
-              .pipe(Effect.map(Option.getOrUndefined)),
-          )
+          checkoutEndsTurnsWithCheckpoints(thread.checkpointContext)
         ) {
           yield* settleTurnWithoutCheckpoint({
             threadId: thread.id,
@@ -1013,7 +1014,8 @@ const make = Effect.gen(function* () {
             createdAt: event.createdAt,
           });
         }
-        return;
+        // An unknown id can be auxiliary while another turn holds the thread.
+        if (active || Option.isSome(cleared)) return;
       }
 
       const projects = yield* resolveThreadProjects(thread.projectId);
@@ -1638,6 +1640,14 @@ const make = Effect.gen(function* () {
       // Asked for twice (two windows): the first already undid it. Going on
       // would restore files over anything changed since.
       if (cut === null) return;
+      const confirmed =
+        context.mode === "selective"
+          ? yield* checkpointRevert.confirmFiles(context, event.payload)
+          : undefined;
+      if (confirmed && "refused" in confirmed) {
+        yield* failRevert(confirmed.refused);
+        return;
+      }
       const rolledBackTurns = cut.undoneTurnCount;
       const targetUserMessageId = targetUserMessageIdForCheckpointRewind({
         thread: context.thread,
@@ -1688,7 +1698,7 @@ const make = Effect.gen(function* () {
       const startedOver =
         stopped?._tag === "Success" ? stopped.success.conversationRolledBack : undefined;
 
-      const restored = yield* Effect.result(checkpointRevert.applyRevert(context));
+      const restored = yield* Effect.result(checkpointRevert.applyRevert(context, confirmed));
       const revertOutcome = restored._tag === "Success" ? restored.success : null;
       if (revertOutcome === null) {
         const filesDetail =

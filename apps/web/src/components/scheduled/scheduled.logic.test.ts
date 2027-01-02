@@ -117,6 +117,52 @@ describe("an agent's schedule calls in its chat", () => {
     });
     expect(record("").heading).toBe("Asked to schedule a task");
   });
+
+  // Each refusal stops the call before the user sees a deletion request.
+  it.each([
+    { outcome: "refused", reason: "refused" },
+    { outcome: "not_allowed", reason: "not allowed from this thread" },
+    { outcome: "off", reason: "turned off in Settings" },
+    { outcome: "failed", reason: "failed" },
+  ])("shows a deletion attempt and its reason for $outcome", ({ outcome, reason }) => {
+    const result = parseScheduleCallResult(JSON.stringify({ outcome }));
+
+    const line = describeScheduleCall({
+      tool: "schedule_delete",
+      result,
+      task: null,
+      waiting: false,
+      failed: false,
+      followed: true,
+      nowMs: NOW.getTime(),
+    });
+
+    expect(line).toEqual({
+      heading: "Tried to delete a scheduled task",
+      outcome: reason,
+      open: null,
+    });
+  });
+
+  // The card can also disappear after a refusal, expiry or dismissal.
+  it.each([
+    { waiting: true, outcome: "waiting for you" },
+    { waiting: false, outcome: null },
+  ])("records only a deletion proposal when waiting is $waiting", ({ waiting, outcome }) => {
+    const result = parseScheduleCallResult(asked);
+
+    const line = describeScheduleCall({
+      tool: "schedule_delete",
+      result,
+      task: null,
+      waiting,
+      failed: false,
+      followed: true,
+      nowMs: NOW.getTime(),
+    });
+
+    expect(line).toEqual({ heading: "Asked to delete “Morning review”", outcome, open: null });
+  });
 });
 
 describe("the task form", () => {

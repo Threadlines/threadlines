@@ -1,3 +1,5 @@
+import "@fontsource-variable/schibsted-grotesk/index.css";
+import "@fontsource-variable/cascadia-mono/index.css";
 import {
   ChildRequestId,
   type DictationStatus,
@@ -7,14 +9,18 @@ import {
   type OrchestrationReadModel,
   ProviderDriverKind,
   ProviderInstanceId,
+  ScheduledTaskError,
+  ScheduledTaskId,
+  type ScheduledTaskRequest,
   type ThreadId,
   type ThreadParticipantId,
   type TurnId,
   WS_METHODS,
 } from "@threadlines/contracts";
 import { createModelCapabilities } from "@threadlines/shared/model";
-import { page, userEvent } from "vite-plus/test/browser";
-import { describe, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   writeBrowserSavedEnvironmentRegistry,
@@ -48,6 +54,7 @@ import {
   THREAD_REF,
   THREAD_KEY,
   NOW_ISO,
+  isoAt,
   fixture,
   rpcHarness,
   wsRequests,
@@ -101,7 +108,12 @@ vi.mock("../realtimeAudio", async (importOriginal) => ({
   RealtimeMicCapture: {
     start: async (listener: (samples: Int16Array) => void) => {
       microphone.hear = listener;
-      return { setEnabled: () => undefined, stop: () => undefined };
+      return {
+        setEnabled: () => undefined,
+        stop: () => {
+          microphone.hear = null;
+        },
+      };
     },
   },
 }));
@@ -251,6 +263,719 @@ describe("ChatView (full app): composer", () => {
     await expect
       .element(heading)
       .toHaveTextContent(`The agent wants to schedule "Tomorrow's reminder"`);
+  });
+
+  describe("a request to delete a paused task", () => {
+    const taskId = ScheduledTaskId.make("1ea2b1c8-dcb2-4dba-877e-abac1129bb01");
+    const request = {
+      requestId: "request-delete",
+      threadId: THREAD_ID,
+      action: "delete",
+      taskId,
+      name: "Check PR",
+      details: [],
+      createdAt: NOW_ISO,
+    } as const satisfies ScheduledTaskRequest;
+    const deletion = {
+      id: taskId,
+      projectId: PROJECT_ID,
+      revision: 2,
+      projectName: "Website",
+      computerName: "Studio",
+      schedule: "Daily at 9:00 (UTC)",
+      lastRunAt: isoAt(-86400),
+      runCount: 14,
+      expiresAt: isoAt(900),
+      prompt: "Check <strong>PR #42</strong>.\n[Open the PR](https://example.test/42)",
+    };
+    const review = { ...request, deletion };
+    const responses = () =>
+      wsRequests.filter((call) => call._tag === WS_METHODS.scheduledTasksRespondRequest);
+    const panel = () => page.getByTestId("schedule-request-panel");
+    const deleteButton = () => panel().getByRole("button", { name: "Delete task" });
+    const dialog = () => page.getByRole("alertdialog");
+    const cancelDialog = () => dialog().getByRole("button", { name: "Cancel" });
+    const permanentlyDelete = () => dialog().getByRole("button", { name: "Delete permanently" });
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(NOW_ISO));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Go through the real subscription and response RPCs, with a local scheduler fixture. */
+    function openCard(
+      options: {
+        viewport?: typeof DEFAULT_VIEWPORT;
+        prompt?: string;
+        failure?: Effect.Effect<never, ScheduledTaskError>;
+      } = {},
+    ) {
+      return mountChatView({
+        viewport: options.viewport ?? DEFAULT_VIEWPORT,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: MessageId.make("delete-paused-check"),
+          targetText: "Delete the paused check for this PR.",
+        }),
+        configureFixture(server) {
+          withPrimaryCapabilities(server, { scheduledTasks: true });
+          server.serverConfig = {
+            ...server.serverConfig,
+            settings: { ...server.serverConfig.settings, agentThreads: "auto" },
+          };
+          server.scheduledTasks = {
+            tasks: [],
+            timeZone: "UTC",
+            requests: [
+              { ...review, deletion: { ...deletion, prompt: options.prompt ?? deletion.prompt } },
+            ],
+          };
+        },
+        resolveRpc(body) {
+          if (body._tag !== WS_METHODS.scheduledTasksRespondRequest) return undefined;
+          if (options.failure) return options.failure;
+          rpcHarness.emitStreamValue(WS_METHODS.scheduledTasksSubscribe, {
+            tasks: [],
+            requests: [],
+            timeZone: "UTC",
+          });
+          return null;
+        },
+      });
+    }
+
+    it("shows the scope and expands instructions as plain text on a phone without answering", async () => {
+      await using _mounted = await openCard({ viewport: PHONE_VIEWPORT });
+      const card = panel();
+      await expect.element(card).toBeVisible();
+      await expect.element(card.getByText("Check <strong>", { exact: false })).not.toBeVisible();
+
+      await card.getByText("Task instructions").click();
+
+      await expect.element(card.getByRole("heading")).toHaveTextContent("Check PR");
+      await expect
+        .element(card)
+        .toMatchTextContent(
+          "Permanently delete this task, its instructions, schedule and 14 run records?",
+        );
+      await expect
+        .element(card.getByText("Your threads and project files will stay."))
+        .toBeVisible();
+      await expect.element(card.getByText("#1ea2b1c8")).toBeVisible();
+      await expect.element(card.getByText("Website")).toBeVisible();
+      await expect.element(card.getByText("Studio")).toBeVisible();
+      await expect.element(card.getByText(deletion.schedule)).toBeVisible();
+      await expect.element(card.getByText("Last run record")).toBeVisible();
+      await expect
+        .element(card.getByText("Check <strong>PR #42</strong>.", { exact: false }))
+        .toBeVisible();
+      await expect.element(card.getByRole("link")).not.toBeInTheDocument();
+      expect(Array.from(card.element().querySelectorAll("time"), (time) => time.dateTime)).toEqual([
+        deletion.lastRunAt,
+        deletion.expiresAt,
+      ]);
+      expect(card.element().scrollWidth).toBeLessThanOrEqual(card.element().clientWidth);
+      const cancel = card.getByRole("button", { name: "Not now" });
+      expect(cancel.element().getBoundingClientRect().top).toBe(
+        deleteButton().element().getBoundingClientRect().top,
+      );
+      await expect.element(deleteButton()).toBeEnabled();
+      expect(wsRequests).toContainEqual({
+        _tag: WS_METHODS.scheduledTasksSubscribe,
+        supports: ["webhook"],
+        deleteRequests: true,
+      });
+      expect(responses()).toEqual([]);
+    });
+
+    it("lets a desktop user drag through long instructions without answering", async () => {
+      await using _mounted = await openCard({ prompt: "Check the release notes.\n".repeat(80) });
+      // Open by keyboard so hovering the scroll area cannot reveal an otherwise hidden thumb.
+      const instructions = panel().getByText("Task instructions");
+      await expect.element(instructions).toBeVisible();
+      (instructions.element() as HTMLElement).focus();
+      await userEvent.keyboard("{Enter}");
+      const region = panel().getByRole("region", { name: "Task details" }).element();
+      const viewport = region.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+      const bar = () =>
+        region.querySelector<HTMLElement>(
+          '[data-slot="scroll-area-scrollbar"][data-orientation="vertical"]',
+        );
+      await expect.poll(bar).not.toBeNull();
+      expect(getComputedStyle(bar()!).opacity).toBe("1");
+      const thumb = bar()!.querySelector<HTMLElement>('[data-slot="scroll-area-thumb"]')!;
+      const start = viewport.scrollTop;
+
+      await userEvent.dragAndDrop(thumb, viewport);
+
+      expect(viewport.scrollTop).toBeGreaterThan(start);
+      expect(responses()).toEqual([]);
+    });
+
+    it("declines immediately without sending the task ID for Not now", async () => {
+      await using _mounted = await openCard();
+      const card = panel();
+
+      await card.getByRole("button", { name: "Not now" }).click();
+
+      await expect.element(card).not.toBeInTheDocument();
+      expect(responses()).toEqual([
+        {
+          _tag: WS_METHODS.scheduledTasksRespondRequest,
+          requestId: request.requestId,
+          allow: false,
+        },
+      ]);
+    });
+
+    it("keeps the card unanswered when the user cancels the dialog", async () => {
+      await using _mounted = await openCard();
+      await deleteButton().click();
+      await expect
+        .element(dialog())
+        .toHaveAccessibleName("Delete task permanently? “Check PR” #1ea2b1c8");
+      await expect.element(dialog().getByTestId("more-task-details")).not.toBeInTheDocument();
+      await expect.element(cancelDialog()).toHaveFocus();
+
+      await userEvent.keyboard("{Enter}");
+
+      await expect.element(dialog()).not.toBeInTheDocument();
+      await expect.element(deleteButton()).toBeEnabled();
+      expect(responses()).toEqual([]);
+    });
+
+    it("keeps Cancel focused when the second click lands on Delete permanently", async () => {
+      await using _mounted = await openCard();
+      await deleteButton().click();
+      await expect.element(cancelDialog()).toHaveFocus();
+      const rect = permanentlyDelete().element().getBoundingClientRect();
+      const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      const session = cdp();
+      // A real mouse press moves focus before the click handler runs.
+      const click = { ...point, button: "left", clickCount: 2 } as const;
+      await session.send("Input.dispatchMouseEvent", {
+        ...click,
+        type: "mousePressed",
+        buttons: 1,
+      });
+      await session.send("Input.dispatchMouseEvent", {
+        ...click,
+        type: "mouseReleased",
+        buttons: 0,
+      });
+
+      expect(document.activeElement).toBe(cancelDialog().element());
+      await userEvent.keyboard("{Enter}");
+      await expect.element(dialog()).not.toBeInTheDocument();
+      expect(responses()).toEqual([]);
+    });
+
+    it("submits only one answer for repeated confirmation", async () => {
+      await using _mounted = await openCard();
+      await deleteButton().click();
+      await expect.element(permanentlyDelete()).toBeEnabled();
+      const approve = permanentlyDelete().element() as HTMLButtonElement;
+
+      approve.click();
+      approve.click();
+
+      await expect.element(panel()).not.toBeInTheDocument();
+      expect(responses()).toEqual([
+        {
+          _tag: WS_METHODS.scheduledTasksRespondRequest,
+          requestId: request.requestId,
+          allow: true,
+          deleteTaskId: taskId,
+        },
+      ]);
+    });
+
+    it("disables deletion at the expiry time even if the server still lists the card", async () => {
+      vi.setSystemTime(new Date(deletion.expiresAt));
+
+      await using _mounted = await openCard();
+
+      await expect.element(deleteButton()).toBeDisabled();
+      await expect
+        .element(panel().getByRole("status"))
+        .toHaveTextContent("Request expired. Ask again to delete this task.");
+      expect(responses()).toEqual([]);
+    });
+
+    it("closes the confirmation without answering if the task expires with the dialog open", async () => {
+      await using _mounted = await openCard();
+      await deleteButton().click();
+      await expect.element(permanentlyDelete()).toBeEnabled();
+      vi.setSystemTime(new Date(deletion.expiresAt));
+
+      await permanentlyDelete().click();
+
+      await expect.element(dialog()).not.toBeInTheDocument();
+      await expect.element(deleteButton()).toBeDisabled();
+      await expect.element(panel().getByRole("status")).toMatchTextContent("Request expired");
+      expect(responses()).toEqual([]);
+    });
+
+    it("disables Delete without answering when the click beats the expiry timer", async () => {
+      await using _mounted = await openCard();
+      await expect.element(deleteButton()).toBeEnabled();
+      // Advance only the clock, as when the browser suspends timers in a background tab.
+      vi.setSystemTime(new Date(deletion.expiresAt));
+
+      await deleteButton().click();
+
+      await expect.element(deleteButton()).toBeDisabled();
+      await expect
+        .element(panel().getByRole("status"))
+        .toHaveTextContent("Request expired. Ask again to delete this task.");
+      expect(responses()).toEqual([]);
+    });
+
+    /** Wait for the corrected task to appear before clicking the shared Delete task button. */
+    async function showCorrectedTask(name = "Check release") {
+      const nextId = ScheduledTaskId.make("2ea2b1c8-dcb2-4dba-877e-abac1129bb02");
+      const next = {
+        ...review,
+        requestId: "next-request",
+        name,
+        taskId: nextId,
+        deletion: { ...deletion, id: nextId },
+      };
+      rpcHarness.emitStreamValue(WS_METHODS.scheduledTasksSubscribe, {
+        tasks: [],
+        requests: [next],
+        timeZone: "UTC",
+      });
+      await expect.element(panel().getByRole("heading")).toHaveTextContent(name);
+      return next;
+    }
+
+    it.each([DEFAULT_VIEWPORT, PHONE_VIEWPORT])(
+      "requires fresh confirmation when a click lands on a replacement card at $width px",
+      async (viewport) => {
+        await using _mounted = await openCard({ viewport });
+        await expect.element(panel().getByText(request.name, { exact: true })).toBeVisible();
+        const corrected = await showCorrectedTask();
+
+        // A first click aimed at the old button can land on the new one.
+        await deleteButton().click();
+        expect(responses()).toEqual([]);
+        await expect.element(dialog()).toMatchTextContent("Check release");
+        await expect.element(dialog()).toMatchTextContent("#2ea2b1c8");
+        await expect.element(dialog()).toMatchTextContent("14 run records");
+        await expect.element(cancelDialog()).toHaveFocus();
+
+        await permanentlyDelete().click();
+
+        await expect.element(panel()).not.toBeInTheDocument();
+        expect(responses()).toEqual([
+          {
+            _tag: WS_METHODS.scheduledTasksRespondRequest,
+            requestId: corrected.requestId,
+            allow: true,
+            deleteTaskId: corrected.taskId,
+          },
+        ]);
+      },
+    );
+
+    /** Text in a scroll area can pass toBeVisible while still below the fold. */
+    function expectFirstLineInView(element: Element) {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const line = range.getClientRects()[0]!;
+      const x = line.left + line.width / 2;
+      for (const y of [line.top + 2, line.bottom - 2]) {
+        const hit = document.elementFromPoint(x, y);
+        expect(element.contains(hit), element.textContent ?? "").toBe(true);
+      }
+    }
+
+    /** Include the touch area Button paints outside its border at the current text size. */
+    function tapArea(button: Element) {
+      const rect = button.getBoundingClientRect();
+      const target = getComputedStyle(button, "::after");
+      const minimum = 2.75 * parseFloat(getComputedStyle(document.documentElement).fontSize);
+      const width = parseFloat(target.minWidth);
+      const height = parseFloat(target.minHeight);
+      const center = document.elementFromPoint(
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      );
+      expect(Math.min(width, height)).toBeGreaterThanOrEqual(minimum);
+      expect(button.contains(center)).toBe(true);
+      expect(button.scrollWidth).toBeLessThanOrEqual(button.clientWidth);
+      const x = Math.max(0, width - rect.width) / 2;
+      const y = Math.max(0, height - rect.height) / 2;
+      return {
+        left: rect.left - x,
+        right: rect.right + x,
+        top: rect.top - y,
+        bottom: rect.bottom + y,
+      };
+    }
+
+    /** A touch can hit either control where their extended areas meet. */
+    function clearance(a: ReturnType<typeof tapArea>, b: ReturnType<typeof tapArea>) {
+      return Math.max(b.left - a.right, a.left - b.right, b.top - a.bottom, a.top - b.bottom);
+    }
+
+    /** Send distinct taps even when Chromium finishes the opening animation quickly. */
+    async function tap(x: number, y: number, timestamp: number) {
+      const session = cdp();
+      await session.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x, y }],
+        timestamp,
+      });
+      await session.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        touchPoints: [],
+        timestamp: timestamp + 0.05,
+      });
+    }
+
+    async function waitForConfirmation() {
+      await expect.element(permanentlyDelete()).toBeVisible();
+      const popup = dialog().element();
+      await waitForLayout();
+      await Promise.all(popup.getAnimations().map((animation) => animation.finished));
+    }
+
+    describe("scrolling through task details", () => {
+      beforeEach(async ({ onTestFinished }) => {
+        const { style } = document.documentElement;
+        const original = style.fontSize;
+        onTestFinished(() => {
+          style.fontSize = original;
+        });
+        const mounted = await openCard({
+          viewport: { ...PHONE_VIEWPORT, width: 300, height: 300 },
+        });
+        onTestFinished(mounted.cleanup);
+        await expect.element(deleteButton()).toBeEnabled();
+        style.fontSize = "32px";
+        await showCorrectedTask(
+          "Check release availability and report when deployment finishes (staging)",
+        );
+        await document.fonts.ready;
+        await waitForLayout();
+      });
+
+      it("lets the keyboard scroll from the instructions back to the name", async () => {
+        const card = panel();
+        const instructions = card.getByText("Task instructions");
+        (instructions.element() as HTMLElement).focus();
+        await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+
+        expect(
+          card
+            .getByRole("region", { name: "Task details" })
+            .element()
+            .contains(document.activeElement),
+        ).toBe(true);
+        expect(document.activeElement).not.toBe(instructions.element());
+        await userEvent.keyboard("{End}");
+        await expect.element(card.getByTestId("more-task-details")).not.toBeInTheDocument();
+        // macOS animates this scroll and ignores Home until it ends.
+        const viewport = document.activeElement as HTMLElement;
+        await expect
+          .poll(() => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop)
+          .toBeLessThan(1);
+        await waitForLayout();
+        await userEvent.keyboard("{Home}");
+        await expect.element(card.getByTestId("more-task-details")).toBeVisible();
+        await expect
+          .poll(() => card.getByRole("heading").element().getBoundingClientRect().top)
+          .toBeGreaterThanOrEqual(
+            card.getByRole("region").element().getBoundingClientRect().top - 1,
+          );
+        expectFirstLineInView(card.getByRole("heading").element());
+        expect(responses()).toEqual([]);
+      });
+
+      it.each([320, 640])(
+        "keeps the task in view after resizing the confirmation to %i × 200",
+        async (width) => {
+          await deleteButton().click();
+          await waitForConfirmation();
+          await page.viewport(width, 200);
+          await waitForLayout();
+
+          await expect.element(cancelDialog()).toHaveFocus();
+          expectFirstLineInView(dialog().getByRole("heading").element());
+          expectFirstLineInView(
+            dialog()
+              .getByText(/^Check release availability/)
+              .element(),
+          );
+          await expect.element(dialog().getByTestId("more-task-details")).toBeVisible();
+          expect(responses()).toEqual([]);
+        },
+      );
+
+      it("includes the overflowing confirmation in forward Tab order and scrolls to the loss details", async () => {
+        await deleteButton().click();
+        await waitForConfirmation();
+        await expect.element(cancelDialog()).toHaveFocus();
+        await userEvent.keyboard("{Tab}");
+        await expect.element(permanentlyDelete()).toHaveFocus();
+        await userEvent.keyboard("{Tab}");
+
+        const popup = dialog();
+        expect(
+          popup
+            .getByRole("region", { name: "Task details" })
+            .element()
+            .contains(document.activeElement),
+        ).toBe(true);
+        await expect
+          .element(popup)
+          .toHaveAccessibleName(/Delete forever\? “Check release .*\(staging\)” #2ea2b1c8/);
+        await expect.element(popup).toHaveAccessibleDescription(/14 run records/);
+        await expect.element(popup.getByTestId("more-task-details")).toBeVisible();
+        await userEvent.keyboard("{End}");
+        await expect.element(popup.getByTestId("more-task-details")).not.toBeInTheDocument();
+        const end = popup.getByText("Your threads and project files will stay.").element();
+        const last = Array.from(end.getClientRects()).at(-1)!;
+        expect(
+          end.contains(
+            document.elementFromPoint(last.left + last.width / 2, last.top + last.height / 2),
+          ),
+        ).toBe(true);
+        await userEvent.keyboard("{Tab}");
+        await expect.element(cancelDialog()).toHaveFocus();
+        await userEvent.keyboard("{Enter}");
+        await expect.element(popup).not.toBeInTheDocument();
+        expect(responses()).toEqual([]);
+      });
+    });
+
+    describe("touch confirmation", () => {
+      const longTaskName =
+        "Check release availability and report when the overnight production deployment and automated acceptance tests finish";
+
+      beforeEach(async ({ onTestFinished }) => {
+        const session = cdp();
+        const { style } = document.documentElement;
+        const original = style.fontSize;
+        onTestFinished(async () => {
+          style.fontSize = original;
+          await session.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+        });
+        await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+      });
+
+      it("does not approve a replacement on a second single tap at the old button", async () => {
+        await using _mounted = await openCard({
+          viewport: { ...PHONE_VIEWPORT, width: 320, height: 320 },
+        });
+        await expect.element(deleteButton()).toBeEnabled();
+        document.documentElement.style.fontSize = "24px";
+        await document.fonts.ready;
+        await waitForLayout();
+        const old = deleteButton().element().getBoundingClientRect();
+        const x = old.left + old.width / 2;
+        const y = old.top + old.height / 2;
+        await showCorrectedTask(longTaskName);
+        await waitForLayout();
+        const start = performance.timeOrigin / 1000;
+        await tap(x, y, start);
+        await waitForConfirmation();
+
+        // A dropped tap or a double-click filtered by the dialog would give a false pass.
+        const confirm = permanentlyDelete().element();
+        const click = vi.fn<(event: MouseEvent) => void>();
+        document.addEventListener("click", click, true);
+        try {
+          await tap(x, y, start + 1);
+          await waitForLayout();
+        } finally {
+          document.removeEventListener("click", click, true);
+        }
+
+        expect(click).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ detail: 1 }));
+        expect(confirm.contains(click.mock.calls[0]![0].target as Node)).toBe(false);
+        expect(responses()).toEqual([]);
+      });
+
+      it.each([
+        { width: PHONE_VIEWPORT.width, height: PHONE_VIEWPORT.height, font: 16 },
+        { width: 300, height: 300, font: 16 },
+        { width: 568, height: 320, font: 16 },
+        { width: 853, height: 393, font: 16 },
+        { width: 300, height: 300, font: 22 },
+        { width: 320, height: 320, font: 24 },
+        { width: 320, height: 320, font: 32 },
+        { width: 320, height: 480, font: 32 },
+        { width: 300, height: 300, font: 32 },
+        // A wider but equally short window uses a centered dialog instead of a sheet.
+        { width: 640, height: 300, font: 32 },
+        // At this width the middle of the first line is just over a button's touch area.
+        { width: 670, height: 300, font: 32 },
+        // At double text size the dialog can grow across the thread list.
+        { width: 853, height: 393, font: 32 },
+      ])(
+        "shows the task name and separates actions at $width × $height with $font px text",
+        async ({ width, height, font }) => {
+          await using _mounted = await openCard({ viewport: { ...PHONE_VIEWPORT, width, height } });
+          await expect.element(deleteButton()).toBeEnabled();
+          document.documentElement.style.fontSize = `${font}px`;
+          await showCorrectedTask(longTaskName);
+          await document.fonts.ready;
+          await waitForLayout();
+          expectFirstLineInView(panel().getByText(longTaskName, { exact: true }).element());
+          const first = tapArea(deleteButton().element());
+          const dismiss = tapArea(panel().getByRole("button", { name: "Not now" }).element());
+          const details = panel().getByRole("region").element().getBoundingClientRect();
+          expect(Math.min(first.top, dismiss.top)).toBeGreaterThanOrEqual(details.bottom);
+          expect(panel().element().scrollWidth).toBeLessThanOrEqual(panel().element().clientWidth);
+
+          await deleteButton().click();
+
+          await waitForConfirmation();
+          const warning = dialog().getByRole("heading", {
+            name: /^Delete (forever|task permanently)\?/,
+          });
+          expectFirstLineInView(warning.element());
+          expectFirstLineInView(dialog().getByText(longTaskName, { exact: true }).element());
+          const cancel = tapArea(cancelDialog().element());
+          const final = tapArea(permanentlyDelete().element());
+          expect(Math.min(first.top, dismiss.top, cancel.top, final.top)).toBeGreaterThanOrEqual(0);
+          expect(
+            Math.min(first.left, dismiss.left, cancel.left, final.left),
+          ).toBeGreaterThanOrEqual(0);
+          expect(
+            Math.max(first.right, dismiss.right, cancel.right, final.right),
+          ).toBeLessThanOrEqual(width);
+          expect(
+            Math.max(first.bottom, dismiss.bottom, cancel.bottom, final.bottom),
+          ).toBeLessThanOrEqual(height);
+          expect(clearance(first, dismiss)).toBeGreaterThan(0);
+          expect(clearance(cancel, final)).toBeGreaterThan(0);
+          expect(clearance(first, final)).toBeGreaterThan(0);
+          expect(responses()).toEqual([]);
+        },
+      );
+    });
+
+    it("closes an open confirmation when the scheduler replaces the task", async () => {
+      await using _mounted = await openCard();
+      await deleteButton().click();
+      await expect.element(dialog()).toMatchTextContent("Check PR");
+
+      await showCorrectedTask();
+
+      await expect.element(dialog()).not.toBeInTheDocument();
+      await expect.element(deleteButton()).toBeEnabled();
+      expect(responses()).toEqual([]);
+    });
+
+    it("ignores the second click of a double-click that started on another card", async () => {
+      await using _mounted = await openCard();
+      await deleteButton().click();
+      await permanentlyDelete().click();
+      await expect.element(panel()).not.toBeInTheDocument();
+      await showCorrectedTask();
+
+      deleteButton()
+        .element()
+        .dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+      await nextFrames(2);
+
+      await expect.element(dialog()).not.toBeInTheDocument();
+      await expect.element(deleteButton()).toBeEnabled();
+      expect(responses()).toHaveLength(1);
+      expect(responses()[0]).toMatchObject({ requestId: request.requestId, deleteTaskId: taskId });
+    });
+
+    it("leaves only dismissal available when the scheduler withdraws the reviewed revision", async () => {
+      await using _mounted = await openCard();
+      await expect.element(deleteButton()).toBeEnabled();
+      await deleteButton().click();
+      await expect.element(dialog()).toBeVisible();
+
+      rpcHarness.emitStreamValue(WS_METHODS.scheduledTasksSubscribe, {
+        tasks: [],
+        requests: [request],
+        timeZone: "UTC",
+      });
+
+      await expect.element(dialog()).not.toBeInTheDocument();
+      await expect.element(deleteButton()).toBeDisabled();
+      await expect
+        .element(panel().getByRole("status"))
+        .toHaveTextContent(
+          "The request to delete “Check PR” is out of date. Ask again to review the task.",
+        );
+      await expect.element(panel().getByRole("button", { name: "Not now" })).toBeEnabled();
+      expect(responses()).toEqual([]);
+    });
+
+    // A server refusal gives a reason. A dropped reply leaves the outcome unknown.
+    const changed = "This task ran again. Ask for a new review.";
+    const lostReply = Effect.die(new Error("the socket closed"));
+
+    it("keeps both choices available after a failed Not now", async () => {
+      await using _mounted = await openCard({ failure: lostReply });
+      const cancel = panel().getByRole("button", { name: "Not now" });
+
+      await cancel.click();
+
+      await expect.element(page.getByText("Couldn't answer the agent")).toBeVisible();
+      await expect.element(cancel).toBeEnabled();
+      await expect.element(deleteButton()).toBeEnabled();
+      expect(panel().getByRole("status").element().textContent).toMatch(/^Expires /);
+      expect(responses()).toEqual([
+        {
+          _tag: WS_METHODS.scheduledTasksRespondRequest,
+          requestId: request.requestId,
+          allow: false,
+        },
+      ]);
+    });
+
+    it("keeps Delete locked when Not now also fails after a lost deletion reply", async () => {
+      await using _mounted = await openCard({ failure: lostReply });
+      await deleteButton().click();
+      await permanentlyDelete().click();
+      await expect.element(page.getByText("Couldn't confirm the deletion")).toBeVisible();
+      const cancel = panel().getByRole("button", { name: "Not now" });
+
+      await cancel.click();
+
+      await expect.element(page.getByText("Couldn't answer the agent")).toBeVisible();
+      await expect.element(cancel).toBeEnabled();
+      await expect.element(deleteButton()).toBeDisabled();
+      await expect
+        .element(panel().getByRole("status"))
+        .toHaveTextContent("Check Scheduled before asking again.");
+    });
+
+    it.each([
+      {
+        cause: "another run",
+        failure: Effect.fail(new ScheduledTaskError({ detail: changed })),
+        notice: changed,
+      },
+      {
+        cause: "a lost reply",
+        failure: lostReply,
+        notice:
+          "The task may have been deleted. Check Scheduled on that computer before asking again.",
+      },
+    ])("explains $cause and prevents a second approval", async ({ failure, notice }) => {
+      await using _mounted = await openCard({ failure });
+
+      await deleteButton().click();
+      await permanentlyDelete().click();
+
+      await expect.element(page.getByText(notice)).toBeVisible();
+      await expect.element(deleteButton()).toBeDisabled();
+      expect(responses()).toHaveLength(1);
+    });
   });
 
   it("surrounds text after a mention using the correct expanded offsets", async () => {
@@ -1995,6 +2720,187 @@ describe("ChatView (full app): composer", () => {
         useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.prompt;
       await expect.poll(firstDraft).toBe("first chat and more");
       expect(shown()).toBe(next.holds);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("dictates into the note the mic or shortcut was used on, through one shared session", async () => {
+    const otherThreadId = "thread-dictation-other" as ThreadId;
+    useComposerDraftStore.getState().setPrompt(THREAD_REF, "typed");
+    await updateClientSettingsAndPersist({ dictationHoldToRecord: false });
+    let answer = (_text: string) => {};
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: addThreadToSnapshot(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-note-dictation" as MessageId,
+          targetText: "dictation",
+        }),
+        otherThreadId,
+      ),
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          keybindings: [
+            {
+              command: "composer.dictate",
+              shortcut: {
+                key: "d",
+                metaKey: false,
+                ctrlKey: true,
+                shiftKey: true,
+                altKey: false,
+                modKey: false,
+              },
+            },
+          ],
+        };
+      },
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.dictationTranscribe
+          ? new Promise((resolve) => {
+              answer = (text) => resolve({ text });
+            })
+          : undefined,
+    });
+    const composerText = () =>
+      document.querySelector<HTMLElement>('[data-testid="composer-editor"]')?.textContent;
+    const transcriptions = () =>
+      wsRequests.filter(({ _tag }) => _tag === WS_METHODS.dictationTranscribe).length;
+    const note = () => document.querySelector<HTMLTextAreaElement>("form textarea[data-slot]");
+    const noteForm = () => page.elementLocator(note()!.closest("form")!);
+    const shortcut = async () => {
+      const init = { key: "d", code: "KeyD", ctrlKey: true, shiftKey: true, bubbles: true };
+      const target = document.activeElement ?? document.body;
+      target.dispatchEvent(new KeyboardEvent("keydown", init));
+      target.dispatchEvent(new KeyboardEvent("keyup", init));
+      // A second press straight away would read as the same key still held.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    };
+    const recording = () =>
+      expect
+        .element(page.getByRole("button", { name: "Stop recording" }), { timeout: 5_000 })
+        .toBeVisible();
+
+    try {
+      await waitForComposerText("typed");
+      const model = { bytesDownloaded: 0, bytesTotal: 1, error: null };
+      rpcHarness.emitStreamValue(WS_METHODS.dictationSubscribeStatus, {
+        runtime: { ...model, supported: true, state: "ready" },
+        models: [
+          { ...model, id: "parakeet", state: "ready" },
+          { ...model, id: "moonshine", state: "missing" },
+        ],
+        engine: "idle",
+        loadedModel: null,
+        modelsDir: "/models",
+      } satisfies DictationStatus);
+
+      // A new note, opened by highlighting transcript text.
+      const words = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>('[data-transcript-message-id="msg-assistant-21"]'),
+        "The message text did not render.",
+      );
+      words.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      document.getSelection()!.selectAllChildren(words);
+      window.dispatchEvent(new MouseEvent("mouseup"));
+      await page.getByRole("button", { name: "Add note" }).click();
+      await vi.waitFor(() => expect(note()).not.toBeNull());
+
+      // Clicking the mic on an unfocused, still empty note focuses and records it.
+      note()!.blur();
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      expect(document.activeElement).toBe(note());
+      await expect.element(page.getByRole("button", { name: "Dictate" })).toBeDisabled();
+      microphone.hear?.(new Int16Array(16_000));
+
+      // The first Escape ends only the dictation.
+      await userEvent.keyboard("{Escape}");
+      await expect.element(noteForm().getByRole("button", { name: "Dictate" })).toBeEnabled();
+      expect(microphone.hear).toBeNull();
+      expect(transcriptions()).toBe(0);
+
+      // The shortcut follows the focused note; its words stay its own after focus moves.
+      note()!.focus();
+      await shortcut();
+      await recording();
+      microphone.hear?.(new Int16Array(16_000));
+      await shortcut();
+      await vi.waitFor(() => expect(transcriptions()).toBe(1));
+      await expect.element(noteForm().getByRole("button", { name: "Add" })).toBeDisabled();
+      // An empty note being dictated into survives a click elsewhere.
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      words.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      document.getSelection()!.removeAllRanges();
+      window.dispatchEvent(new MouseEvent("mouseup"));
+      await nextFrames(2);
+      note()!.blur();
+      answer("spoken note");
+      await expect.poll(() => note()?.value).toBe("spoken note");
+      expect(composerText()).toBe("typed");
+      await expect.element(noteForm().getByRole("button", { name: "Add" })).toBeEnabled();
+
+      // With the note open but not focused, the shortcut is still the composer's.
+      note()!.blur();
+      await shortcut();
+      await recording();
+      await expect.element(noteForm().getByRole("button", { name: "Dictate" })).toBeDisabled();
+      microphone.hear?.(new Int16Array(16_000));
+      await shortcut();
+      await vi.waitFor(() => expect(transcriptions()).toBe(2));
+      answer("for the composer");
+      await expect.poll(composerText).toBe("typed for the composer");
+      expect(note()?.value).toBe("spoken note");
+
+      // A note attached to the message dictates too.
+      await noteForm().getByRole("button", { name: "Add" }).click();
+      const editNote = page.getByRole("button", { name: /^Edit note on highlighted/ });
+      await editNote.click();
+      await vi.waitFor(() => expect(note()).not.toBeNull());
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      // Escape ends the dictation before it closes anything; Cancel closes and ends it.
+      await userEvent.keyboard("{Escape}");
+      await expect.element(noteForm().getByRole("button", { name: "Dictate" })).toBeEnabled();
+      expect(note()?.value).toBe("spoken note");
+      // The same with focus in the chat box: what was typed in the note stays too.
+      await userEvent.fill(note()!, "spoken note, edited");
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      document.querySelector<HTMLElement>('[data-testid="composer-editor"]')!.focus();
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(microphone.hear).toBeNull());
+      await nextFrames(2);
+      expect(note()?.value).toBe("spoken note, edited");
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      await noteForm().getByRole("button", { name: "Cancel" }).click();
+      await vi.waitFor(() => expect(note()).toBeNull());
+      expect(microphone.hear).toBeNull();
+      expect(transcriptions()).toBe(2);
+      await editNote.click();
+      await vi.waitFor(() => expect(note()).not.toBeNull());
+      await noteForm().getByRole("button", { name: "Dictate" }).click();
+      await recording();
+      microphone.hear?.(new Int16Array(16_000));
+      await noteForm().getByRole("button", { name: "Stop recording" }).click();
+      await vi.waitFor(() => expect(transcriptions()).toBe(3));
+      await expect.element(noteForm().getByRole("button", { name: "Save" })).toBeDisabled();
+
+      // Leaving the chat drops the note's words rather than putting them anywhere else.
+      await mounted.router.navigate({ to: serverThreadPath(otherThreadId) });
+      await vi.waitFor(() => expect(note()).toBeNull());
+      answer("too late");
+      await expect.element(page.getByRole("button", { name: "Dictate" })).toBeEnabled();
+      expect(composerText()).toBe("");
+      const draft = useComposerDraftStore.getState().getComposerDraft(THREAD_REF);
+      expect(draft?.prompt).toBe("typed for the composer");
+      expect(draft?.transcriptHighlightContexts.map((context) => context.note)).toEqual([
+        "spoken note",
+      ]);
     } finally {
       await mounted.cleanup();
     }

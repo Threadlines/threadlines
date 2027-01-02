@@ -13,13 +13,13 @@ import {
   markPullRequestListSettled,
   orderPullRequestEnvironments,
   PULL_REQUEST_ON_SCREEN_POLL_INTERVAL_MS,
-  pullRequestActionMutationOptions,
   pullRequestDetailQueryOptions,
   pullRequestDiffQueryOptions,
   pullRequestListQueryOptions,
   pullRequestQueryKeys,
   refreshPullRequest,
 } from "./pullRequestsReactQuery";
+import { pullRequestActionMutationOptions } from "./pullRequestWrites";
 
 const REFERENCE = { projectId: ProjectId.make("project-a"), repository: "owner/repo", number: 7 };
 

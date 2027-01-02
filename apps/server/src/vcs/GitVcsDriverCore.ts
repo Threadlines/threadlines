@@ -8158,15 +8158,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // A worktree whose folder was deleted out-of-band leaves its
         // registration behind, and git refuses to reuse the path ("missing but
         // already registered worktree"). Recreating at the same path is exactly
-        // the recovery this serves, so clear the dead registrations — prune
-        // only ever removes entries whose directories are gone — and retry.
+        // the recovery this serves, so clear that registration and retry. Only
+        // that one: another missing folder can be on an unplugged drive, and
+        // its registration holds what was staged there.
         (error) => /missing but already registered/iu.test(error.detail ?? ""),
-        () =>
-          executeGit("GitVcsDriver.createWorktree.prune", input.cwd, ["worktree", "prune"], {
-            fallbackErrorMessage: "git worktree prune failed",
-          }).pipe(
-            Effect.andThen(executeGit("GitVcsDriver.createWorktree", input.cwd, args, addOptions)),
-          ),
+        (error) =>
+          Effect.gen(function* () {
+            if ((yield* readWorktreeRegistration(input.cwd, worktreePath)) !== "prunable") {
+              return yield* error;
+            }
+            yield* pruneSingleWorktreeRegistration(input.cwd, worktreePath);
+            return yield* executeGit("GitVcsDriver.createWorktree", input.cwd, args, addOptions);
+          }),
       ),
       Effect.tapError((failure) =>
         undoFailedWorktreeAdd({
@@ -10961,9 +10964,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             );
           }
 
-          // Only prune dead registrations if one actually blocks the target
-          // branch or target path of this restore, so unrelated unmounted
-          // worktrees are left untouched.
+          // Only clear a dead registration at the folder this restores to. A
+          // missing checkout anywhere else can be on an unplugged drive, so it
+          // keeps its registration, what was staged there and its branch.
           const rawListing = yield* executeGit(
             "GitVcsDriver.restoreWorktreeSnapshot.listWorktrees",
             repoRoot,
@@ -10985,39 +10988,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   yield* realPathOrSelf(path.dirname(desiredPathForPruneCheck)),
                   path.basename(desiredPathForPruneCheck),
                 );
-          const desiredBranchForPruneCheck = input.branch?.trim() || verified.branch;
-          const hasBlockingPrunableRegistration = registrations.some(
+          const blocking = registrations.find(
             (entry) =>
               entry.prunable &&
-              ((desiredBranchForPruneCheck !== null &&
-                entry.branch === desiredBranchForPruneCheck) ||
-                (desiredPathForPruneCheck !== null &&
-                  (areFilesystemPathsEqual(entry.path, desiredPathForPruneCheck) ||
-                    (desiredRealPathForPruneCheck !== null &&
-                      areFilesystemPathsEqual(entry.path, desiredRealPathForPruneCheck))))),
+              desiredPathForPruneCheck !== null &&
+              (areFilesystemPathsEqual(entry.path, desiredPathForPruneCheck) ||
+                (desiredRealPathForPruneCheck !== null &&
+                  areFilesystemPathsEqual(entry.path, desiredRealPathForPruneCheck))),
           );
-          let liveRegistrations = registrations.filter((entry) => !entry.prunable);
-          if (hasBlockingPrunableRegistration) {
-            yield* executeGit(
-              "GitVcsDriver.restoreWorktreeSnapshot.prune",
-              repoRoot,
-              ["worktree", "prune"],
-              { timeoutMs: 10_000, allowNonZeroExit: true },
-            );
-            const liveListing = yield* executeGit(
-              "GitVcsDriver.restoreWorktreeSnapshot.liveWorktrees",
-              repoRoot,
-              ["worktree", "list", "--porcelain"],
-              { timeoutMs: 10_000 },
-            );
-            liveRegistrations = parseWorktreeRegistrations(
-              liveListing.stdout,
-              path.normalize,
-            ).filter((entry) => !entry.prunable);
-          }
+          const cleared =
+            blocking !== undefined &&
+            (yield* pruneSingleWorktreeRegistration(repoRoot, blocking.path)).pruned;
+          const keptRegistrations = cleared
+            ? registrations.filter((entry) => entry !== blocking)
+            : registrations;
           const existingBranches = yield* listLocalBranchNames(repoRoot);
           const checkedOutBranches = new Set(
-            liveRegistrations
+            keptRegistrations
               .map((entry) => entry.branch)
               .filter((branch): branch is string => branch !== null),
           );
@@ -11029,7 +11016,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           if (verified.headSha === null) {
             isUnbornRestore = true;
             const desired = input.branch?.trim() || verified.branch || "restored-worktree";
-            const branchTaken = existingBranches.some(
+            const branchTaken = [...existingBranches, ...checkedOutBranches].some(
               (name) => name.toLowerCase() === desired.toLowerCase(),
             );
             targetBranch = branchTaken
@@ -11112,7 +11099,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               if (existsOnDisk) {
                 return true;
               }
-              return liveRegistrations.some((entry) =>
+              return keptRegistrations.some((entry) =>
                 areFilesystemPathsEqual(entry.path, candidate),
               );
             });

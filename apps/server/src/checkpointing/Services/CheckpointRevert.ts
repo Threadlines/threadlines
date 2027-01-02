@@ -16,6 +16,7 @@ import type {
   OrchestrationGetRevertPlanInput,
   OrchestrationGetRevertPlanResult,
   OrchestrationThread,
+  ThreadCheckpointRevertRequestedPayload,
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
@@ -59,6 +60,12 @@ export interface SelectiveRevertOutcome {
   readonly unattributedPathCount: number;
   readonly noopPathCount: number;
   readonly skippedReason?: "missing-latest-checkpoint";
+  /** The commit of the thread's latest snapshot, or null when it is missing. */
+  readonly latestCheckpoint: string | null;
+  /** On a dry run, every file it can touch, with all names of a renamed one together. */
+  readonly files: ReadonlyArray<ReadonlyArray<string>>;
+  /** Every path that is staged otherwise than in HEAD. */
+  readonly staged: ReadonlyArray<string>;
 }
 
 /** Files one turn edited, by the names they had before and after it. */
@@ -94,12 +101,27 @@ export interface CheckpointRevertShape {
   ) => Effect.Effect<RevertFileOutcome | null, CheckpointServiceError>;
 
   /**
-   * Apply the revert to the workspace and report what happened.
+   * Narrow the plan to what the user checked, before anything is written. Resolves to
+   * why not when the thread has another turn or snapshot since, or a file is no longer in
+   * the plan.
+   */
+  readonly confirmFiles: (
+    context: CheckpointRevertContext,
+    reviewed: Pick<
+      typeof ThreadCheckpointRevertRequestedPayload.Type,
+      "files" | "expectedTurnId" | "expectedCheckpoint"
+    >,
+  ) => Effect.Effect<SelectiveRevertOutcome | { readonly refused: string }, CheckpointServiceError>;
+
+  /**
+   * Apply the revert to the workspace and report what happened. A selective revert
+   * changes only the files of the confirmed plan, on disk and staged.
    *
    * Returns null when the target checkpoint cannot be resolved.
    */
   readonly applyRevert: (
     context: CheckpointRevertContext,
+    confirmed?: SelectiveRevertOutcome,
   ) => Effect.Effect<RevertFileOutcome | null, CheckpointServiceError>;
 
   /**

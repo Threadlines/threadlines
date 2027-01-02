@@ -106,6 +106,14 @@ export interface VcsUnstageRevertedPathsInput {
   }>;
   /** Paths an undone turn created. */
   readonly created: ReadonlyArray<string>;
+  /** Only find the paths, and leave them staged. */
+  readonly dryRun?: boolean;
+}
+
+export interface VcsUnstagedPaths {
+  readonly unstaged: ReadonlyArray<string>;
+  /** Every path that was staged otherwise than in HEAD, as a deletion too. */
+  readonly staged: ReadonlyArray<string>;
 }
 
 export interface VcsRestoreCheckpointPathsInput {
@@ -265,7 +273,7 @@ export interface VcsCheckpointOps {
   ) => Effect.Effect<ReadonlyArray<VcsWorktreePathState>, VcsError>;
   readonly unstageRevertedPaths?: (
     input: VcsUnstageRevertedPathsInput,
-  ) => Effect.Effect<void, VcsError>;
+  ) => Effect.Effect<VcsUnstagedPaths, VcsError>;
   readonly restoreCheckpointPaths: (
     input: VcsRestoreCheckpointPathsInput,
   ) => Effect.Effect<void, VcsError>;

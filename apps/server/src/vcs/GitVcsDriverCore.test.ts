@@ -107,6 +107,27 @@ const git = (
     return result.stdout.trim();
   });
 
+// Simulate disconnecting a drive. The worktree's index stays in the main
+// repository and holds a different draft from the one on disk.
+const takeOtherWorktreeOffline = (cwd: string, branch = ["-b", "other"]) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const folder = yield* makeTmpDir();
+    const other = path.join(folder, "other");
+    const away = path.join(folder, "away");
+    yield* git(cwd, ["worktree", "add", other, ...branch]);
+    yield* writeTextFile(other, "draft.txt", "staged");
+    yield* git(other, ["add", "draft.txt"]);
+    yield* writeTextFile(other, "draft.txt", "working");
+    yield* fs.rename(other, away);
+    return Effect.gen(function* () {
+      yield* fs.rename(away, other);
+      assert.equal(yield* git(other, ["show", ":draft.txt"]), "staged");
+      assert.equal(yield* fs.readFileString(path.join(other, "draft.txt")), "working");
+    });
+  });
+
 class WaitForGitOutputError extends Data.TaggedError("WaitForGitOutputError")<{
   readonly message: string;
 }> {}
@@ -2374,6 +2395,7 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         const fileSystem = yield* FileSystem.FileSystem;
         yield* fileSystem.remove(worktreePath, { recursive: true });
 
+        const reconnect = yield* takeOtherWorktreeOffline(cwd);
         const recreated = yield* driver.createWorktree({
           cwd,
           path: worktreePath,
@@ -2381,6 +2403,7 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         });
         assert.equal(recreated.worktree.path, worktreePath);
         assert.equal(yield* git(worktreePath, ["branch", "--show-current"]), "feature/doomed");
+        yield* reconnect;
       }),
     );
 
@@ -4771,6 +4794,11 @@ it.effect(
         .pipe(Effect.exit);
       assert.strictEqual(badDelete._tag, "Failure");
 
+      // The checkout was recreated and deleted by hand since the snapshot.
+      yield* git(repoDir, ["worktree", "add", wtPath, "feat/recoverable"]);
+      yield* fileSystem.remove(wtPath, { recursive: true });
+      const reconnect = yield* takeOtherWorktreeOffline(repoDir);
+
       // Restore the snapshot and verify BOTH index (B) and working tree (C) plus binary, delete, untracked, and .env!
       const restored = yield* driver.restoreWorktreeSnapshot({
         cwd: repoDir,
@@ -4779,6 +4807,7 @@ it.effect(
       assert.strictEqual(restored.worktree.refName, "feat/recoverable");
       assert.strictEqual(restored.restoredChanges, true);
       assert.strictEqual(restored.snapshotDeleted, true);
+      yield* reconnect;
 
       const restoredPath = restored.worktree.path;
       const stagedTracked = yield* git(restoredPath, ["show", ":tracked.txt"]);
@@ -4909,6 +4938,44 @@ it.effect(
       );
     }).pipe(Effect.scoped, Effect.provide(layer));
   },
+);
+
+it.effect("restores a snapshot without taking its branch from an offline worktree", () =>
+  Effect.gen(function* () {
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* makeTmpDir();
+    const { initialBranch } = yield* initRepoWithCommit(cwd);
+    const wtPath = path.join(yield* makeTmpDir(), "wt");
+    const saveSnapshot = Effect.gen(function* () {
+      yield* writeTextFile(wtPath, "saved.txt", "saved");
+      yield* driver.removeWorktree({ cwd, path: wtPath, force: true });
+      return (yield* driver.listWorktreeSnapshots({ cwd })).snapshots[0]!.refName;
+    });
+
+    // The branch was checked out again on a drive that is now away.
+    yield* driver.createWorktree({
+      cwd,
+      path: wtPath,
+      refName: initialBranch,
+      newRefName: "other",
+    });
+    const heldElsewhere = yield* saveSnapshot;
+    const reconnect = yield* takeOtherWorktreeOffline(cwd, ["other"]);
+    const beside = yield* driver.restoreWorktreeSnapshot({ cwd, refName: heldElsewhere });
+    assert.equal(beside.worktree.refName, "feature/other-restored");
+    assert.equal(yield* fs.readFileString(path.join(wtPath, "saved.txt")), "saved");
+
+    // Leftovers of a half-deleted checkout keep the folder, not the branch.
+    const halfDeleted = yield* saveSnapshot;
+    yield* git(cwd, ["worktree", "add", wtPath, "feature/other-restored"]);
+    yield* fs.remove(path.join(wtPath, ".git"));
+    const moved = yield* driver.restoreWorktreeSnapshot({ cwd, refName: halfDeleted });
+    assert.equal(moved.worktree.refName, "feature/other-restored");
+    assert.notEqual(moved.worktree.path, beside.worktree.path);
+    yield* reconnect;
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );
 
 it.effect("refuses removeWorktree with snapshot when a submodule has dirty local edits", () => {

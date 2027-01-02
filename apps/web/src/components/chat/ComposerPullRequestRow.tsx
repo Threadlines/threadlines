@@ -30,11 +30,11 @@ import { isElectron } from "../../env";
 import { useConnectedComputerCapability } from "../../environments/computerCapabilities";
 import { readLocalApi } from "../../localApi";
 import {
-  pullRequestActionMutationOptions,
   pullRequestQueryKeys,
   usePullRequestDetail,
   type PullRequestDetailRead,
 } from "../../lib/pullRequestsReactQuery";
+import { pullRequestActionMutationOptions } from "../../lib/pullRequestWrites";
 import { cn } from "../../lib/utils";
 import {
   PullRequestHoverCard,

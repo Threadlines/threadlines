@@ -180,7 +180,7 @@ import {
 import { ComposerScheduleRequestPanel } from "./ComposerScheduleRequestPanel";
 import { ComposerSecretRequestPanel } from "./ComposerSecretRequestPanel";
 import { dockedSecretRequest } from "./secretRequestCard.logic";
-import { useScheduledTaskRequestsForThread } from "../../lib/scheduledTasksState";
+import { useScheduledTasksStore } from "../../lib/scheduledTasksState";
 import { ComposerRemoteStartPanel } from "./ComposerRemoteStartPanel";
 import { useHasChatReadCard } from "../../environments/chatReads/chatReads";
 import { usePendingLinkRequests } from "../sidebar/linkedComputers";
@@ -308,6 +308,7 @@ import {
   subscribeEnvironmentConnections,
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
+import { DICTATION_IN_USE_REASON, useDictationHost } from "./dictationHost";
 import { SurfaceShownContext, useSurfaceAttended } from "../../lib/pageAttention";
 import { isComposerEmpty } from "./sendRetry";
 import { deriveLatestContextWindowSnapshot } from "../../lib/contextWindow";
@@ -329,7 +330,7 @@ import { searchProviderSkills } from "../../providerSkillSearch";
 import { resolveComposerReferences } from "../../providerSkillReferences";
 import { useIsPhoneViewport } from "../../hooks/useMediaQuery";
 import { ComposerDictationControl, useDictationGestures } from "./ComposerDictationControl";
-import { useDictation } from "../../dictation/useDictation";
+import { dictationControlFor, spaceDictatedText, useDictation } from "../../dictation/useDictation";
 import { selectSidebarThreadSummaryByRef, useStore } from "../../store";
 import { readLeadProjectName } from "../../leadChat";
 
@@ -1353,12 +1354,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         : null,
     [activeThread, providerInstanceEntries],
   );
-  // A change to the scheduled tasks the agent asked for, waiting for the
-  // user's yes ("Ask me first"): the child-thread card's schedule kind.
-  const pendingScheduleRequest = useScheduledTaskRequestsForThread(
-    routeThreadRef.environmentId,
-    routeThreadRef.threadId,
-  )[0];
+  // Keep the scheduler's queue order. Deletion needs a decision even on Automatic.
+  const pendingScheduleRequest = useScheduledTasksStore((state) =>
+    state.byEnvironment[routeThreadRef.environmentId]?.requests?.find(
+      (request) => request.threadId === routeThreadRef.threadId,
+    ),
+  );
   // Settings the agent asked to change (`settings_change`): on its card until
   // the user answers, and while the change is being made.
   const pendingSettingsChange = useMemo(
@@ -2379,15 +2380,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerUnavailable = environmentUnavailable !== null || threadLocked !== null;
   // Dictation writes into the prompt, so it is blocked by everything that
   // blocks typing, named the way the placeholder names it.
+  const unreachableDictationReason = environmentUnavailable
+    ? `${environmentUnavailable.label} is ${
+        environmentUnavailable.connectionState === "connecting" ? "connecting" : "disconnected"
+      }`
+    : (threadLocked?.reason ?? null);
   const dictationDisabledReason = hasBlockingQuestion
     ? isComposerApprovalState
       ? "Resolve the approval first"
       : "Answer the question first"
-    : environmentUnavailable
-      ? `${environmentUnavailable.label} is ${
-          environmentUnavailable.connectionState === "connecting" ? "connecting" : "disconnected"
-        }`
-      : (threadLocked?.reason ?? null);
+    : unreachableDictationReason;
 
   // ------------------------------------------------------------------
   // Prompt helpers
@@ -2950,6 +2952,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // the caret through the same replacement path the command menu uses, with a
   // space added on either side only where the neighbouring character needs one.
   // Words spoken in a chat the user has left go to the end of its draft.
+  const dictationHost = useDictationHost();
   const insertDictatedText = useCallback(
     (text: string, leftChat: ScopedThreadRef | null) => {
       if (leftChat) {
@@ -2960,34 +2963,55 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       const currentText = promptRef.current;
       const cursor = Math.max(0, Math.min(currentText.length, composerCursor));
-      const before = currentText.slice(0, cursor).slice(-1);
-      const after = currentText.slice(cursor).slice(0, 1);
-      const prefix = before !== "" && !/\s/.test(before) ? " " : "";
-      const suffix = after !== "" && !/\s/.test(after) ? " " : "";
-      applyPromptReplacement(cursor, cursor, `${prefix}${text}${suffix}`, {
-        focusEditorAfterReplace: true,
+      applyPromptReplacement(cursor, cursor, spaceDictatedText(currentText, cursor, text), {
+        // Someone typing in a note keeps their place.
+        focusEditorAfterReplace: !dictationHost?.noteHasFocus(),
       });
     },
-    [applyPromptReplacement, composerCursor, promptRef, setComposerDraftPrompt],
+    [applyPromptReplacement, composerCursor, dictationHost, promptRef, setComposerDraftPrompt],
   );
 
-  const dictation = useDictation({
+  const dictationSession = useDictation({
     environmentId,
     chat: routeThreadRef,
     onText: insertDictatedText,
   });
+  const dictation = dictationControlFor(dictationSession, null);
+  const noteIsDictating = dictationSession.owner !== null && dictationSession.status !== "idle";
   // An approval or a question takes the mic's place, and the expanded browser covers it.
   const micShown =
     useContext(SurfaceShownContext) && !isComposerApprovalState && !hasBlockingQuestion;
   const dictationGestures = useDictationGestures({
     environmentId,
-    disabled: dictationDisabledReason !== null,
+    disabled: dictationDisabledReason !== null || noteIsDictating,
     micShown,
     dictation,
     keybindings,
     terminalOpen,
     modelPickerOpen: isComposerModelPickerOpen,
+    takesShortcut: () =>
+      dictationSession.isBusy() ? dictationSession.isOwner(null) : !dictationHost?.noteHasFocus(),
   });
+  // Note fields are not blocked by an approval or a question, only by a thread
+  // nothing can be done in.
+  useLayoutEffect(() => {
+    dictationHost?.publish({
+      session: dictationSession,
+      environmentId,
+      disabledReason: unreachableDictationReason,
+      keybindings,
+      terminalOpen,
+      modelPickerOpen: isComposerModelPickerOpen,
+    });
+  }, [
+    dictationHost,
+    dictationSession,
+    environmentId,
+    unreachableDictationReason,
+    keybindings,
+    terminalOpen,
+    isComposerModelPickerOpen,
+  ]);
   const dictationNotice: ComposerNotice | null = dictation.error
     ? {
         id: "dictation",
@@ -5108,7 +5132,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     <ComposerDictationControl
                       environmentId={environmentId}
-                      disabledReason={dictationDisabledReason}
+                      disabledReason={
+                        dictationDisabledReason ??
+                        (noteIsDictating ? DICTATION_IN_USE_REASON : null)
+                      }
                       isMobileViewport={isMobileViewport}
                       dictation={dictation}
                       gestures={dictationGestures}

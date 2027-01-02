@@ -271,6 +271,7 @@ export function makeCannedRoomHandlers(
       detail: "A card asks the user to confirm the task.",
     })),
     schedule_update: answer("schedule_update", () => ({ outcome: "asked_user" })),
+    schedule_delete: answer("schedule_delete", () => ({ outcome: "asked_user" })),
     scheduled_run_finish: answer("scheduled_run_finish", () => ({ outcome: "not_a_run" })),
     app_guide: answer("app_guide", () => ({
       outcome: "no_match",

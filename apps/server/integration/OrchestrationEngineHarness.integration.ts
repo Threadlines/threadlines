@@ -8,6 +8,8 @@ import {
   ProviderDriverKind,
   type OrchestrationEvent,
   type OrchestrationThread,
+  ThreadId,
+  type TurnId,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -23,6 +25,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { CheckpointRevertLive } from "../src/checkpointing/Layers/CheckpointRevert.ts";
+import { CheckpointRevert } from "../src/checkpointing/Services/CheckpointRevert.ts";
 import { CheckpointStoreLive } from "../src/checkpointing/Layers/CheckpointStore.ts";
 import { CheckpointStore } from "../src/checkpointing/Services/CheckpointStore.ts";
 import { TextGeneration, type TextGenerationShape } from "../src/textGeneration/TextGeneration.ts";
@@ -215,6 +218,20 @@ export interface OrchestrationIntegrationHarness {
   readonly bootstrap: ThreadBootstrap["Service"] | null;
   /** Real shells; only with `realTerminals`. */
   readonly terminals: TerminalManager["Service"] | null;
+  /** What the revert dialog sends with every file checked. */
+  readonly selectAllFiles: (
+    threadId: ThreadId,
+    turnCount: number,
+  ) => Effect.Effect<
+    {
+      readonly type: "thread.checkpoint.revert-files";
+      readonly turnCount: number;
+      readonly files: ReadonlyArray<string>;
+      readonly expectedTurnId: TurnId | null | undefined;
+      readonly expectedCheckpoint: string | null | undefined;
+    },
+    never
+  >;
   readonly waitForThread: (
     threadId: string,
     predicate: (thread: OrchestrationThread) => boolean,
@@ -637,6 +654,27 @@ export const makeOrchestrationIntegrationHarness = (
     ).pipe(Effect.forkIn(scope));
     yield* Effect.sleep(10);
 
+    const selectAllFiles: OrchestrationIntegrationHarness["selectAllFiles"] = (
+      threadId,
+      turnCount,
+    ) =>
+      tryRuntimePromise("plan a revert", () =>
+        runtime.runPromise(
+          Effect.flatMap(Effect.service(CheckpointRevert), (revert) =>
+            revert.getRevertPlan({ threadId, turnCount }),
+          ),
+        ),
+      ).pipe(
+        Effect.map(({ expectedTurnId, expectedCheckpoint, files = [] }) => ({
+          type: "thread.checkpoint.revert-files" as const,
+          turnCount,
+          files: files.flat(),
+          expectedTurnId,
+          expectedCheckpoint,
+        })),
+        Effect.orDie,
+      );
+
     const waitForThread: OrchestrationIntegrationHarness["waitForThread"] = (
       threadId,
       predicate,
@@ -768,6 +806,7 @@ export const makeOrchestrationIntegrationHarness = (
       pendingApprovalRepository,
       bootstrap: Option.getOrNull(bootstrap),
       terminals: Option.getOrNull(terminals),
+      selectAllFiles,
       waitForThread,
       waitForDomainEvent,
       waitForPendingApproval,

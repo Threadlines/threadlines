@@ -17,7 +17,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { SmilePlusIcon } from "lucide-react";
 import { useState } from "react";
 
-import { pullRequestReactionMutationOptions } from "../../lib/pullRequestsReactQuery";
+import { pullRequestReactionMutationOptions } from "../../lib/pullRequestWrites";
 import { cn } from "../../lib/utils";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { failureNotice, toastManager } from "../ui/toast";

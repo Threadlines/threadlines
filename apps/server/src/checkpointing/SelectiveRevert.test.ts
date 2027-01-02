@@ -1,9 +1,13 @@
+import * as NodePath from "node:path";
+
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   attributedPathsForTurnRange,
   buildSelectiveRevertPlan,
+  groupRenamedPaths,
   normalizeCheckpointFilePath,
+  pathsReportedEdited,
   renamesInUndoneTurns,
   versionBeforeTurns,
 } from "./SelectiveRevert.ts";
@@ -361,6 +365,64 @@ describe("buildSelectiveRevertPlan", () => {
     });
 
     expect(plan.restorePaths).toEqual(["src/App.ts"]);
+  });
+});
+
+describe("pathsReportedEdited", () => {
+  const edit = (data: unknown, status = "completed", itemType = "file_change") => ({
+    kind: "tool.completed",
+    payload: { itemType, status, data },
+  });
+
+  it("finds the edited files wherever an agent names them", () => {
+    const root = NodePath.resolve("/repo");
+    const inRepo = (name: string) => NodePath.join(root, name);
+    const activities = [
+      // Codex
+      edit({
+        item: {
+          changes: [
+            { path: inRepo("old.ts"), kind: { type: "update", move_path: inRepo("new.ts") } },
+          ],
+        },
+      }),
+      // Claude, which gives no line counts for a new file
+      edit({ toolName: "Write", input: { file_path: inRepo("src/made.ts") } }),
+      // OpenCode, Muse, Pi, Cursor
+      edit({ changes: [{ path: "src/patched.ts", kind: "update" }] }),
+      // ACP agents
+      edit({ kind: "edit", content: [{ type: "diff", path: inRepo("acp.ts"), newText: "" }] }),
+      edit({ kind: "delete", locations: [{ path: inRepo("removed.ts") }] }),
+      // None of these is an edit the agent finished.
+      edit({ changes: [{ path: "failed.ts" }] }, "failed"),
+      edit({ command: "rm ran.ts", path: "ran.ts" }, "completed", "command_execution"),
+      { ...edit({ changes: [{ path: "started.ts" }] }), kind: "tool.updated" },
+      // What the app itself lists after a turn: every file that changed.
+      edit({ files: [{ path: "draft.txt" }] }),
+    ];
+    expect([...pathsReportedEdited(activities, [root])].toSorted()).toEqual([
+      "acp.ts",
+      "new.ts",
+      "old.ts",
+      "removed.ts",
+      "src/made.ts",
+      "src/patched.ts",
+    ]);
+  });
+});
+
+describe("groupRenamedPaths", () => {
+  it("keeps every name of a renamed file in one choice, and other files apart", () => {
+    expect(
+      groupRenamedPaths(
+        ["NOTES.md", "a.md", "c.md", "new.md", "notes.md"],
+        [
+          ["a.md", "b.md"],
+          ["b.md", "c.md"],
+          ["already-back.md", "new.md"],
+        ],
+      ),
+    ).toEqual([["NOTES.md"], ["a.md", "c.md"], ["new.md"], ["notes.md"]]);
   });
 });
 

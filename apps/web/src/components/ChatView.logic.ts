@@ -2966,9 +2966,10 @@ export interface RevertConfirmView {
   readonly title: string;
   /** One-line answer to "what happens to my files", shown as the description. */
   readonly summary: string;
-  /** Paths that will revert (capped); overflow is counted separately. */
-  readonly revertPaths: ReadonlyArray<string>;
-  readonly revertPathOverflowCount: number;
+  /** The choices that start checked. Each has all names of a file, for renamed ones. */
+  readonly reportedFiles: ReadonlyArray<ReadonlyArray<string>>;
+  /** The user or a command may have changed these, so they start unchecked. */
+  readonly otherFiles: ReadonlyArray<ReadonlyArray<string>>;
   /** Label above the conflict list, when there are conflicts. */
   readonly conflictsLabel: string | null;
   /** Conflicting paths listed with human-readable reasons (capped). */
@@ -2994,17 +2995,12 @@ export function revertConflictReasonLabel(
 const DISCARD_NOTE = "This will discard newer messages and turn diffs in this thread.";
 const UNDO_NOTE = "This action cannot be undone.";
 
-/**
- * Builds the revert confirmation dialog content from a dry-run plan. Falls
- * back to mode-generic copy when the plan could not be fetched so the revert
- * is never blocked on the preview.
- */
+/** Builds the revert confirmation dialog content from a dry-run plan. */
 export function buildRevertConfirmView(input: {
   readonly turnCount: number;
   /** Messages come before the one reverted to: turns from before the folder had Git are in no count. */
   readonly keepsEarlierMessages: boolean;
-  readonly isWorktreeThread: boolean;
-  readonly plan: OrchestrationRevertPlan | null;
+  readonly plan: OrchestrationRevertPlan;
 }): RevertConfirmView {
   const title =
     input.turnCount === 0
@@ -3014,39 +3010,26 @@ export function buildRevertConfirmView(input: {
       : `Revert this thread to checkpoint ${input.turnCount}?`;
   const fileCount = (count: number): string => `${count} file${count === 1 ? "" : "s"}`;
   const empty = {
-    revertPaths: [],
-    revertPathOverflowCount: 0,
+    reportedFiles: [],
+    otherFiles: [],
     conflictsLabel: null,
     conflicts: [],
     conflictOverflowCount: 0,
   };
 
-  if (input.plan === null) {
-    return {
-      title,
-      summary: DISCARD_NOTE,
-      ...empty,
-      notes: [
-        // Local (shared-checkout) threads take the selective revert path,
-        // which only touches files attributed to this thread.
-        ...(input.isWorktreeThread
-          ? []
-          : ["Files changed by other threads or sessions are preserved."]),
-        UNDO_NOTE,
-      ],
-    };
-  }
-
   if (input.plan.mode === "workspace") {
     return {
       title,
-      summary: "This thread owns its worktree, so the entire checkout will be restored.",
+      summary:
+        "This thread owns its worktree, so the entire checkout will be restored, including edits you made yourself.",
       ...empty,
       notes: [DISCARD_NOTE, UNDO_NOTE],
     };
   }
 
-  const revertPaths = input.plan.revertPaths.slice(0, MAX_REVERT_CONFIRM_LIST_ITEMS);
+  const reported = new Set(input.plan.revertPaths);
+  const isReported = (names: ReadonlyArray<string>) => names.every((name) => reported.has(name));
+  const files = input.plan.files ?? [];
   const conflicts = input.plan.conflicts
     .slice(0, MAX_REVERT_CONFIRM_LIST_ITEMS)
     .map((conflict) => ({
@@ -3057,11 +3040,11 @@ export function buildRevertConfirmView(input: {
   return {
     title,
     summary:
-      input.plan.revertFileCount > 0
-        ? `${fileCount(input.plan.revertFileCount)} from this thread will be reverted:`
-        : "No file changes need to be reverted.",
-    revertPaths,
-    revertPathOverflowCount: Math.max(0, input.plan.revertFileCount - revertPaths.length),
+      files.length === 0
+        ? "No file changes need to be reverted."
+        : "Checked files are reverted. Unchecked files stay as they are, on disk and in Git's staging area.",
+    reportedFiles: files.filter(isReported),
+    otherFiles: files.filter((names) => !isReported(names)),
     conflictsLabel:
       input.plan.conflictCount > 0
         ? `${fileCount(input.plan.conflictCount)} with conflicting edits will be left untouched:`
@@ -3069,7 +3052,7 @@ export function buildRevertConfirmView(input: {
     conflicts,
     conflictOverflowCount: Math.max(0, input.plan.conflictCount - conflicts.length),
     notes: [
-      "Changes from other threads, sessions, and manual edits are preserved.",
+      "Changes from other threads and sessions are preserved.",
       ...(input.plan.hasProviderSession
         ? []
         : [

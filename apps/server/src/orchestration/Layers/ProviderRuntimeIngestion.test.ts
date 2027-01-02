@@ -9382,6 +9382,11 @@ describe("ProviderRuntimeIngestion", () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
 
+    const shell = vi.spyOn(harness.snapshotQuery, "getThreadShellById");
+    onTestFinished(() => {
+      shell.mockRestore();
+    });
+
     harness.emit({
       type: "thread.token-usage.updated",
       eventId: asEventId("evt-thread-token-usage-updated"),
@@ -9412,6 +9417,7 @@ describe("ProviderRuntimeIngestion", () => {
         (activity: ProviderRuntimeTestActivity) => activity.kind === "context-window.updated",
       ),
     );
+    expect(shell).toHaveBeenCalledWith(asThreadId("thread-1"), { includeDiffStat: false });
 
     const usageActivity = thread.activities.find(
       (activity: ProviderRuntimeTestActivity) => activity.kind === "context-window.updated",

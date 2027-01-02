@@ -158,6 +158,11 @@ export interface ProjectionTurnRepositoryShape {
     input: GetProjectionTurnByTurnIdInput,
   ) => Effect.Effect<Option.Option<ProjectionTurnById>, ProjectionRepositoryError>;
 
+  /** A turn recorded before the latest turn, once that turn finished with a checkpoint. */
+  readonly getStateBeforeLatest: (
+    input: GetProjectionTurnByTurnIdInput,
+  ) => Effect.Effect<Option.Option<ProjectionTurnState>, ProjectionRepositoryError>;
+
   /**
    * Clears checkpoint fields on conflicting rows that reuse the same checkpoint turn count in a thread, excluding the provided turn.
    */
