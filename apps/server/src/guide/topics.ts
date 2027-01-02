@@ -319,6 +319,7 @@ A thread link from an assistant or a phone alert, opened in a computer's browser
     title: "Scheduled and event tasks",
     keywords: [
       "schedule",
+      "schedule_delete",
       "cron",
       "recurring",
       "every day",
@@ -335,6 +336,12 @@ New task opens an editor laid out like the new-thread screen: "New task in [proj
 Tasks run while Threadlines is running on that computer. A time missed while it was off or asleep gets one catch-up run when it's back, if the missed time was within the last 7 days. A Mac that wakes only briefly for upkeep (screen off) starts nothing; runs wait until it's fully awake. The desktop app can keep the computer awake for them.
 
 Agents can list, create and change scheduled tasks when {place:threads.agentThreads} isn't Off; with Ask me first, a card asks you before a change takes effect. A task an agent sets up on a model already in the room runs at the reasoning you set for that agent, unless the agent or you name another level.
+
+To delete one time-based task from chat, ask directly in a thread you started in its project on the same computer. Pause the task before sending your request. Threadlines checks when that computer first received the message, even if it waited in a queue. If you pause or edit the task later, ask again in a new turn. No run can be starting, queued or in progress. If several tasks match, the agent should ask which one first. Use {place:scheduled} for manual tasks, event hooks or saved event history, or if the chat uses a shared tool connection.
+
+Only one task can be proposed for deletion per turn. To change your choice, wait for the agent to finish and send a new message. A new deletion card cancels the previous unanswered deletion card in this chat, even for a different task.
+
+Even on Automatic, Delete task on the card opens a dialog showing the task's name, short ID and number of run records. Cancel returns you to the card. Delete permanently removes the task, its settings, instructions and run history. Threads and project files stay. To decline the request, choose Not now on the card. If the card expires, the task changes or another run starts, ask again for a new card.
 
 Below the tasks, Check-backs lists the threads an agent set itself to come back to, soonest first, with when and why. A row opens its thread, and Cancel ends the check-back (it stops that agent's session; one saved to the project has no Cancel). Stop in the thread ends every check-back its agents set, by stopping each such agent's session, so work it left running in the background stops too. One saved to the project goes quiet but stays listed, and comes back the next time that agent runs; ask the agent to delete it to end it for good. A thread with a check-back can still wrap up: in Wrapped its row shows a clock with the time left, and it comes back to the list when the agent does.`,
   },

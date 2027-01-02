@@ -1240,7 +1240,7 @@ export function AgentThreadsRow() {
       place="threads.agentThreads"
       description={
         mode === "auto"
-          ? "The thread's agent can start threads of its own and change scheduled tasks, without asking you."
+          ? "The agent can start threads and create or edit scheduled tasks without asking. Deleting a task always needs your approval."
           : mode === "ask"
             ? "The thread's agent can ask to start threads of its own or change scheduled tasks, and you decide each time."
             : "The thread's agent never starts threads of its own or changes scheduled tasks."

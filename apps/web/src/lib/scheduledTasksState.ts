@@ -10,9 +10,7 @@
 import type {
   EnvironmentId,
   ScheduledTask,
-  ScheduledTaskRequest,
   ScheduledTasksSnapshot,
-  ThreadId,
   ThreadScheduledRun,
 } from "@threadlines/contracts";
 import { useEffect, useMemo } from "react";
@@ -165,25 +163,6 @@ export function useScheduledTaskGroups(): readonly ScheduledTaskGroup[] {
         tasks: byEnvironment[environment.environmentId]?.tasks ?? null,
       })),
     [byEnvironment, environments],
-  );
-}
-
-const NO_REQUESTS: readonly ScheduledTaskRequest[] = [];
-
-/** An agent's changes to the tasks waiting for the user, from one thread. */
-export function useScheduledTaskRequestsForThread(
-  environmentId: EnvironmentId | null,
-  threadId: ThreadId | null,
-): readonly ScheduledTaskRequest[] {
-  const requests = useScheduledTasksStore((state) =>
-    environmentId === null ? undefined : state.byEnvironment[environmentId]?.requests,
-  );
-  return useMemo(
-    () =>
-      requests === undefined || threadId === null
-        ? NO_REQUESTS
-        : requests.filter((request) => request.threadId === threadId),
-    [requests, threadId],
   );
 }
 

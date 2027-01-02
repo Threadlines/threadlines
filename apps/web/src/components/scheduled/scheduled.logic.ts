@@ -306,11 +306,11 @@ export function describeNextRun(task: ScheduledTask, nowMs: number, timeZone?: s
 }
 
 // ---------------------------------------------------------------------------
-// An agent's schedule_create and schedule_update calls, in its chat
+// An agent's scheduled-task changes and proposals in its chat
 // ---------------------------------------------------------------------------
 
 /** The schedule tools whose calls leave a record in the chat. */
-export type ScheduleChangeTool = "schedule_create" | "schedule_update";
+export type ScheduleChangeTool = "schedule_create" | "schedule_update" | "schedule_delete";
 
 const SCHEDULE_CALL_OUTCOMES = new Set([
   "created",
@@ -323,10 +323,10 @@ const SCHEDULE_CALL_OUTCOMES = new Set([
 ] as const);
 type ScheduleCallOutcome = typeof SCHEDULE_CALL_OUTCOMES extends Set<infer T> ? T : never;
 
-/** What a schedule_create or schedule_update result said, as far as it survived. */
+/** What a schedule tool's result said, as far as it survived. */
 export interface ScheduleCallResult {
   readonly outcome: ScheduleCallOutcome | null;
-  /** The task it made or changed, or will once the user allows it. */
+  /** The task it made, changed or asked about. */
   readonly taskId: ScheduledTaskId | null;
   /** The card's request, when it asked the user. */
   readonly requestId: string | null;
@@ -398,11 +398,28 @@ export function describeScheduleCall(input: {
         ? "failed"
         : null
       : (SCHEDULE_REFUSAL_WORDS[result.outcome] ?? null);
+  // A refusal can arrive before the scheduler ever shows a card.
   if (refusal !== null) {
     return {
-      heading: creating ? "Tried to schedule a task" : "Tried to change a scheduled task",
+      heading:
+        tool === "schedule_delete"
+          ? "Tried to delete a scheduled task"
+          : creating
+            ? "Tried to schedule a task"
+            : "Tried to change a scheduled task",
       outcome: refusal,
       open: null,
+    };
+  }
+  // Only the user can delete. A missing task or card tells us nothing about that decision.
+  if (tool === "schedule_delete") {
+    return {
+      heading:
+        result.name === null
+          ? "Asked to delete a scheduled task"
+          : `Asked to delete “${result.name}”`,
+      outcome: input.waiting ? "waiting for you" : null,
+      open: task?.id ?? null,
     };
   }
   const name = task?.name ?? result.name;

@@ -8,6 +8,7 @@ import {
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
   type OrchestrationCommand,
+  type ScheduledTask,
   SideTurnId,
   ThreadId,
   ThreadParticipantId,
@@ -32,10 +33,10 @@ import { ComputerLinkRepository } from "../links/ComputerLinkRepository.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectContext } from "../projectContext/ProjectContext.ts";
+import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
 import * as PreviewAutomationBroker from "../preview/PreviewAutomationBroker.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
-import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   makeSecretScrubber,
@@ -764,6 +765,7 @@ describe("MCP endpoints", () => {
           );
           expect("tools" in listed && listed.tools).not.toContain("ask_choice");
           expect("tools" in listed && listed.tools).not.toContain("thread_request_action");
+          expect("tools" in listed && listed.tools).not.toContain("schedule_delete");
           expect("tools" in listed && listed.tools).not.toContain("thread_archived");
           expect("tools" in listed && listed.tools).not.toContain("pr_watch");
           const tooLong = yield* Effect.promise(() =>
@@ -1020,6 +1022,7 @@ describe("MCP endpoints", () => {
                 (name) =>
                   name !== "thread_request_action" &&
                   name !== "thread_archived" &&
+                  name !== "schedule_delete" &&
                   name !== "pr_watch",
               ),
               "scheduled_run_finish",
@@ -1219,6 +1222,123 @@ describe("MCP endpoints", () => {
       ).pipe(onLoopback),
     );
   });
+
+  // Exercise the actual MCP decoder, including the compact dispatcher. Each refusal
+  // must happen before the scheduler receives a request to show a card.
+  const taskId = "9aa69a41-1234-4444-aaaa-b46d2daff1ee";
+  const otherId = "9aa69a41-5678-4444-aaaa-b46d2daff1ee";
+  const unknownTask = {
+    result: {
+      structuredContent: { outcome: "refused", detail: expect.stringContaining("in this project") },
+    },
+  };
+  it.each([
+    {
+      why: "a simultaneous pause",
+      args: { id: taskId, paused: true },
+      expected: { error: { code: -32602 } },
+    },
+    {
+      why: "an extra id via tool_call",
+      tool: "tool_call",
+      args: { tool: "schedule_delete", arguments: { id: taskId, secondId: otherId } },
+      expected: {
+        result: {
+          isError: true,
+          content: [{ text: expect.stringContaining("Invalid arguments") }],
+        },
+      },
+    },
+    {
+      why: "multiple ids via tool_call",
+      tool: "tool_call",
+      args: { tool: "schedule_delete", arguments: { id: [taskId, otherId] } },
+      expected: {
+        result: {
+          isError: true,
+          content: [{ text: expect.stringContaining("Invalid arguments") }],
+        },
+      },
+    },
+    { why: "a shared short id", args: { id: taskId.slice(0, 8) }, expected: unknownTask },
+    { why: "another project's id", args: { id: otherId }, expected: unknownTask },
+    {
+      why: "a shared connection",
+      args: { id: taskId },
+      scope: { toolDirectory: "shared" },
+      expected: { result: { structuredContent: { outcome: "not_allowed" } } },
+    },
+    {
+      why: "a scheduled run",
+      args: { id: taskId },
+      scope: { scheduledRun: true },
+      expected: { result: { structuredContent: { outcome: "not_allowed" } } },
+    },
+    {
+      why: "a turn change during the lookup",
+      args: { id: taskId },
+      afterLookup: "turn-2",
+      expected: {
+        result: {
+          structuredContent: {
+            outcome: "not_allowed",
+            detail: expect.stringContaining("own turn"),
+          },
+        },
+      },
+    },
+  ])(
+    "schedule_delete refuses $why without a card",
+    async ({ args, tool, scope, afterLookup, expected }) => {
+      const thread = {
+        ...ROOM_THREAD,
+        projectId: "local",
+        deletedAt: null,
+        session: { activeTurnId: "turn-1", participantId: null },
+      };
+      const propose = vi.fn(() => Effect.die("Unexpected deletion proposal"));
+      const schedules = Layer.mock(ScheduledTasks)({
+        snapshot: Effect.sync(() => {
+          thread.session.activeTurnId = afterLookup ?? "turn-1";
+          return {
+            tasks: [
+              { id: taskId, name: "Check PR", projectId: thread.projectId },
+              { id: otherId, name: "Check PR", projectId: "elsewhere" },
+            ] as ScheduledTask[],
+            requests: [],
+            timeZone: "UTC",
+          };
+        }),
+        propose,
+      });
+      const response = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const base = yield* serve(
+              McpRoomServer.layer.pipe(
+                Layer.provide(Layer.merge(roomServerStubs(undefined, thread), schedules)),
+              ),
+            );
+            const credential = yield* mcpSessionRegistry.credentialFor({
+              sessionKey: THREAD,
+              browser: false,
+              room: true,
+              compactDeferredTools: tool === "tool_call",
+              ...scope,
+            });
+            yield* Effect.addFinalizer(() =>
+              mcpSessionRegistry.revoke(THREAD, credential.generation),
+            );
+            return yield* Effect.promise(() =>
+              callToolRpc(`${base}/mcp/room`, credential.token, tool ?? "schedule_delete", args),
+            );
+          }),
+        ).pipe(onLoopback),
+      );
+      expect(response).toMatchObject(expected);
+      expect(propose).not.toHaveBeenCalled();
+    },
+  );
 
   it("delivers the same unconfirmed thread actions through native and compact tools", async () => {
     const projectId = "project-1";
@@ -1818,6 +1938,7 @@ describe("MCP endpoints", () => {
           expect(standardTools).not.toContain("tool_help");
           expect(standardTools).not.toContain("tool_call");
           expect(standardTools).toContain("schedule_create");
+          expect(standardTools).toContain("schedule_delete");
 
           const sideTools = "tools" in sideListed ? sideListed.tools : [];
           expect(sideTools).not.toContain("tool_help");
@@ -1832,6 +1953,7 @@ describe("MCP endpoints", () => {
             helpAll.structuredContent.tools as Array<{ name: string }>
           ).map((item) => item.name);
           expect(listedDeferredNames).toContain("schedule_create");
+          expect(listedDeferredNames).toContain("schedule_delete");
           expect(listedDeferredNames).toContain("settings_change");
           expect(listedDeferredNames).toContain("ask_choice");
           expect(listedDeferredNames).toContain("thread_request_action");

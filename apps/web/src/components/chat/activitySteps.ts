@@ -27,6 +27,7 @@ import type { ScopedThreadRef } from "@threadlines/contracts";
 import type { ApprovalWait, WorkLogEntry, WorkLogStepBlock } from "../../session-logic";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { type RoomAgentNames, roomAgentNameByKey } from "../../rooms";
+import type { ScheduleChangeTool } from "../scheduled/scheduled.logic";
 import {
   basePhrase,
   blockedPhrase,
@@ -663,12 +664,16 @@ function roomToolDraft(
       return routine(phrase("Searched your chats", "Searching your chats"));
     case "thread_move":
       return notable(phrase("Moved the thread", "Moving the thread"));
-    // Scheduled tasks: a finished create or change leaves its own record in
-    // the chat (MessagesTimeline); these words are for while it runs.
+    // A schedule change leaves its own record once the call finishes.
     case "schedule_create":
       return notable(phrase("Scheduled a task", "Scheduling a task"), "clock");
     case "schedule_update":
       return notable(phrase("Changed a scheduled task", "Changing a scheduled task"), "clock");
+    case "schedule_delete":
+      return notable(
+        phrase("Asked to delete a scheduled task", "Asking to delete a scheduled task"),
+        "clock",
+      );
     case "schedule_list":
       return routine(
         phrase("Checked the scheduled tasks", "Checking the scheduled tasks"),
@@ -1030,6 +1035,11 @@ function runningCallProgress(entry: WorkLogEntry): string | null {
  */
 export function threadlinesRoomToolOf(entry: WorkLogEntry): string | null {
   return serverToolOf(entry, "threadlines_room");
+}
+
+/** Keep the feed and timeline in agreement about which calls have a scheduled-task record. */
+export function isScheduleChangeTool(tool: string | null): tool is ScheduleChangeTool {
+  return tool === "schedule_create" || tool === "schedule_update" || tool === "schedule_delete";
 }
 
 /** Whether a call put a panel in the chat (isAnswerPanel) that its step only

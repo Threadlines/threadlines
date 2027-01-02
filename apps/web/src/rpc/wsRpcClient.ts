@@ -1810,7 +1810,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       subscribe: (listener, options) =>
         transport.subscribe(
           (client) =>
-            client[WS_METHODS.scheduledTasksSubscribe]({ supports: SCHEDULED_TASK_CLIENT_SUPPORT }),
+            client[WS_METHODS.scheduledTasksSubscribe]({
+              supports: SCHEDULED_TASK_CLIENT_SUPPORT,
+              deleteRequests: true,
+            }),
           listener,
           { ...options, tag: WS_METHODS.scheduledTasksSubscribe },
         ),

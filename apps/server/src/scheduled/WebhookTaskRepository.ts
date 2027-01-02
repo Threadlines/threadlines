@@ -318,9 +318,13 @@ const toEvent = (row: WebhookEventDbRow): WebhookEventRow => ({
 });
 
 export interface WebhookTaskRepositoryShape {
-  /** Runs `effect` in one transaction with any repository on this database. */
+  /**
+   * Run a transaction across repositories. Publish only after the outer commit,
+   * even if the requesting client disconnects while the change is being published.
+   */
   readonly transact: <A, E, R>(
     effect: Effect.Effect<A, E, R>,
+    onCommit?: Effect.Effect<void>,
   ) => Effect.Effect<A, E | WebhookTaskRepositoryError, R>;
 
   // Addresses ---------------------------------------------------------------
@@ -526,9 +530,10 @@ const make = Effect.gen(function* () {
 
   const transact: WebhookTaskRepositoryShape["transact"] = <A, E, R>(
     effect: Effect.Effect<A, E, R>,
+    onCommit?: Effect.Effect<void>,
   ) =>
     sql
-      .withTransaction(effect)
+      .withTransaction(onCommit ? effect.pipe(Effect.tap(() => sql.afterCommit(onCommit))) : effect)
       .pipe(
         Effect.mapError((error) =>
           SqlError.isSqlError(error)

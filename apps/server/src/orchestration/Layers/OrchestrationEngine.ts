@@ -68,6 +68,52 @@ const isOrchestrationCommandPreviouslyRejectedError = Schema.is(
 );
 const isOrchestrationCommandInvariantError = Schema.is(OrchestrationCommandInvariantError);
 
+/** A phone clock can be ahead of the scheduler. Keep host receipt separate from display time. */
+function withMessageReceipt(
+  event: Omit<OrchestrationEvent, "sequence">,
+  model: OrchestrationReadModel,
+  envelope: CommandEnvelope,
+): Omit<OrchestrationEvent, "sequence"> {
+  if (
+    event.type !== "thread.message-sent" &&
+    event.type !== "thread.follow-up-submitted" &&
+    event.type !== "thread.follow-up-queued"
+  ) {
+    return event;
+  }
+  const { command, startedAtMs } = envelope;
+  const payload = event.payload;
+  if ("followUp" in payload) {
+    const followUp = payload.followUp;
+    if (followUp.ingestedAt || (!followUp.composer && !followUp.sentFrom)) return event;
+    // A failed steer can return to the queue. Never give it a later receipt.
+    const ingestedAt =
+      command.type === "thread.follow-up.submit" && command.requeued
+        ? command.requeuedIngestedAt
+        : new Date(startedAtMs).toISOString();
+    if (!ingestedAt) return event;
+    return {
+      ...event,
+      payload: { ...payload, followUp: { ...followUp, ingestedAt } },
+    };
+  }
+  if (
+    !("messageId" in payload) ||
+    !("role" in payload) ||
+    payload.role !== "user" ||
+    !("composer" in payload || "sentFrom" in payload)
+  ) {
+    return event;
+  }
+  // Sending a queued message stamps it with a new display time. Use the original
+  // receipt, even when the same command has already taken it out of the queue.
+  const queued = model.threads
+    .find((thread) => thread.id === event.aggregateId)
+    ?.queuedFollowUps?.find((entry) => entry.messageId === payload.messageId);
+  const ingestedAt = queued ? queued.ingestedAt : new Date(startedAtMs).toISOString();
+  return ingestedAt ? { ...event, metadata: { ...event.metadata, ingestedAt } } : event;
+}
+
 interface CommandEnvelope {
   command: OrchestrationCommand;
   /** Its pictures, on their way to files; null when it has none. */
@@ -950,7 +996,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 );
               }
               for (const nextEvent of eventBases) {
-                const savedEvent = yield* eventStore.append(nextEvent);
+                const savedEvent = yield* eventStore.append(
+                  withMessageReceipt(nextEvent, commandReadModel, envelope),
+                );
                 nextCommandReadModel = yield* projectEvent(nextCommandReadModel, savedEvent);
                 yield* projectionPipeline.projectEvent(savedEvent);
                 const cancellation = cancelWatchesForEvent(sql, savedEvent, command);

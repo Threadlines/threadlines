@@ -474,6 +474,7 @@ const ScheduledTasksLayerLive = Layer.mergeAll(
   Layer.provideMerge(ScheduledTaskRepositoryLive),
   Layer.provide(
     Layer.mergeAll(
+      ProjectionProjectRepositoryLive,
       ProjectionTurnRepositoryLive,
       WebhookTaskRepositoryLive,
       ServerSecretStoreLive,

@@ -174,6 +174,7 @@ const ROOM_TOOL_REACH = {
   schedule_list: "project",
   schedule_create: "changes",
   schedule_update: "changes",
+  schedule_delete: "changes",
   // Records that the caller's own scheduled run is done: its own thread only.
   scheduled_run_finish: "own",
   // An answer goes to the caller's own chat, never another agent's thread.
@@ -336,7 +337,9 @@ const makeRoomListingResolver = Effect.gen(function* () {
       // A shared directory cannot identify the chat that would receive a user decision.
       if (
         scope.toolDirectory !== undefined &&
-        (tool === CHOICE_TOOL_NAME || THREAD_ACTION_TOOL_NAMES.some((name) => name === tool))
+        (tool === CHOICE_TOOL_NAME ||
+          tool === "schedule_delete" ||
+          THREAD_ACTION_TOOL_NAMES.some((name) => name === tool))
       )
         continue;
       if (
@@ -955,6 +958,10 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
       schedule_update: (input) =>
         changes("schedule_update", input, (scope) =>
           scheduleHandlers.schedule_update(scope, input),
+        ),
+      schedule_delete: (input) =>
+        changes("schedule_delete", input, (scope) =>
+          scheduleHandlers.schedule_delete(scope, input),
         ),
       scheduled_run_finish: (input) =>
         own("scheduled_run_finish", (scope) =>

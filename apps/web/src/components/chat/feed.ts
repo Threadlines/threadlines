@@ -27,7 +27,7 @@ import type {
 import { roomAgentKey, roomTurnOwners } from "../../rooms";
 import type { WorkLogEntry } from "../../session-logic";
 import type { ChatMessage, TurnDiffSummary } from "../../types";
-import { approvalStandstills, threadlinesRoomToolOf } from "./activitySteps";
+import { approvalStandstills, isScheduleChangeTool, threadlinesRoomToolOf } from "./activitySteps";
 import { feedStep, isRestartStop, stepLandedAt } from "./feedSteps";
 import { feedPartId, foldsAsProgressNote, type FeedList, type FeedView } from "./feedView";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
@@ -814,5 +814,5 @@ function waitedForReader(entry: WorkLogEntry): boolean {
 export function isRecordedCall(entry: WorkLogEntry): boolean {
   if (entry.executionState === "running") return false;
   const tool = threadlinesRoomToolOf(entry);
-  return tool === "thread_start" || tool === "schedule_create" || tool === "schedule_update";
+  return tool === "thread_start" || isScheduleChangeTool(tool);
 }

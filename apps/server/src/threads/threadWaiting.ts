@@ -247,7 +247,9 @@ export function threadWaitingItems(
       summary:
         request.action === "create"
           ? "Wants to create a scheduled task"
-          : "Wants to change a scheduled task",
+          : request.action === "delete"
+            ? "Wants to delete a scheduled task"
+            : "Wants to change a scheduled task",
       asks: "scheduled-task",
       detail: clip([request.name, ...request.details].join(" · "), WAITING_DETAIL_CHAR_LIMIT),
     });

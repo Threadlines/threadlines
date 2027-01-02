@@ -5,19 +5,13 @@ import { useMemo } from "react";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { useScheduledTasksStore } from "../../lib/scheduledTasksState";
 import { cn } from "../../lib/utils";
-import {
-  describeScheduleCall,
-  parseScheduleCallResult,
-  type ScheduleChangeTool,
-} from "../scheduled/scheduled.logic";
+import { describeScheduleCall, parseScheduleCallResult } from "../scheduled/scheduled.logic";
 import { useScheduledNavigation } from "../scheduled/useScheduledNavigation";
-import { threadlinesRoomToolOf } from "./activitySteps";
+import { isScheduleChangeTool, threadlinesRoomToolOf } from "./activitySteps";
 import type { TimelineWorkEntry } from "./MessagesTimeline.logic";
 
 /**
- * Where the agent created or changed a scheduled task: one line with the task
- * as it is now (its schedule and next run), or its card still waiting for the
- * user. A click opens the task on the Scheduled page.
+ * A scheduled-task change or proposal. A live task can open on the Scheduled page.
  */
 export default function ScheduleCallRecordLine({
   activeThreadEnvironmentId,
@@ -35,8 +29,8 @@ export default function ScheduleCallRecordLine({
     () => parseScheduleCallResult(entry.toolResult ?? entry.outputPreview),
     [entry.outputPreview, entry.toolResult],
   );
-  const tool: ScheduleChangeTool =
-    threadlinesRoomToolOf(entry) === "schedule_update" ? "schedule_update" : "schedule_create";
+  const tool = threadlinesRoomToolOf(entry);
+  if (!isScheduleChangeTool(tool)) return null;
   const record = describeScheduleCall({
     tool,
     result,

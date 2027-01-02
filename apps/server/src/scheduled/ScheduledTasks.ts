@@ -28,6 +28,7 @@
  * nothing starts then: due slots stay unclaimed and launches unresumed until
  * it's fully awake, and a slot claimed then is a catch-up run.
  */
+import { isDeepStrictEqual } from "node:util";
 import {
   type AgentThreadsMode,
   type ChildThreadLaunch,
@@ -133,6 +134,7 @@ import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
 import { isLinkFenced } from "../orchestration/linkFence.ts";
+import { isScheduledTaskError, makeTaskDeletion, type DeleteProposal } from "./taskDeletion.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { SystemWake } from "../power/Services/SystemWake.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -282,10 +284,10 @@ export interface ScheduledTasksShape {
     input: ScheduledTaskRunNowInput,
   ) => Effect.Effect<ScheduledRun, ScheduledTaskError>;
   /**
-   * An agent's change to the tasks (schedule_create, schedule_update),
+   * An agent's change to the tasks (schedule_create, schedule_update, schedule_delete),
    * checked first: applied at once (`auto`) or recorded for the user to
-   * answer (`ask`). `requestId` is the call's own, so a retried call finds
-   * its first one's request or task.
+   * answer (`ask`). Deletion always asks and shares one request id per
+   * thread and turn. Other changes get one id per distinct call.
    */
   readonly propose: (input: {
     readonly requestId: string;
@@ -299,14 +301,15 @@ export interface ScheduledTasksShape {
     readonly mode: Effect.Effect<AgentThreadsMode>;
     /** The asking agent's own access: a task with more is the user's to change. */
     readonly callerRuntimeMode: RuntimeMode;
-    readonly change: ScheduledTaskChange;
+    /** Deletion always asks, including in Automatic mode. */
+    readonly change: ScheduledTaskChange | DeleteProposal;
   }) => Effect.Effect<
     | { readonly outcome: "off" }
     | { readonly outcome: "applied"; readonly task: ScheduledTask }
     | {
         readonly outcome: "asked_user";
         readonly requestId: string;
-        /** The task it makes or changes once the user allows it. */
+        /** The task the card is about. */
         readonly taskId: ScheduledTaskId;
         readonly name: string;
       },
@@ -497,11 +500,16 @@ export const refuseAgentEventChange = (
 export const snapshotForClient = (
   snapshot: ScheduledTasksSnapshot,
   supports: ScheduledTaskClientSupport | undefined,
-): ScheduledTasksSnapshot =>
-  supports?.includes("webhook") === true
-    ? snapshot
+  deleteRequests = false,
+): ScheduledTasksSnapshot => {
+  // Older clients only understand create/update and have a generic Allow button.
+  const requests = deleteRequests
+    ? snapshot.requests
+    : snapshot.requests.filter((request) => request.action !== "delete");
+  return supports?.includes("webhook") === true
+    ? { ...snapshot, requests }
     : {
-        requests: snapshot.requests,
+        requests,
         timeZone: snapshot.timeZone,
         tasks: snapshot.tasks.flatMap((task) => {
           if (task.cadence.kind === "webhook") return [];
@@ -513,6 +521,7 @@ export const snapshotForClient = (
           ];
         }),
       };
+};
 
 /** Headers an event task's hook may keep beyond the usual ones (RelayHookKeptHeaders). */
 const MAX_KEPT_HEADERS = 32;
@@ -562,15 +571,30 @@ const webhookState = (
   ...(extra.eventsChangedAt !== null ? { eventsChangedAt: extra.eventsChangedAt } : {}),
 });
 
-const toRequest = (row: ScheduledTaskRequestRow): ScheduledTaskRequest => ({
-  requestId: row.requestId,
-  threadId: row.threadId,
-  action: row.action,
-  taskId: row.taskId,
-  name: row.payload.name,
-  details: row.payload.details,
-  createdAt: row.createdAt,
-});
+/** Only show instructions for the task and history the user would remove. */
+const toRequest = (
+  row: ScheduledTaskRequestRow,
+  tasks: ReadonlyArray<ScheduledTaskRow>,
+  historyKeys: ReadonlyMap<ScheduledTaskId, string | null>,
+): ScheduledTaskRequest => {
+  const change = row.payload.change;
+  const review =
+    change.kind === "delete" && historyKeys.get(change.review.id) === change.historyKey
+      ? change.review
+      : undefined;
+  const task =
+    review && tasks.find((entry) => entry.id === review.id && entry.revision === review.revision);
+  return {
+    requestId: row.requestId,
+    threadId: row.threadId,
+    action: row.action,
+    taskId: row.taskId,
+    name: row.payload.name,
+    details: row.payload.details,
+    createdAt: row.createdAt,
+    ...(review && task ? { deletion: { ...review, prompt: task.prompt } } : {}),
+  };
+};
 
 /** What a new task would be, in plain lines for the user's yes. */
 const createDetails = (row: ScheduledTaskRow): ReadonlyArray<string> => [
@@ -764,9 +788,30 @@ const make = Effect.gen(function* () {
       repo.listWaitingRequests,
       webhookStates,
     ]);
+    // Run now and edits to older run records can leave the task revision unchanged.
+    // Check only pending deletions and share the result across chats on this snapshot.
+    const historyKeys = new Map<ScheduledTaskId, string | null>();
+    for (const { payload } of requests) {
+      const { change } = payload;
+      if (change.kind !== "delete") continue;
+      const { id, revision, lastRunAt } = change.review;
+      if (historyKeys.has(id)) continue;
+      const summary = summaries.get(id);
+      if (
+        summary?.working ||
+        (summary?.last?.slotUtc ?? null) !== lastRunAt ||
+        !tasks.some((task) => task.id === id && task.revision === revision)
+      )
+        continue;
+      const history = yield* repo.deletionHistory(id).pipe(Effect.orElseSucceed(() => null));
+      historyKeys.set(
+        id,
+        history && !history.busy && !history.hasEvents ? history.historyKey : null,
+      );
+    }
     return {
       tasks: tasks.map((task) => toTask(task, summaries.get(task.id), states(task.id))),
-      requests: requests.map(toRequest),
+      requests: requests.map((request) => toRequest(request, tasks, historyKeys)),
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       ...(eventsUnreachable ? { eventsUnreachable: true } : {}),
     };
@@ -1153,9 +1198,12 @@ const make = Effect.gen(function* () {
       return toTask(row, undefined);
     });
 
+  const deletion = yield* makeTaskDeletion;
+
   /** Records an agent's change for the user to answer from a card. */
-  const askUser = (
+  const recordRequest = (
     input: Parameters<ScheduledTasksShape["propose"]>[0],
+    change: ScheduledTaskRequestRow["payload"]["change"],
     preview: {
       readonly name: string;
       readonly details: ReadonlyArray<string>;
@@ -1164,29 +1212,78 @@ const make = Effect.gen(function* () {
     now: number,
   ) =>
     Effect.gen(function* () {
-      yield* repo
+      const stored = yield* repo
         .insertRequest({
           requestId: input.requestId,
           threadId: input.threadId,
           participantId: input.participantId,
-          action: input.change.kind,
+          action: change.kind,
           taskId: preview.taskId,
-          payload: { change: input.change, name: preview.name, details: preview.details },
+          payload: { change, name: preview.name, details: preview.details },
           createdAt: new Date(now).toISOString(),
         })
         .pipe(Effect.mapError(storageError("record the request")));
-      yield* notify;
+      if (change.kind === "delete") {
+        const original = stored.payload.change;
+        if (
+          stored.taskId !== preview.taskId ||
+          stored.participantId !== input.participantId ||
+          original.kind !== "delete" ||
+          original.turnId !== change.turnId
+        ) {
+          return yield* taskError(
+            "Only one task per turn can be proposed for deletion. A different task needs a new user message.",
+          );
+        }
+        // Retries can only reuse the original review, with its original deadline.
+        const { expiresAt } = original.review;
+        const current = { ...change, review: { ...change.review, expiresAt } };
+        const checkedAt = yield* nowMillis;
+        if (
+          !(Date.parse(expiresAt) > checkedAt) ||
+          stored.payload.name !== preview.name ||
+          !isDeepStrictEqual(original, current)
+        ) {
+          return yield* taskError("That review is out of date. The user can ask in a new turn.");
+        }
+      }
+      if (stored.status !== "waiting")
+        return yield* taskError("That request was already answered or replaced.");
       return {
         outcome: "asked_user" as const,
         requestId: input.requestId,
-        taskId: preview.taskId ?? requestTaskId(input.requestId),
-        name: preview.name,
+        taskId: stored.taskId ?? requestTaskId(input.requestId),
+        name: stored.payload.name,
       };
     });
 
   const propose: ScheduledTasksShape["propose"] = (input) =>
     Effect.gen(function* () {
       const { change } = input;
+      if (change.kind === "delete") {
+        if ((yield* input.mode) === "off") return { outcome: "off" as const };
+        // An older turn must not finish its checks late and retire a newer card.
+        // Check the active turn and replace the previous request in one transaction.
+        return yield* webhooks
+          .transact(
+            Effect.gen(function* () {
+              const now = yield* nowMillis;
+              const checked = yield* deletion.prepare(input, change, now + REQUEST_TTL_MS);
+              return yield* recordRequest(
+                input,
+                checked.change,
+                { name: checked.name, details: [], taskId: change.id },
+                now,
+              );
+            }),
+            notify,
+          )
+          .pipe(
+            Effect.mapError((error) =>
+              isScheduledTaskError(error) ? error : taskError("Couldn't record the request."),
+            ),
+          );
+      }
       // Agents never set up or change event tasks beyond pausing them,
       // whichever way the setting would take the change. An edit is checked
       // in each attempt below, against the read that attempt saves over.
@@ -1209,11 +1306,12 @@ const make = Effect.gen(function* () {
             task: yield* applyCreate(input.requestId, change.draft, input.threadId),
           };
         }
-        return yield* askUser(
+        return yield* recordRequest(
           input,
+          change,
           { name: row.name, details: createDetails(row), taskId: null },
           now,
-        );
+        ).pipe(Effect.tap(() => notify));
       }
       // An edit is checked, and decided, against the very task its save
       // writes over: a task whose access went up since an earlier read, or
@@ -1235,8 +1333,9 @@ const make = Effect.gen(function* () {
         if (mode === "off") return { outcome: "off" as const };
         if (mode === "ask" || aboveCaller || stopped) {
           const details = updateDetails(current, row);
-          return yield* askUser(
+          return yield* recordRequest(
             input,
+            change,
             {
               name: row.name,
               details: [
@@ -1247,7 +1346,7 @@ const make = Effect.gen(function* () {
               taskId: row.id,
             },
             now,
-          );
+          ).pipe(Effect.tap(() => notify));
         }
         const saved = yield* repo
           .saveTask(row)
@@ -1270,6 +1369,7 @@ const make = Effect.gen(function* () {
   > =>
     Effect.gen(function* () {
       const change = request.payload.change;
+      if (change.kind === "delete") return yield* taskError("Confirm deletion in the task dialog.");
       // Checked again as the task is now, in the read the approval saves
       // over: one that became an event task since the agent asked stays the
       // user's own.
@@ -1296,16 +1396,37 @@ const make = Effect.gen(function* () {
       if (Option.isNone(found)) return yield* taskError("That request is gone.");
       const request = found.value;
       if (request.status !== "waiting") {
-        return yield* taskError("That request was already answered.");
+        return yield* taskError("That request was already answered or replaced.");
       }
       const decide = (status: "allowed" | "denied" | "failed", detail: string | null) =>
         Effect.gen(function* () {
-          yield* repo
-            .decideRequest({ requestId: request.requestId, status, detail, now: yield* nowIso })
+          const claimed = yield* webhooks
+            .transact(
+              repo.decideRequest({
+                requestId: request.requestId,
+                status,
+                detail,
+                now: yield* nowIso,
+              }),
+              notify,
+            )
             .pipe(Effect.mapError(storageError("record the answer")));
-          yield* notify;
+          if (!claimed) return yield* taskError("That request was already answered or replaced.");
         });
       if (!input.allow) return yield* decide("denied", null);
+      if (request.payload.change.kind === "delete") {
+        const refusal = yield* deletion.respond(
+          request,
+          request.payload.change,
+          input.deleteTaskId,
+          changedRuns,
+        );
+        if (refusal !== null) return yield* taskError(refusal);
+        return;
+      }
+      if (input.deleteTaskId !== undefined || request.action === "delete") {
+        return yield* taskError("That answer doesn't match the request.");
+      }
       // The answer and the change are one write, so they can never disagree:
       // an answer that came first (Not now, a day passing) leaves the tasks
       // as they were, and a change that can't be made is the answer.
@@ -1347,6 +1468,21 @@ const make = Effect.gen(function* () {
   /** What one answered request tells the agent that asked. */
   const noteFor = (request: ScheduledTaskRequestRow, tasks: ReadonlyArray<ScheduledTaskRow>) => {
     const name = `"${request.payload.name}"`;
+    if (request.action === "delete") {
+      switch (request.status) {
+        case "allowed":
+          return `The user deleted the scheduled task ${name} (id ${request.taskId}) and its run records. Threads and project files were kept.`;
+        case "denied":
+          return `The user closed the request to delete ${name} without approving it.`;
+        case "expired":
+          return `The request to delete ${name} expired. Nothing was deleted.`;
+        case "failed":
+          // Recovery instructions belong on the user's card, not in the agent's next turn.
+          return `The request to delete ${name} failed. Nothing was deleted by this request.`;
+        case "waiting":
+          return null;
+      }
+    }
     const subject =
       request.action === "create" ? `your scheduled task ${name}` : `your change to ${name}`;
     const detail = request.detail !== null ? ` ${request.detail}` : "";

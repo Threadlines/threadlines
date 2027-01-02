@@ -2060,7 +2060,7 @@ const ROWS = [
     parent: "abilities.agents",
     title: "Agents can start threads",
     about:
-      "Whether a thread's agent may start threads of its own and change scheduled tasks: Off, Ask me first, or Automatic.",
+      "Whether an agent may start threads and change scheduled tasks. Off, Ask me first or Automatic. Deleting a task in chat always needs your confirmation.",
     keywords: ["child threads", "subthreads", "thread_start", "scheduled tasks", "spawn"],
     value: {
       kind: "choice",
