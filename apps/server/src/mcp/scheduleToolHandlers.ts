@@ -43,7 +43,7 @@ import { modelLabel } from "../threads/threadOperations.ts";
 import type { ScheduledTasksShape } from "../scheduled/ScheduledTasks.ts";
 import { latchCallerTurn } from "./callerTurn.ts";
 import { callerModelSelection, reasoningSources } from "./threadToolHandlers.ts";
-import { scheduledDispatches } from "./scheduledDispatch.ts";
+import { QUIET_FINISH_DETAIL, scheduledDispatches } from "./scheduledDispatch.ts";
 import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import type { RoomToolName } from "./roomToolAccess.ts";
 import type {
@@ -596,7 +596,7 @@ export function makeScheduleToolHandlers(deps: ScheduleToolDeps) {
             outcome: "recorded" as const,
             detail: input.nothing_to_report
               ? dispatchMessageId !== undefined
-                ? "Recorded for this check only. Leave your reply empty if nothing needs attention. This chat stays in place."
+                ? QUIET_FINISH_DETAIL
                 : "Recorded. On a clean finish this new chat can be filed away as read."
               : "Recorded. The run ends with your turn.",
           };

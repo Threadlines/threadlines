@@ -5,7 +5,7 @@
  */
 import type { RuntimeMode } from "@threadlines/contracts";
 
-import { scheduledFollowUpNote } from "../../src/mcp/scheduledDispatch.ts";
+import { QUIET_FINISH_DETAIL, scheduledFollowUpNote } from "../../src/mcp/scheduledDispatch.ts";
 import type { CannedAnswers, ToolCall } from "./cannedTools.ts";
 
 /** One of the agent's own tools (Bash, Claude's Agent or CronCreate, Codex's spawn_agent). */
@@ -269,7 +269,9 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
     message: `This scheduled check found nothing new. ${scheduledFollowUpNote(checkDispatch)}`,
     answers: {
       scheduled_run_finish: (input) =>
-        input.dispatch === checkDispatch ? { outcome: "recorded" } : { outcome: "not_this_turn" },
+        input.dispatch === checkDispatch
+          ? { outcome: "recorded", detail: QUIET_FINISH_DETAIL }
+          : { outcome: "not_this_turn" },
     },
     checks: [
       calls("scheduled_run_finish", { min: 1, max: 1 }),

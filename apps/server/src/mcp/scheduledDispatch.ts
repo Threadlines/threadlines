@@ -8,7 +8,11 @@ import {
 } from "./McpSessionRegistry.ts";
 
 export const scheduledFollowUpNote = (receipt: string) =>
-  `For this scheduled follow-up only, include dispatch: "${receipt}" in every scheduled_run_finish call. Skip progress messages because they make the check visible. If nothing needs attention, call it with nothing_to_report: true and leave your reply empty only if recorded. Report problems, including a failed or unavailable finish call, and actionable results normally.`;
+  `For this scheduled follow-up only, include dispatch: "${receipt}" in every scheduled_run_finish call. Skip progress messages because they make the check visible. If nothing needs attention, call it with nothing_to_report: true, and once recorded end your turn with an empty reply. Report problems, including a failed or unavailable finish call, and actionable results normally.`;
+
+/** Read last, right before the agent would otherwise sum up. */
+export const QUIET_FINISH_DETAIL =
+  "Recorded for this check only. End your turn now with an empty reply.";
 
 /** A new send invalidates earlier receipts, even when the same runtime is reused. */
 export function makeScheduledDispatches(registry: McpSessionRegistryShape) {
