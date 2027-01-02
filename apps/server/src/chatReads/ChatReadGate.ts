@@ -267,8 +267,11 @@ const make = Effect.gen(function* () {
    * What the reader may read of `chats`. Same-project chats on this computer
    * need no asking while agents' threads are on, as thread_read always had it;
    * nor does a chat the asking chat itself started here over its link.
+   *
+   * Chats the user declined are left alone until they write in the asking chat
+   * again, and with `askAgain` false also after that.
    */
-  const standingOf = (reader: ChatReader, chats: ReadonlyArray<HeldChat>) =>
+  const standingOf = (reader: ChatReader, chats: ReadonlyArray<HeldChat>, askAgain = true) =>
     Effect.gen(function* () {
       const at = yield* now;
       const access = yield* accessOf(reader.link);
@@ -318,15 +321,23 @@ const make = Effect.gen(function* () {
       if (shared) {
         return { readable, askable: [], restricted: "cannot_ask" } satisfies Standing;
       }
-      // Declined since the user last wrote in the asking chat: not asked again.
       const declined = idsIn(
         yield* sql<{ readonly ids: string }>`
           SELECT declined_ids_json AS "ids" FROM chat_read_requests
           WHERE ${mine(reader)} AND answered_at IS NOT NULL
-            AND answered_at > ${reader.asker.lastUserMessageAt ?? ""}
+            AND answered_at > ${askAgain ? (reader.asker.lastUserMessageAt ?? "") : ""}
         `,
       );
-      const askable = rest.filter((chat) => !declined.has(chat.threadId));
+      // On the card already, so the user is deciding about them again.
+      const asked = idsIn(
+        yield* sql<{ readonly ids: string }>`
+          SELECT thread_ids_json AS "ids" FROM chat_read_requests
+          WHERE ${mine(reader)} AND state = 'open' AND expires_at > ${at.iso}
+        `,
+      );
+      const askable = rest.filter(
+        (chat) => !declined.has(chat.threadId) || asked.has(chat.threadId),
+      );
       return {
         readable,
         askable,
@@ -383,10 +394,11 @@ const make = Effect.gen(function* () {
     reader: ChatReader,
     chats: ReadonlyArray<HeldChat>,
     purpose: ChatReadPurpose,
+    askAgain?: boolean,
   ): Effect.Effect<ChatReadRequestId | undefined, ChatReadError> =>
     lock.withPermit(
       Effect.gen(function* () {
-        const { askable } = yield* standingOf(reader, chats);
+        const { askable } = yield* standingOf(reader, chats, askAgain);
         if (askable.length === 0) return undefined;
         yield* expireRequests;
         const asker: ChatReadAsker = {
@@ -418,12 +430,14 @@ const make = Effect.gen(function* () {
           yield* PubSub.publish(changed, undefined);
           return requestId;
         }
-        const threadIds = [...new Set([...open.threadIds, ...wanted])].slice(
-          0,
-          CHAT_READ_REQUEST_MAX_CHATS,
-        );
+        const listed = new Set<string>(open.threadIds);
+        const added = wanted.filter((id) => !listed.has(id));
+        // A chat asked for by id goes first, so a full request still has room for it.
+        const threadIds = (
+          purpose.kind === "read" ? [...added, ...open.threadIds] : [...open.threadIds, ...added]
+        ).slice(0, CHAT_READ_REQUEST_MAX_CHATS);
         const known = open.purposes.some((entry) => samePurpose(entry, purpose));
-        if (known && threadIds.length === open.threadIds.length) return open.requestId;
+        if (known && threadIds.every((id) => listed.has(id))) return open.requestId;
         yield* sql`
           UPDATE chat_read_requests SET
             asker_json = ${encodeAsker(asker)},
@@ -472,17 +486,23 @@ const make = Effect.gen(function* () {
         (chat) => reader.link !== null || chat.threadId !== reader.asker.threadId,
       );
       const about = onlyOwn ? others.filter((chat) => chat.projectId === here?.projectId) : others;
-      let standing = yield* standingOf(reader, about);
+      const ownProjectOnly = onlyOwn && (yield* accessOf(reader.link)) !== "allowed";
+      let standing = yield* standingOf(reader, about, request.askAgain);
       const requestId =
         standing.askable.length > 0 && cursor === undefined
-          ? yield* askUser(reader, standing.askable, {
-              kind: "search",
-              ...(request.query !== undefined ? { query: request.query } : {}),
-              ...(project !== undefined ? { project } : {}),
-            })
+          ? yield* askUser(
+              reader,
+              standing.askable,
+              {
+                kind: "search",
+                ...(request.query !== undefined ? { query: request.query } : {}),
+                ...(project !== undefined ? { project } : {}),
+              },
+              request.askAgain,
+            )
           : undefined;
       if (standing.askable.length > 0 && cursor === undefined && requestId === undefined) {
-        standing = yield* standingOf(reader, about);
+        standing = yield* standingOf(reader, about, request.askAgain);
       }
       const { readable: readableNow } = onlyOwn ? yield* standingOf(reader, others) : standing;
       const chats =
@@ -506,6 +526,7 @@ const make = Effect.gen(function* () {
         outcome: "ok" as const,
         ...page,
         ...(standing.restricted !== undefined ? { restricted: standing.restricted } : {}),
+        ...(ownProjectOnly ? { ownProjectOnly: true as const } : {}),
         ...(requestId !== undefined ? { requestId } : {}),
         stillWriting: chats.filter((chat) => chat.writing).length,
       };
@@ -842,6 +863,16 @@ const make = Effect.gen(function* () {
                   ${request.asker.providerKey}, ${encodeAsker(request.asker)},
                   ${JSON.stringify(allowed)}, ${at.iso}, ${at.expires}
                 )
+              `;
+              // Their newest answer counts, also once this permission has ended.
+              yield* sql`
+                UPDATE chat_read_requests SET declined_ids_json = (
+                  SELECT json_group_array(value) FROM json_each(declined_ids_json)
+                  WHERE value NOT IN (SELECT value FROM json_each(${JSON.stringify(allowed)}))
+                )
+                WHERE asker_thread_id = ${request.asker.threadId}
+                  AND provider_key = ${request.asker.providerKey}
+                  AND device_id IS ${request.deviceId} AND declined_ids_json != '[]'
               `;
             }
             yield* sql`

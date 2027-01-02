@@ -1785,6 +1785,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
       readonly project?: string | undefined;
       readonly since?: string | undefined;
       readonly next?: string | undefined;
+      readonly askAgain?: boolean | undefined;
     },
   ): Effect.Effect<ThreadSearchResult> =>
     Effect.gen(function* () {

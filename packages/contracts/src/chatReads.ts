@@ -98,6 +98,11 @@ export const ChatSearchRequest = Schema.Struct({
   limit: Schema.optional(PositiveInt),
   /** The page after this one, as this computer gave it. */
   cursor: Schema.optional(TrimmedNonEmptyString),
+  /**
+   * The user has since asked for chats they said no to, so they may be asked
+   * about again. Absent: from a version that asks again once the user writes.
+   */
+  askAgain: Schema.optional(Schema.Boolean),
 });
 export type ChatSearchRequest = typeof ChatSearchRequest.Type;
 
@@ -162,6 +167,11 @@ export const ChatSearchPage = Schema.Union([
     rows: Schema.Array(ChatSearchRow),
     next: Schema.optional(TrimmedNonEmptyString),
     restricted: Schema.optional(ChatReadRestriction),
+    /**
+     * The search named the asker's own project, so nobody was asked about other
+     * projects. Says nothing about whether there are any by that name.
+     */
+    ownProjectOnly: Schema.optional(Schema.Literal(true)),
     requestId: Schema.optional(ChatReadRequestId),
     /** Readable chats whose reply is still being written. */
     stillWriting: NonNegativeInt,

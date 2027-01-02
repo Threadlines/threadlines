@@ -1,9 +1,13 @@
 import type { ChatReadAccess, ChatReadGrant, EnvironmentId } from "@threadlines/contracts";
 import { CHAT_READ_ACCESS_LABELS } from "@threadlines/shared/appPlaces";
 import { agentChatReadingMode } from "@threadlines/shared/serverSettings";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { requireChatReadsClient, useChatReadsStore } from "../../environments/chatReads/chatReads";
+import type {
+  ChatReadsByComputer,
+  ChatReadsEntry,
+} from "../../environments/chatReads/chatReads.logic";
 import { describeComputerLinkFailure } from "../../environments/links/computerLinks";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import { useSharedAgeTick } from "../../hooks/useSharedTimeTick";
@@ -18,7 +22,6 @@ import { saveAgentChatReading } from "./agentChatReadingSave";
 import { SettingResetButton, SettingsRow } from "./settingsLayout";
 
 const ACCESS_ORDER: readonly ChatReadAccess[] = ["off", "ask", "allowed"];
-const NO_GRANTS: readonly ChatReadGrant[] = [];
 
 const DESCRIPTIONS: Readonly<Record<ChatReadAccess, string>> = {
   off: "Agents on this computer can't read chats here outside their own project.",
@@ -26,6 +29,35 @@ const DESCRIPTIONS: Readonly<Record<ChatReadAccess, string>> = {
   allowed:
     "Agents on this computer can read all your chats here without asking. What they read goes to their AI provider.",
 };
+
+interface HeldGrant {
+  /** The computer whose chats can be read. Only it can take the permission back. */
+  readonly heldBy: EnvironmentId;
+  readonly grant: ChatReadGrant;
+}
+
+/**
+ * What one computer's settings list: the permissions it keeps, then those its
+ * agents have on other computers this app is connected to, so an approval
+ * given from here can be taken back from here.
+ */
+function grantsShownFor(
+  byEnvironmentId: ChatReadsByComputer,
+  environmentId: EnvironmentId,
+): HeldGrant[] {
+  const own = byEnvironmentId[environmentId]?.snapshot.grants ?? [];
+  return [
+    ...own.map((grant) => ({ heldBy: environmentId, grant })),
+    ...(Object.entries(byEnvironmentId) as [EnvironmentId, ChatReadsEntry][]).flatMap(
+      ([heldBy, entry]) =>
+        heldBy === environmentId || !entry.live
+          ? []
+          : entry.snapshot.grants
+              .filter((grant) => grant.from?.environmentId === environmentId)
+              .map((grant) => ({ heldBy, grant })),
+    ),
+  ];
+}
 
 /**
  * Whether agents here may read the user's chats outside their own project, and
@@ -40,10 +72,10 @@ export function AgentChatReadingRow() {
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
   // The hosted app has no computer of its own: its settings are the open one's.
   const environmentId = primaryEnvironmentId ?? activeEnvironmentId;
-  const grants = useChatReadsStore((state) =>
-    environmentId === null
-      ? NO_GRANTS
-      : (state.byEnvironmentId[environmentId]?.snapshot.grants ?? NO_GRANTS),
+  const byEnvironmentId = useChatReadsStore((state) => state.byEnvironmentId);
+  const grants = useMemo(
+    () => (environmentId === null ? [] : grantsShownFor(byEnvironmentId, environmentId)),
+    [byEnvironmentId, environmentId],
   );
   const save = async (next: ChatReadAccess) => {
     setSaving(true);
@@ -83,8 +115,13 @@ export function AgentChatReadingRow() {
     >
       {environmentId !== null && grants.length > 0 ? (
         <ul className="mt-2 pb-2.5" aria-label="Agents that can read chats now">
-          {grants.map((grant) => (
-            <GrantLine key={grant.grantId} environmentId={environmentId} grant={grant} />
+          {grants.map(({ heldBy, grant }) => (
+            <GrantLine
+              key={`${heldBy}:${grant.grantId}`}
+              environmentId={environmentId}
+              heldBy={heldBy}
+              grant={grant}
+            />
           ))}
         </ul>
       ) : null}
@@ -94,9 +131,13 @@ export function AgentChatReadingRow() {
 
 function GrantLine({
   environmentId,
+  heldBy,
   grant,
 }: {
+  /** The computer these settings are for. */
   readonly environmentId: EnvironmentId;
+  /** The one whose chats can be read, which keeps the permission. */
+  readonly heldBy: EnvironmentId;
   readonly grant: ChatReadGrant;
 }) {
   const [removing, setRemoving] = useState(false);
@@ -105,16 +146,19 @@ function GrantLine({
   const computerLabel = useComputerLabel();
   const { from } = grant;
   const computer =
-    from === null
+    from === null || from.environmentId === environmentId
       ? null
       : from.environmentId === null
         ? from.label
         : computerLabel(from.environmentId, from.label);
   const who = `${grant.agentName} in "${grant.askerThreadTitle}"${computer === null ? "" : ` on ${computer}`}`;
+  const chats = `${grant.chatCount} ${grant.chatCount === 1 ? "chat" : "chats"}${
+    heldBy === environmentId ? "" : ` on ${computerLabel(heldBy, "another computer")}`
+  }`;
   const remove = async () => {
     setRemoving(true);
     try {
-      await requireChatReadsClient(environmentId).revoke({ grantId: grant.grantId });
+      await requireChatReadsClient(heldBy).revoke({ grantId: grant.grantId });
     } catch (error) {
       setRemoving(false);
       toastManager.add(
@@ -132,8 +176,7 @@ function GrantLine({
           {who}
         </p>
         <p className="text-[12.5px] leading-[18px] text-muted-foreground">
-          {grant.chatCount} {grant.chatCount === 1 ? "chat" : "chats"}, until{" "}
-          {formatTimeWithDay(grant.expiresAt, nowMs, timestampFormat)}
+          {chats}, until {formatTimeWithDay(grant.expiresAt, nowMs, timestampFormat)}
         </p>
       </div>
       <Button

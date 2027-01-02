@@ -393,12 +393,19 @@ export const ThreadSearchTool = loadedOnDemand(
           Schema.String.annotate({ description: "One computer's name (default: all)." }),
         ),
         project: Schema.optionalKey(
-          Schema.String.annotate({ description: "Part of a project's name." }),
+          Schema.String.annotate({
+            description: "Part of a project's name. Can match several.",
+          }),
         ),
         since: Schema.optionalKey(
           Schema.String.annotate({ description: "A `checkpoint` or an ISO time." }),
         ),
         next: Schema.optionalKey(Schema.String),
+        askAgain: Schema.optionalKey(
+          Schema.Boolean.annotate({
+            description: "Only when the user's newest message asks for chats they said no to.",
+          }),
+        ),
       }),
       success: ThreadSearchResult,
     }).annotate(Tool.Title, "Search the user's chats"),

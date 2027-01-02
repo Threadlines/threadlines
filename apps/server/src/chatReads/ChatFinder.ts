@@ -54,6 +54,8 @@ export interface ChatFindInput {
   readonly project?: string | undefined;
   readonly since?: string | undefined;
   readonly next?: string | undefined;
+  /** The user has since asked for chats they said no to. */
+  readonly askAgain?: boolean | undefined;
 }
 
 export interface ChatFinderShape {
@@ -134,6 +136,10 @@ const turnedOff = (computer: Computer) =>
 
 const WAIT_FOR_USER =
   "The user has a card asking whether you may read them, and you get a message once they allow any. Don't wait or ask again: say what you found so far and that the rest waits for their answer.";
+
+/** Said whenever it applies, also with no such project, so it gives none away. */
+const OWN_PROJECT_ONLY =
+  " `project` named this chat's own project, so only that one was fully checked. Chats in other projects whose names contain it are listed only if you may already read them. If the user wants the rest too, search without `project`.";
 
 const make = Effect.gen(function* () {
   const gate = yield* ChatReadGate;
@@ -379,7 +385,8 @@ const make = Effect.gen(function* () {
     if ("status" in answer) return { ...name, status: answer.status, reason: answer.reason };
     const { page } = answer;
     const through = { through: page.through };
-    const more = `${page.next !== undefined ? " It also has more pages." : ""}${first}`;
+    const notes = `${first}${page.ownProjectOnly === true ? OWN_PROJECT_ONLY : ""}`;
+    const more = `${page.next !== undefined ? " It also has more pages." : ""}${notes}`;
     switch (page.restricted) {
       case "waiting":
         return {
@@ -393,7 +400,7 @@ const make = Effect.gen(function* () {
           ...name,
           status: "declined",
           ...through,
-          reason: `The user said no to some chats, so those weren't checked.${more}`,
+          reason: `The user said no to some chats, so those weren't checked. Only if their newest message asks for them, search again with \`askAgain: true\`.${more}`,
         };
       case "off":
         return {
@@ -419,12 +426,12 @@ const make = Effect.gen(function* () {
           };
         }
         return page.next !== undefined
-          ? { ...name, status: "partly", ...through, reason: `It has more pages.${first}` }
+          ? { ...name, status: "partly", ...through, reason: `It has more pages.${notes}` }
           : {
               ...name,
               status: "checked",
               ...through,
-              ...(first === "" ? {} : { reason: first.trim() }),
+              ...(notes === "" ? {} : { reason: notes.trim() }),
             };
     }
   };
@@ -495,6 +502,7 @@ const make = Effect.gen(function* () {
               ...(project !== undefined ? { project } : {}),
               ...(from !== undefined ? { since: from } : {}),
               ...(cursor !== undefined ? { cursor } : {}),
+              askAgain: input.askAgain === true,
             });
             const before =
               since === undefined || "at" in since
