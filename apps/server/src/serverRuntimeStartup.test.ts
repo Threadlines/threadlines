@@ -201,7 +201,13 @@ it.effect("recordStartupHeartbeat includes feature adoption counts and flags", (
               { state: "active", grant: "client", kind: "phone", label: "Will's iPhone" } as never,
               { state: "active", grant: "client", kind: "browser", label: "Work Chrome" } as never,
               { state: "revoked", grant: "client", kind: "phone", label: "Old iPhone" } as never,
-              { state: "active", grant: "peer", kind: "computer", label: "Mac mini" } as never,
+              {
+                state: "active",
+                grant: "peer",
+                kind: "computer",
+                label: "Mac mini",
+                linkAccess: "allowed",
+              } as never,
             ]),
           }),
         ),
@@ -233,6 +239,8 @@ it.effect("recordStartupHeartbeat includes feature adoption counts and flags", (
         pairedBrowserCount: 1,
         pairedComputerClientCount: 0,
         inboundLinkedComputerCount: 1,
+        inboundLinkAllowedCount: 1,
+        inboundLinkOffCount: 0,
       },
     });
   }),

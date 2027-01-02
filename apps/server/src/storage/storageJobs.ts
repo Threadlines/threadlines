@@ -63,6 +63,19 @@ export interface StorageJobsDeps {
   readonly useDrive: (offer: StorageDriveOffer) => Effect.Effect<void, StorageError>;
   /** Finishes folders an earlier run left half deleted. */
   readonly recover: Effect.Effect<void>;
+  /** Hears how each clear ended, for the anonymous counts. */
+  readonly cleared?: (summary: StorageClearSummary) => Effect.Effect<void>;
+}
+
+/** What one clear did: which kinds of thing and how much, never their names or places. */
+export interface StorageClearSummary {
+  /** The sources cleared from ("caches", "worktrees"), by their own fixed ids. */
+  readonly sources: ReadonlyArray<string>;
+  readonly doneCount: number;
+  readonly skippedCount: number;
+  readonly failedCount: number;
+  /** Only what is known to have gone: some tools don't say. */
+  readonly freedBytes: number;
 }
 
 interface State extends Omit<StorageSnapshot, "space"> {
@@ -429,6 +442,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
             );
           });
         const looked = new Map<string, Collected>();
+        const clearedFrom = new Set<string>();
         // From before the first one, which may leave out what the next was asked to clear.
         const counted = saved?.itemPaths ?? {};
         for (const { itemId } of first.items) {
@@ -438,6 +452,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
           const source = deps.sources.find((entry) => entry.id === before.itemSources[itemId]);
           const outcome = yield* Effect.gen(function* () {
             if (!source) return skipped("This is no longer on the list. Scan again.");
+            clearedFrom.add(source.id);
             const found = looked.get(source.id) ?? (yield* source.collect);
             looked.set(source.id, found);
             const clear = found.clear({
@@ -501,6 +516,17 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
         yield* keepJob(job).pipe(
           Effect.catchCause((cause) => Effect.logWarning("storage.job-not-saved", { cause })),
         );
+        if (deps.cleared) {
+          const countOf = (status: StorageJobItem["status"]) =>
+            job.items.filter((item) => item.status === status).length;
+          yield* deps.cleared({
+            sources: [...clearedFrom].toSorted(),
+            doneCount: countOf("done"),
+            skippedCount: countOf("skipped"),
+            failedCount: countOf("failed"),
+            freedBytes: job.items.reduce((sum, item) => sum + (item.freedBytes ?? 0), 0),
+          });
+        }
       });
 
     const run: StorageInsightsShape["run"] = (input) =>

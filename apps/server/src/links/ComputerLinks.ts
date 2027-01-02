@@ -16,6 +16,7 @@ import {
   ComputerLinkId,
   type ComputerLinkInvite,
   type ComputerLinksSnapshot,
+  DEFAULT_COMPUTER_LINK_ACCESS,
   EnvironmentId,
   type InboundComputerLink,
   type LinksCreateInviteInput,
@@ -37,6 +38,7 @@ import {
   RelayRequestError,
 } from "@threadlines/shared/relayJoin";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -74,11 +76,17 @@ import {
 } from "./ComputerLinkRepository.ts";
 import { makeKeyedLock } from "./keyedLock.ts";
 import { OutsideAgentLinks } from "../outsideAgents/OutsideAgentLinks.ts";
-import { normalizeDevicePlatform } from "../telemetry/AnalyticsProperties.ts";
+import { linkAgeBucket, normalizeDevicePlatform } from "../telemetry/AnalyticsProperties.ts";
 import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { LinkMoves } from "./LinkMoves.ts";
-import { LinkRequests, PEER_LINK_REMOVED, type PeerLink, peerLinkOf } from "./LinkRequests.ts";
+import {
+  DEFAULT_LINK_MAX_RUNTIME_MODE,
+  LinkRequests,
+  PEER_LINK_REMOVED,
+  type PeerLink,
+  peerLinkOf,
+} from "./LinkRequests.ts";
 
 const APPROVAL_WAIT_MS = 30_000;
 const APPROVAL_POLL_MS = 500;
@@ -204,6 +212,28 @@ const make = Effect.gen(function* () {
   const changed = yield* PubSub.sliding<void>(1);
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const notify = PubSub.publish(changed, undefined).pipe(Effect.asVoid);
+
+  /**
+   * Counts a link somebody removed, once per direction on each computer that
+   * had it. Links a newer one replaced don't count: nobody unlinked those.
+   */
+  const noteUnlinked = (link: {
+    readonly direction: "inbound" | "outbound";
+    readonly removedFrom: "this_computer" | "other_computer";
+    readonly createdAt: string;
+    /** An outbound link only: whether the other computer has heard. */
+    readonly otherComputer?: "confirmed" | "pending";
+  }) =>
+    Option.isNone(analytics)
+      ? Effect.void
+      : Effect.flatMap(Clock.currentTimeMillis, (now) =>
+          analytics.value.record("fleet.link.removed", {
+            direction: link.direction,
+            removedFrom: link.removedFrom,
+            linkAge: linkAgeBucket(now - Date.parse(link.createdAt)),
+            ...(link.otherComputer !== undefined ? { otherComputer: link.otherComputer } : {}),
+          }),
+        );
 
   const outboundOf = (
     row: ComputerLinkRow,
@@ -560,6 +590,25 @@ const make = Effect.gen(function* () {
         const row = yield* inboundRow(input.deviceId);
         if (linkReadAccess(row) === "off") yield* dropChatReads(input.deviceId);
         yield* notify;
+        if (Option.isSome(analytics)) {
+          const permissionsOf = (link: typeof row) => ({
+            access: link.linkAccess ?? DEFAULT_COMPUTER_LINK_ACCESS,
+            maxRuntimeMode: link.linkMaxRuntimeMode ?? DEFAULT_LINK_MAX_RUNTIME_MODE,
+            readAccess: linkReadAccess(link),
+          });
+          const was = permissionsOf(before);
+          const is = permissionsOf(row);
+          const changes = {
+            ...(is.access !== was.access ? { access: is.access } : {}),
+            ...(is.maxRuntimeMode !== was.maxRuntimeMode
+              ? { maxRuntimeMode: is.maxRuntimeMode }
+              : {}),
+            ...(is.readAccess !== was.readAccess ? { readAccess: is.readAccess } : {}),
+          };
+          if (Object.keys(changes).length > 0) {
+            yield* analytics.value.record("fleet.link.access_changed", changes);
+          }
+        }
         return inboundOf(row);
       }),
     );
@@ -602,8 +651,23 @@ const make = Effect.gen(function* () {
     );
 
   const removeOutbound = (input: Extract<LinksRemoveInput, { readonly direction: "outbound" }>) =>
-    Effect.flatMap(outboundRow(input.linkId), (found) =>
-      computerLock(found.remoteEnvironmentId)(unlinkOutbound(input)),
+    Effect.flatMap(outboundRow(input.linkId), ({ remoteEnvironmentId }) =>
+      computerLock(remoteEnvironmentId)(
+        Effect.gen(function* () {
+          const row = yield* outboundRow(input.linkId);
+          const removed = yield* unlinkOutbound(input);
+          // One already being unlinked was counted when that began.
+          if (row.state !== "unlinking") {
+            yield* noteUnlinked({
+              direction: "outbound",
+              removedFrom: row.state === "revoked" ? "other_computer" : "this_computer",
+              createdAt: row.createdAt,
+              otherComputer: removed.otherComputer,
+            });
+          }
+          return removed;
+        }),
+      ),
     );
 
   const unlinkOutbound = (input: Extract<LinksRemoveInput, { readonly direction: "outbound" }>) =>
@@ -651,7 +715,23 @@ const make = Effect.gen(function* () {
     readonly deviceId: string;
     readonly sessionId: AuthSessionId | null;
     readonly stopRunning: boolean;
-  }) => inboundLock(link.deviceId)(endInbound(link));
+    /** Who unlinked it, for the anonymous count. Absent: a newer link replaced it. */
+    readonly removedFrom?: "this_computer" | "other_computer";
+  }) =>
+    inboundLock(link.deviceId)(
+      Effect.gen(function* () {
+        // Gone already when two removals overlapped: the first one counted it.
+        const row = yield* inboundRow(link.deviceId).pipe(Effect.option);
+        yield* endInbound(link);
+        if (Option.isSome(row) && link.removedFrom !== undefined) {
+          yield* noteUnlinked({
+            direction: "inbound",
+            removedFrom: link.removedFrom,
+            createdAt: row.value.createdAt,
+          });
+        }
+      }),
+    );
 
   /** removeInbound, for a caller already holding the link's lock. */
   const endInbound = (link: {
@@ -762,6 +842,7 @@ const make = Effect.gen(function* () {
         deviceId: row.deviceId,
         sessionId: row.sessionId,
         stopRunning: input.stopRunning === true,
+        removedFrom: "this_computer",
       });
       return { otherComputer: "not_asked" } as const;
     });
@@ -801,6 +882,12 @@ const make = Effect.gen(function* () {
           ));
         if (!gone) continue;
         yield* forgetLink(row.linkId);
+        yield* noteUnlinked({
+          direction: "outbound",
+          removedFrom: "other_computer",
+          createdAt: row.createdAt,
+          otherComputer: "confirmed",
+        });
         yield* Effect.logInfo("links.unlinked-by-peer", { linkId: row.linkId });
       }
     }).pipe(
@@ -819,6 +906,7 @@ const make = Effect.gen(function* () {
         deviceId: input.deviceId,
         sessionId: input.sessionId,
         stopRunning: input.stopRunning,
+        removedFrom: "other_computer",
       });
       // Its answer can take a moment (a refusal settling): the call doesn't wait for it.
       if (input.reverseTo !== null) {

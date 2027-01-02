@@ -15,6 +15,7 @@ import {
 import { randomUUIDv4Sync } from "@threadlines/shared/uuid";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -26,6 +27,7 @@ import { AcpRegistryAgents } from "../provider/acpRegistry/AcpRegistryAgents.ts"
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { TerminalManager } from "../terminal/Services/Manager.ts";
 import { ProviderMaintenanceRunner } from "../provider/providerMaintenanceRunner.ts";
 import type { IdleUpdates, IdleJob } from "./idleUpdates.ts";
@@ -250,7 +252,15 @@ export function updateAccess(sql: SqlClient.SqlClient, session: Session) {
   return { read, set };
 }
 
-export function restartHistory(sql: SqlClient.SqlClient, boot: string) {
+/**
+ * The restarts asked for and how each ended. `settled` hears each outcome
+ * once, when a fresh backend first works it out.
+ */
+export function restartHistory(
+  sql: SqlClient.SqlClient,
+  boot: string,
+  settled: (outcome: "verified" | "unconfirmed") => Effect.Effect<void> = () => Effect.void,
+) {
   const record = (requestId: string, version: string) =>
     Effect.gen(function* () {
       const rows = yield* sql`INSERT INTO fleet_restarts(request_id,version,boot_id,outcome)
@@ -263,8 +273,10 @@ export function restartHistory(sql: SqlClient.SqlClient, boot: string) {
     Effect.gen(function* () {
       // Only a fresh backend can verify a restart. Keep that first result even
       // if a later local upgrade changes the installed version again.
-      yield* sql`UPDATE fleet_restarts SET outcome = CASE WHEN version = ${running} THEN 'verified' ELSE 'unconfirmed' END
-      WHERE boot_id <> ${boot} AND outcome = 'restarting'`;
+      const ended = yield* sql<{ outcome: "verified" | "unconfirmed" }>`
+      UPDATE fleet_restarts SET outcome = CASE WHEN version = ${running} THEN 'verified' ELSE 'unconfirmed' END
+      WHERE boot_id <> ${boot} AND outcome = 'restarting' RETURNING outcome`;
+      yield* Effect.forEach(ended, ({ outcome }) => settled(outcome), { discard: true });
       const rows = yield* sql<NonNullable<FleetUpdateStatus["lastRestart"]>>`
       SELECT request_id AS "requestId", version, outcome FROM fleet_restarts WHERE outcome <> 'refused' ORDER BY rowid DESC LIMIT 1`;
       return rows[0] ?? null;
@@ -354,7 +366,21 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
     // valid only for this server run and the same authenticated pairing.
     const reviewId = createHmac("sha256", bootId).update(session.sessionId).digest("hex");
     const access = updateAccess(sql, session);
-    const history = restartHistory(sql, bootId);
+    const analytics = yield* Effect.serviceOption(AnalyticsService);
+    const count = (event: string, properties: Record<string, string | number | boolean>) =>
+      Option.isSome(analytics)
+        ? analytics.value.record(event, properties).pipe(Effect.ignoreCause)
+        : Effect.void;
+    const countFinished = (
+      target: "app" | "agent",
+      outcome: "updated" | "failed" | "refused" | "unconfirmed",
+      when?: "now",
+    ) => count("fleet.update.finished", { target, outcome, ...(when ? { when } : {}) });
+    // Whether it waited for the computer to be idle isn't known after the
+    // restart: fleet.update.restarting said so before it.
+    const history = restartHistory(sql, bootId, (outcome) =>
+      countFinished("app", outcome === "verified" ? "updated" : outcome),
+    );
     const url = parseLoopbackBridgeUrl(config.desktopControlUrl);
     const token = config.desktopControlToken;
     const supported = !!url && !!token;
@@ -548,6 +574,8 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
               const outcome = rejected || exit._tag === "Success" ? "refused" : "unconfirmed";
               return sql`UPDATE fleet_restarts SET outcome = ${outcome} WHERE request_id = ${command.requestId}`.pipe(
                 Effect.ignore,
+                // A scheduled one is counted as its job ends (idleUpdates.ts).
+                Effect.andThen(job ? Effect.void : countFinished("app", outcome, "now")),
               );
             }),
           );
@@ -557,6 +585,10 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
           }
           if (!result || !stopping)
             return yield* decline("The desktop did not start the update. Review it again.");
+          yield* count("fleet.update.restarting", {
+            when: job ? "idle" : "now",
+            forced: force && blockers.length > 0,
+          });
           return result;
         }).pipe(
           Effect.ensuring(
@@ -792,6 +824,7 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
             poll(desktop?.channel ?? null, agentCommand),
           );
           if (error) return yield* error;
+          yield* count("fleet.update.scheduled", { target: target.kind, hours: command.hours });
           return { ...response(), desktop };
         }
         if (command.action === "inspect") {
@@ -850,10 +883,15 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
               instanceId: command.instanceId,
               ...(command.recipeDigest ? { recipeDigest: command.recipeDigest } : {}),
             })
-            .pipe(Effect.mapError((error) => failed(error.reason)));
+            .pipe(
+              Effect.mapError((error) => failed(error.reason)),
+              Effect.tapError(() => countFinished("agent", "failed", "now")),
+            );
           const updated = result.providers.find(
             (provider) => provider.instanceId === command.instanceId,
           );
+          const succeeded = updated?.updateState?.status === "succeeded" && !!updated.version;
+          yield* countFinished("agent", succeeded ? "updated" : "failed", "now");
           if (updated?.updateState?.status !== "succeeded" || !updated.version) {
             return yield* failed(
               updated?.updateState?.message || "The agent update was not confirmed.",

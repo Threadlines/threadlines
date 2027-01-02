@@ -58,5 +58,16 @@ export function recordSetupEvent(analytics: AnalyticsServiceShape, event: SetupT
       return analytics.record("pick_up.shown", { threads: event.threads });
     case "pick_up_clicked":
       return analytics.record("pick_up.clicked", { action: event.action });
+    case "fleet_empty_shown":
+      return analytics.record("fleet.empty.shown", {
+        hasPhone: event.hasPhone,
+        phoneOffered: event.phoneOffered,
+      });
+    case "fleet_empty_clicked":
+      return analytics.record("fleet.empty.clicked", { action: event.action });
+    case "fleet_link_step_ended":
+      return analytics.record("fleet.link_step.ended", { outcome: event.outcome });
+    case "fleet_linked_clicked":
+      return analytics.record("fleet.linked.clicked", { action: event.action });
   }
 }

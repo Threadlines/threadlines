@@ -941,6 +941,12 @@ export function providerTurnClientAnalyticsProperties(
   };
 }
 
+/** How long a link between two computers lasted, for the unlink count. */
+export function linkAgeBucket(ageMs: number): "under_1h" | "under_1d" | "under_7d" | "7d_plus" {
+  const hours = ageMs / 3_600_000;
+  return hours < 1 ? "under_1h" : hours < 24 ? "under_1d" : hours < 24 * 7 ? "under_7d" : "7d_plus";
+}
+
 /**
  * Startup counts of active paired client devices (Connect a device) and active
  * inbound linked computers (Fleet) from the local relay device table.
@@ -950,6 +956,7 @@ export function pairedDeviceCountsProperties(
     readonly state: string;
     readonly grant: string;
     readonly kind: string;
+    readonly linkAccess?: string | null;
   }>,
 ): {
   readonly pairedDeviceCount: number;
@@ -958,6 +965,9 @@ export function pairedDeviceCountsProperties(
   readonly pairedBrowserCount: number;
   readonly pairedComputerClientCount: number;
   readonly inboundLinkedComputerCount: number;
+  /** Of those, the ones set to Allowed and to Off; the rest ask first. */
+  readonly inboundLinkAllowedCount: number;
+  readonly inboundLinkOffCount: number;
 } {
   let pairedDeviceCount = 0;
   let pairedPhoneCount = 0;
@@ -965,11 +975,15 @@ export function pairedDeviceCountsProperties(
   let pairedBrowserCount = 0;
   let pairedComputerClientCount = 0;
   let inboundLinkedComputerCount = 0;
+  let inboundLinkAllowedCount = 0;
+  let inboundLinkOffCount = 0;
 
   for (const row of rows) {
     if (row.state !== "active") continue;
     if (row.grant === "peer") {
       inboundLinkedComputerCount += 1;
+      if (row.linkAccess === "allowed") inboundLinkAllowedCount += 1;
+      if (row.linkAccess === "off") inboundLinkOffCount += 1;
       continue;
     }
     if (row.grant !== "client") continue;
@@ -999,5 +1013,7 @@ export function pairedDeviceCountsProperties(
     pairedBrowserCount,
     pairedComputerClientCount,
     inboundLinkedComputerCount,
+    inboundLinkAllowedCount,
+    inboundLinkOffCount,
   };
 }

@@ -8,6 +8,7 @@ import { StorageError } from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
 import * as Stream from "effect/Stream";
 
@@ -19,6 +20,7 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { runWindowsPowerShellQuery } from "../preview/windowsPowerShellWorker.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { WorktreeAutoCleanupSweeper } from "../vcs/WorktreeAutoCleanupSweeper.ts";
 import { WorktreeBuildFiles } from "../vcs/WorktreeBuildFiles.ts";
 import { resolveActiveWorktreesDir } from "../vcs/worktreeRoots.ts";
@@ -152,7 +154,15 @@ const make = Effect.gen(function* () {
     });
 
   const cacheDeps = { host, clearing, processes };
+  const analytics = yield* Effect.serviceOption(AnalyticsService);
   const jobs = yield* makeStorageJobs({
+    cleared: ({ freedBytes, ...summary }) =>
+      Option.isNone(analytics)
+        ? Effect.void
+        : analytics.value.record("storage.cleared", {
+            ...summary,
+            freedMegabytes: Math.round(freedBytes / 1_000_000),
+          }),
     platform: host.platform,
     // Every reading of the free space also says whether a drive runs low.
     measure: { ...measure, drives: measure.drives.pipe(Effect.flatMap(lowSpace.take)) },

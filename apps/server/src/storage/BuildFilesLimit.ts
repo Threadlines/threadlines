@@ -14,11 +14,13 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../config.ts";
 import { runWindowsPowerShellQuery } from "../preview/windowsPowerShellWorker.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { writeDurableFile } from "../vcs/clearedWorktrees.ts";
 import {
   WorktreeBuildFiles,
@@ -85,6 +87,11 @@ export const makeBuildFilesLimit = (deps: {
   readonly exists: (path: string) => Effect.Effect<boolean>;
   /** Keeps `Resting` over a restart. */
   readonly restingFile: string;
+  /** Hears what one run cleared, for the anonymous counts. */
+  readonly onCleared?: (cleared: {
+    readonly worktreeCount: number;
+    readonly freedBytes: number;
+  }) => Effect.Effect<void>;
 }): BuildFilesLimitShape => {
   const known = new Map<string, Known>();
 
@@ -188,6 +195,7 @@ export const makeBuildFilesLimit = (deps: {
       }
 
       let count = 0;
+      let freedBytes = 0;
       for (const { tree } of candidates()) {
         // Read again each time, because one clear can take a while.
         const current = yield* limitBytes;
@@ -205,14 +213,17 @@ export const makeBuildFilesLimit = (deps: {
         // Part of it can be gone, or none.
         if (result.status === "failed")
           yield* look(listed.filter(({ path }) => path === tree.path));
-        if ((known.get(tree.path)?.bytes ?? 0) < before) {
+        const left = known.get(tree.path)?.bytes ?? 0;
+        if (left < before) {
           count += 1;
+          freedBytes += before - left;
           yield* Effect.logInfo("storage.build-files-limit.cleared", result);
           continue;
         }
         const until = (yield* Clock.currentTimeMillis) + REST_AFTER_SKIP_MS;
         if (!(yield* rest(resting, tree.path, until, at))) break;
       }
+      if (count > 0 && deps.onCleared) yield* deps.onCleared({ worktreeCount: count, freedBytes });
       return count;
     }).pipe(Effect.withSpan("BuildFilesLimit.apply"));
 
@@ -224,6 +235,7 @@ export const BuildFilesLimitLive = Layer.effect(
   Effect.gen(function* () {
     const { stateDir } = yield* ServerConfig;
     const { measure } = yield* StorageMeasure;
+    const analytics = yield* Effect.serviceOption(AnalyticsService);
     return makeBuildFilesLimit({
       buildFiles: yield* WorktreeBuildFiles,
       measure,
@@ -241,6 +253,13 @@ export const BuildFilesLimitLive = Layer.effect(
           ),
         ),
       restingFile: NodePath.join(stateDir, "storage", "limit.json"),
+      onCleared: ({ worktreeCount, freedBytes }) =>
+        Option.isNone(analytics)
+          ? Effect.void
+          : analytics.value.record("storage.limit.cleared", {
+              worktreeCount,
+              freedMegabytes: Math.round(freedBytes / 1_000_000),
+            }),
     });
   }),
 );

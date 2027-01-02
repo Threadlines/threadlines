@@ -37,6 +37,7 @@ import {
 import { updateSettings } from "../hooks/useSettings";
 import { useStore } from "../store";
 import { type NormalizedWsRpcRequestBody } from "../../test/wsRpcHarness";
+import { resetFleetStepsForTests } from "./fleet/fleetStepTelemetry";
 
 import {
   PROJECT_ID,
@@ -61,6 +62,7 @@ import {
   setPrimarySessionRole,
   setPrimaryLinksSnapshot,
   withComputerLinksFixture,
+  withPrimaryCapabilities,
   fleetLinksSnapshot,
   fleetOutboundLink,
   fleetPendingRequest,
@@ -1549,6 +1551,101 @@ describe("ChatView (full app): Fleet and computer links", () => {
         (pathname) => pathname === `/${FLEET_REMOTE_ENVIRONMENT_ID}/${remoteThreadId}`,
         "A Fleet row should open its thread.",
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("offers a phone and another computer until there is one of each to show", async () => {
+    setPrimarySessionRole("owner");
+    resetFleetStepsForTests();
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-fleet-empty" as MessageId,
+        targetText: "fleet",
+      }),
+      configureFixture: (next) => withPrimaryCapabilities(next, { fleetStepsTelemetry: true }),
+      initialPath: "/fleet",
+    });
+    const devices = (clientSessions: ReadonlyArray<object>, revision: number) =>
+      rpcHarness.emitStreamValue(WS_METHODS.subscribeAuthAccess, {
+        version: 1,
+        revision,
+        type: "snapshot",
+        payload: { pairingLinks: [], clientSessions },
+      });
+    const counted = () =>
+      rpcHarness.requests.flatMap((request) =>
+        request._tag === WS_METHODS.serverRecordSetupEvent && "kind" in request
+          ? [`${request.kind}:${"action" in request ? request.action : request.phoneOffered}`]
+          : [],
+      );
+    try {
+      await vi.waitFor(() =>
+        expect(
+          rpcHarness.requests.some((request) => request._tag === WS_METHODS.subscribeAuthAccess),
+        ).toBe(true),
+      );
+      const add = page.getByTestId("fleet-add-devices");
+      const connectPhone = add.getByRole("button", { name: "Connect your phone" });
+      const connectComputer = add.getByRole("button", { name: "Connect to a computer" });
+      // Not offered before the phones already connected are known.
+      await expect.element(connectComputer).toBeVisible();
+      await expect.element(connectPhone).not.toBeInTheDocument();
+      devices([], 1);
+      await expect.element(add.getByText("threadlines.dev/download")).toBeVisible();
+      await vi.waitFor(() => expect(counted()).toEqual(["fleet_empty_shown:true"]), 5_000);
+
+      // The phone's code opens here, without a trip to Settings.
+      await connectPhone.click();
+      const dialog = page.getByRole("dialog", { name: "Connect a device" });
+      await expect.element(dialog).toBeVisible();
+      await dialog
+        .getByRole("button", { name: /^(Close|Cancel)$/ })
+        .first()
+        .click();
+      await expect.element(dialog).not.toBeInTheDocument();
+
+      // A phone is no second computer: that offer stays.
+      devices(
+        [
+          {
+            sessionId: AuthSessionId.make("iphone"),
+            role: "client",
+            subject: "one-time-token",
+            current: false,
+            connected: true,
+            client: { deviceType: "mobile", label: "Kitchen phone" },
+            issuedAt: NOW_ISO,
+            expiresAt: NOW_ISO,
+            lastConnectedAt: NOW_ISO,
+            method: "bearer-session-token",
+          },
+        ],
+        2,
+      );
+      await expect.element(connectPhone).not.toBeInTheDocument();
+      await connectComputer.click();
+      await expect
+        .element(page.getByRole("dialog", { name: "Connect to a computer" }))
+        .toBeVisible();
+      await userEvent.keyboard("{Escape}");
+      expect(counted()).toEqual([
+        "fleet_empty_shown:true",
+        "fleet_empty_clicked:connect_phone",
+        "fleet_empty_clicked:connect_computer",
+      ]);
+
+      await saveFleetComputers([
+        {
+          environmentId: FLEET_REMOTE_ENVIRONMENT_ID,
+          label: "Windows PC",
+          os: "windows",
+          state: "connected",
+        },
+      ]);
+      await expect.element(add).not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }

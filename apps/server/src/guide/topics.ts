@@ -245,7 +245,7 @@ The lead's agent is told its role at the start of every turn, and when you give 
       "transfer",
       "shut down",
     ],
-    body: `Fleet, in the left bar, lists the computers this app knows. Use + at the top of its Computers list to link another computer running Threadlines. Each computer's page shows its connection, {place:fleet.worksWith}, and its devices.
+    body: `Fleet, in the left bar, lists the computers this app knows. Use + at the top of its Computers list to link another computer running Threadlines. Until there is one, the All computers page also offers Connect to a computer, with the address to get Threadlines on it, and Connect your phone until a phone is connected. Right after a computer connects, the app asks whether to link the two. You need a link to move threads between them. Each computer's page shows its connection, {place:fleet.worksWith}, and its devices.
 
 Linking is two-way, with a permission for each direction: "<A>'s agents can start work on <B>" is Allowed, Ask first or Off, with the most access those threads get ("Up to Auto"). Each direction is stored on the computer the work would run on, so the Mac's setting decides what the PC's agents may do on the Mac, and the other way round. Unlink from the same group.
 

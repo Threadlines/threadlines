@@ -17,6 +17,8 @@ export const HOSTED_APP_CHANNEL_LABEL =
   HOSTED_APP_CHANNEL === "nightly" ? "Nightly" : HOSTED_APP_CHANNEL === "latest" ? "Latest" : null;
 /** Marketing-site download page, for surfaces that have no desktop app yet. */
 export const DESKTOP_DOWNLOAD_URL = "https://threadlines.dev/download";
+/** The same address as people read it out or type it. */
+export const DESKTOP_DOWNLOAD_ADDRESS = "threadlines.dev/download";
 export const APP_BASE_NAME = injectedDesktopAppBranding?.baseName ?? "Threadlines";
 export const APP_STAGE_LABEL =
   injectedDesktopAppBranding?.stageLabel ??

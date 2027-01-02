@@ -83,10 +83,29 @@ it.effect("never dispatches a revoked or expired request or replays it after a n
     yield* slots.tick;
     assert.equal(slots.status(owner).idleUpdate?.phase, "revoked");
     slots.schedule(phone, request, poll);
+    assert.isTrue(slots.cancel(phone, slots.status(phone).idleUpdate!.requestId));
+    slots.schedule(phone, request, poll);
+    assert.deepStrictEqual(slots.takeEnded(), [
+      { target: "app", outcome: "revoked" },
+      { target: "app", outcome: "canceled" },
+    ]);
     now = 3_600_000;
     yield* slots.tick;
     assert.equal(slots.status(owner).idleUpdate?.phase, "expired");
+    // Counted once each, however often it is asked.
+    assert.deepStrictEqual(slots.takeEnded(), [{ target: "app", outcome: "expired" }]);
+    assert.deepStrictEqual(slots.takeEnded(), []);
     slots.schedule(phone, request, poll);
+    // Canceled with analytics turned off: never counted, also once it's on again.
+    let counting = false;
+    const quiet = new IdleUpdates(
+      () => now,
+      () => counting,
+    );
+    quiet.schedule(phone, request, poll);
+    quiet.cancel(phone, quiet.status(phone).idleUpdate!.requestId);
+    counting = true;
+    assert.deepStrictEqual(quiet.takeEnded(), []);
     const next = new IdleUpdates(() => now);
     yield* next.tick;
     assert.isFalse(next.active);

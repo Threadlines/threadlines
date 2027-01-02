@@ -17,6 +17,7 @@ import {
   type FleetComputer,
 } from "./fleet.logic";
 import { ComputerRetry } from "./ComputerRetry";
+import { FleetAddDevices } from "./FleetAddDevices";
 import { FleetGraph, FleetGraphLegend } from "./FleetGraph";
 import { FleetUpdatesSummary } from "./FleetSoftwareGroup";
 import { useFleetData } from "./FleetLayout";
@@ -45,7 +46,7 @@ export function FleetView() {
   const navigate = useNavigate();
   const isMobile = useIsMobile();
   const nowMs = useRelativeTimeTick(30_000);
-  const { model, directory, edges, summaryByThreadKey } = useFleetData();
+  const { model, directory, edges, summaryByThreadKey, isOwner, devicesKnown } = useFleetData();
   const computers = useMemo(() => [model.center, ...model.others], [model]);
   const { providerLabel, modelNameOf } = useFleetLabels(computers);
 
@@ -77,6 +78,8 @@ export function FleetView() {
     nowMs,
   );
   const alone = model.others.length === 0;
+  const hasPhone = model.others.some((other) => other.kind === "device");
+  const hasComputer = model.others.some((other) => other.kind !== "device");
   const graphHeight = alone
     ? GRAPH_HEIGHT_ONE_COMPUTER
     : isMobile
@@ -197,17 +200,8 @@ export function FleetView() {
                 providerLabel={providerLabel}
               />
             </div>
-            <div className="border-t border-group-divider px-3.5 py-2.5">
-              {alone ? (
-                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-                  <p className="text-[12.5px] text-muted-foreground">
-                    Connect another computer to see it here.
-                  </p>
-                  <Button size="sm" variant="outline" onClick={openConnectComputerDialog}>
-                    Connect to a computer
-                  </Button>
-                </div>
-              ) : (
+            {alone ? null : (
+              <div className="border-t border-group-divider px-3.5 py-2.5">
                 <FleetGraphLegend
                   hint={
                     isMobile
@@ -215,9 +209,16 @@ export function FleetView() {
                       : "Click a computer to open it. Right-click to rename or disconnect."
                   }
                 />
-              )}
-            </div>
+              </div>
+            )}
           </SettingsGroup>
+
+          <FleetAddDevices
+            hasComputer={hasComputer}
+            hasPhone={hasPhone}
+            canConnectPhone={isOwner && devicesKnown}
+            hostLabel={model.center.label}
+          />
 
           {listed.map((computer) => (
             <section

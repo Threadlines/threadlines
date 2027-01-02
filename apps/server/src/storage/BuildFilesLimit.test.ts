@@ -59,6 +59,7 @@ const setUp = (trees: Readonly<Record<string, Partial<Tree> & { readonly hours: 
             ],
       );
     const looked: string[][] = [];
+    const counted: Array<{ readonly worktreeCount: number; readonly freedBytes: number }> = [];
     const asked: ClearWorktreeInput[] = [];
     const state = { limitGb: 30 as number | null, battery: false, onClear: () => {} };
     const make = () =>
@@ -108,12 +109,15 @@ const setUp = (trees: Readonly<Record<string, Partial<Tree> & { readonly hours: 
         onBattery: Effect.sync(() => state.battery),
         exists: (path) => Effect.sync(() => all.get(path.split("/")[0]!)!.gb > 0),
         restingFile: NodePath.join(folder, "storage", "limit.json"),
+        onCleared: (cleared) => Effect.sync(() => void counted.push(cleared)),
       });
     let limit = make();
     return {
       all,
       state,
       looked,
+      /** What each round that cleared something freed. */
+      counted,
       /** One round of the hourly sweep. Returns what it tried to clear. */
       round: Effect.gen(function* () {
         asked.length = 0;
@@ -150,6 +154,10 @@ describe("the size limit", () => {
       assert.deepStrictEqual(yield* f.round, ["new"]);
       f.state.limitGb = 10;
       assert.deepStrictEqual(yield* f.round, []);
+      assert.deepStrictEqual(f.counted, [
+        { worktreeCount: 2, freedBytes: 20 * GB },
+        { worktreeCount: 1, freedBytes: 10 * GB },
+      ]);
     }),
   );
 

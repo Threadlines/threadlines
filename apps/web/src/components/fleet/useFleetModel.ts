@@ -180,6 +180,8 @@ export interface FleetData {
   readonly isOwner: boolean;
   /** Phones, tablets, browsers and linked computers with access to this computer (owner only). */
   readonly clientSessions: AuthAccessState["clientSessions"];
+  /** Whether `clientSessions` has arrived (owner only). */
+  readonly devicesKnown: boolean;
   /**
    * Threads `asker`'s agents started on `worker` that are still running,
    * among the threads this app can see.
@@ -203,7 +205,8 @@ export function useFleetModel(): FleetData {
   const links = useComputerLinksStore((state) => state.byEnvironmentId);
   const { role } = usePrimarySessionAccess(primaryEnvironmentId !== null);
   const isOwner = role === "owner";
-  const { clientSessions } = useAuthAccess(isOwner);
+  const { clientSessions, isLoading: devicesLoading } = useAuthAccess(isOwner);
+  const devicesKnown = isOwner && !devicesLoading;
   const threads = useStore(useShallow(selectSidebarThreadsAcrossEnvironments));
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
   const modelSelections = useStore(useShallow(selectThreadModelSelections));
@@ -514,10 +517,12 @@ export function useFleetModel(): FleetData {
       summaryByThreadKey,
       isOwner,
       clientSessions,
+      devicesKnown,
       runningStartedBy,
     }),
     [
       clientSessions,
+      devicesKnown,
       directory,
       edges,
       isOwner,

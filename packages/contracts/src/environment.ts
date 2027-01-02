@@ -111,6 +111,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   firstChatTelemetry: Schema.optionalKey(Schema.Boolean),
   /** `server.recordSetupEvent` also takes the `next_steps_*` and `pick_up_*` steps. */
   nextStepsTelemetry: Schema.optionalKey(Schema.Boolean),
+  /** `server.recordSetupEvent` also takes the `fleet_*` steps. */
+  fleetStepsTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server accepts `server.recordWhatsNewEvent` for anonymous "What's new" counts. */
   whatsNewTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server lists the folders its agents were used in (`server.listRecentAgentFolders`). */

@@ -8,11 +8,19 @@ import {
 import { randomUUIDv4Sync } from "@threadlines/shared/uuid";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
+import * as Option from "effect/Option";
+
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 
 type Schedule = Extract<FleetUpdateRequest["command"], { action: "schedule" }>;
 type Viewer = { readonly sessionId: AuthSessionId; readonly role: "owner" | "client" };
 type Phase = FleetIdleUpdate["phase"];
 type Poll<E = never> = (job: IdleJob) => Effect.Effect<void, E>;
+/** How a scheduled update ended, for the anonymous counts. */
+interface Ended {
+  readonly target: FleetIdleTarget["kind"];
+  readonly outcome: Exclude<Phase, "waiting" | "downloading" | "installing"> | "canceled";
+}
 
 export class IdleJob {
   readonly requestId = randomUUIDv4Sync();
@@ -110,9 +118,31 @@ export class IdleJob {
 export class IdleUpdates {
   private job: IdleJob | null = null;
   private poll: Poll | null = null;
+  private noted: IdleJob | null = null;
+  private ended: Ended[] = [];
   private readonly now: () => number;
-  constructor(now: () => number) {
+  /** Whether anonymous counts are on. What ends while they're off is never counted. */
+  private readonly counting: () => boolean;
+  constructor(now: () => number, counting: () => boolean = () => true) {
     this.now = now;
+    this.counting = counting;
+  }
+
+  private noteEnd(outcome?: "canceled") {
+    const job = this.job;
+    if (!job || job === this.noted) return;
+    const phase = job.phase;
+    if (phase === "waiting" || phase === "downloading" || phase === "installing") return;
+    this.noted = job;
+    if (this.counting()) this.ended.push({ target: job.target.kind, outcome: outcome ?? phase });
+  }
+
+  /** What ended since this was last asked, each once. */
+  takeEnded(): readonly Ended[] {
+    this.noteEnd();
+    const ended = this.ended;
+    this.ended = [];
+    return ended;
   }
 
   get active() {
@@ -129,6 +159,7 @@ export class IdleUpdates {
         message: "An update is already scheduled on this computer.",
         refused: true,
       });
+    this.noteEnd();
     this.job = new IdleJob(viewer, command.target, command.hours, this.now, command.stopTerminals);
     this.poll = (job) =>
       poll(job).pipe(Effect.catchCause(() => Effect.sync(() => job.finish("failed"))));
@@ -139,6 +170,7 @@ export class IdleUpdates {
     if (this.job?.requestId !== requestId || !this.job.status(viewer).canCancel) return false;
     // A poll may still be awaiting the final work or permission check.
     this.job.finish("revoked");
+    this.noteEnd("canceled");
     this.job = null;
     this.poll = null;
     return true;
@@ -171,9 +203,25 @@ export class IdleUpdates {
 
 export const makeIdleUpdates = Effect.gen(function* () {
   const clock = yield* Clock.Clock;
-  const idle = new IdleUpdates(() => clock.currentTimeMillisUnsafe());
+  const analytics = yield* Effect.serviceOption(AnalyticsService);
+  const idle = new IdleUpdates(
+    () => clock.currentTimeMillisUnsafe(),
+    () => Option.isSome(analytics) && analytics.value.consent?.isEnabledSync() !== false,
+  );
+  const countEnded = Effect.suspend(
+    () =>
+      Option.isNone(analytics)
+        ? Effect.void
+        : Effect.forEach(
+            idle.takeEnded(),
+            (ended) => analytics.value.record("fleet.update.finished", { ...ended, when: "idle" }),
+            { discard: true },
+          ),
+    // Nothing about counting may end the loop below.
+  ).pipe(Effect.ignoreCause);
   yield* Effect.sleep("10 seconds").pipe(
     Effect.andThen(idle.tick),
+    Effect.andThen(countEnded),
     Effect.forever,
     Effect.forkScoped,
   );
