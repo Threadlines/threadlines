@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopLaunchScripts from "./DesktopLaunchScripts.ts";
+import { TEST_TIMEOUT_MS, WAIT_MS } from "./testing/limits.ts";
 
 const watcherEntry = fileURLToPath(new URL("./scriptWatcher.ts", import.meta.url));
 
@@ -20,7 +21,7 @@ type Shown = ReadonlyArray<Pick<DesktopLaunchScript, "command" | "state">>;
 
 const until = (isTrue: () => boolean) =>
   Effect.promise(async () => {
-    const deadline = Date.now() + 25_000;
+    const deadline = Date.now() + WAIT_MS;
     while (!isTrue() && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
@@ -96,7 +97,7 @@ describe("DesktopLaunchScripts", () => {
           ]);
         }),
       ),
-    60_000,
+    TEST_TIMEOUT_MS,
   );
 
   it.live(
@@ -120,7 +121,7 @@ describe("DesktopLaunchScripts", () => {
           });
         }),
       ),
-    60_000,
+    TEST_TIMEOUT_MS,
   );
 
   it.live(
@@ -145,7 +146,7 @@ describe("DesktopLaunchScripts", () => {
         }),
       );
     },
-    60_000,
+    TEST_TIMEOUT_MS,
   );
 
   // What is wrong with the list, and where.
@@ -173,7 +174,7 @@ describe("DesktopLaunchScripts", () => {
         }),
       );
     },
-    60_000,
+    TEST_TIMEOUT_MS,
   );
 
   it.live(
@@ -194,7 +195,7 @@ describe("DesktopLaunchScripts", () => {
           assert.equal(runs(), 2);
         }),
       ),
-    60_000,
+    TEST_TIMEOUT_MS,
   );
 
   it.live(
@@ -212,7 +213,7 @@ describe("DesktopLaunchScripts", () => {
           assert.isFalse(fs.existsSync(path.join(path.dirname(listFile), "ran")));
         }),
       ),
-    60_000,
+    TEST_TIMEOUT_MS,
   );
 
   it.live(
@@ -228,7 +229,7 @@ describe("DesktopLaunchScripts", () => {
           }),
         "/no/such/watcher.cjs",
       ),
-    60_000,
+    TEST_TIMEOUT_MS,
   );
 
   it.live(
@@ -258,6 +259,6 @@ describe("DesktopLaunchScripts", () => {
           }),
         "/no/such/watcher.cjs",
       ),
-    60_000,
+    TEST_TIMEOUT_MS,
   );
 });
