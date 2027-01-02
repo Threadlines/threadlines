@@ -11974,6 +11974,57 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  it("restarts with resume for a model the running agent refused, and not for another model", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const startTurn = (id: string) =>
+      Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cmd-${id}`),
+          threadId: ThreadId.make("thread-1"),
+          message: { messageId: asMessageId(id), role: "user", text: "work", attachments: [] },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: now,
+        }),
+      );
+    await startTurn("turn-1");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    const live = harness.runtimeSessions[0]!;
+
+    harness.runtimeSessions[0] = { ...live, activeTurnId: undefined, refusedModel: "other-model" };
+    await startTurn("turn-2");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+
+    harness.runtimeSessions[0] = { ...live, activeTurnId: undefined, refusedModel: "gpt-5-codex" };
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-session-idle"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "ready",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+    await startTurn("turn-3");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 3);
+    expect(harness.startSession.mock.calls.length).toBe(2);
+    expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+      resumeCursor: { opaque: "resume-1" },
+    });
+  });
+
   it("does not restart a guide-only session that could not attach room tools when project notes turn on", async () => {
     const harness = await createHarness({
       serverSettings: { agentInvites: "off", agentThreads: "off", projectNotes: "off" },

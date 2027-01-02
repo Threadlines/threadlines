@@ -760,7 +760,6 @@ interface ClaudeSessionContext {
   // turn yet (so the CLI could not have exited plan mode on plan acceptance).
   planModeFresh: boolean;
   currentApiModelId: string | undefined;
-  pendingClaimModel: ModelSelection | undefined;
   modelEpoch: number;
   currentFlagSettings: ClaudeFlagSettingsSnapshot;
   /** Plugins or skills changed from Settings since this session last loaded them. The CLI only
@@ -12439,7 +12438,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return parkedProcess;
       }
       let queryRuntime: ClaudeQueryRuntime;
-      let pendingClaimModel: ModelSelection | undefined;
       if (parked) {
         if (
           parked.launchKey !== launchKey ||
@@ -12477,15 +12475,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
           try {
             const info = await parked.spare.claimed;
-            return { runtime, sessionId: info.sessionId, retryModel: false };
+            return { runtime, sessionId: info.sessionId };
           } catch (cause) {
             // Only this refusal runs the prompt. Retrying would send twice.
             if (!(cause instanceof Error && cause.message.startsWith("option_not_applied")))
               throw cause;
             const info = "claim" in cause ? cause.claim : undefined;
+            // Ask once more. It can hold an old list of the account's models,
+            // so a second refusal starts cold, before any input is handed over.
+            if (apiModelId) await (runtime as ClaudeQueryRuntime).setModel(apiModelId);
             return {
               runtime,
-              retryModel: true,
               sessionId:
                 info &&
                 typeof info === "object" &&
@@ -12497,12 +12497,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
         }).pipe(Effect.timeout("10 seconds"), Effect.option);
         if (Option.isNone(claim)) return;
-        if (claim.value.retryModel) {
-          // Keep the claimed session. The send path must confirm the model
-          // before handing over any input, even for a turn without overrides.
-          pendingClaimModel = modelSelection;
-          yield* Effect.logWarning("Claude did not apply a claim option", { threadId });
-        }
         queryRuntime = claim.value.runtime as ClaudeQueryRuntime;
         sessionId = claim.value.sessionId;
       } else {
@@ -12560,8 +12554,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         basePermissionMode: permissionMode,
         currentInteractionMode: input.interactionMode === "plan" ? "plan" : undefined,
         planModeFresh: input.interactionMode === "plan",
-        currentApiModelId: pendingClaimModel ? undefined : apiModelId,
-        pendingClaimModel,
+        currentApiModelId: apiModelId,
         modelEpoch: 0,
         currentFlagSettings: flagSettings,
         currentFallbackModelIds: fallbackModelIds,
@@ -12838,7 +12831,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const modelSelection =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
         ? input.modelSelection
-        : context.pendingClaimModel;
+        : undefined;
     const modelMetadata = modelSelection
       ? yield* resolveModelMetadata(modelSelection.model)
       : undefined;
@@ -12851,9 +12844,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         yield* Effect.tryPromise({
           try: () => context.query.setModel(apiModelId),
           catch: (cause) => toRequestError(input.threadId, "turn/setModel", cause),
-        });
+        }).pipe(
+          // This process keeps the list of models it started with, so it would
+          // refuse every retry. The next send starts another.
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              context.session = { ...context.session, refusedModel: modelSelection.model };
+            }),
+          ),
+        );
+        const { refusedModel: _refusedModel, ...acceptedSession } = context.session;
+        context.session = acceptedSession;
         context.currentApiModelId = apiModelId;
-        context.pendingClaimModel = undefined;
         context.modelEpoch += 1;
         // Switching API models (e.g. 1M -> 200k) invalidates the remembered
         // context window so a compaction before the next assistant turn probes
