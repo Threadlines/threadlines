@@ -144,6 +144,8 @@ function toElectronCookie(
 }
 
 function hasPartitionKey(record: Record<string, unknown>): boolean {
+  // Chrome lists a partition it cannot name by this flag alone.
+  if (record.partitionKeyOpaque === true) return true;
   const key = record.partitionKey;
   if (key === undefined || key === null) return false;
   if (typeof key === "string") return key.trim().length > 0;
@@ -314,10 +316,31 @@ export function parseCookieImportFile(
     }
   }
 
+  return toParsedImport(rawEntries, skipped, nowSeconds);
+}
+
+/**
+ * Turns the cookies Chrome lists over its remote debugging connection
+ * (`Storage.getCookies`) into Electron cookie details, by the same rules as an
+ * imported file. The caller has already narrowed them to one site.
+ */
+export function convertChromeCookies(
+  cookies: ReadonlyArray<unknown>,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): ParsedCookieImport {
+  const { entries, preSkipped } = parseJsonCookies(cookies);
+  return toParsedImport(entries, preSkipped, nowSeconds);
+}
+
+function toParsedImport(
+  entries: ReadonlyArray<RawCookieEntry>,
+  preSkipped: number,
+  nowSeconds: number,
+): ParsedCookieImport {
   const cookies: Electron.CookiesSetDetails[] = [];
   const hosts = new Set<string>();
-
-  for (const entry of rawEntries) {
+  let skipped = preSkipped;
+  for (const entry of entries) {
     const converted = toElectronCookie(entry, nowSeconds);
     if (converted === null) {
       skipped += 1;
@@ -326,10 +349,5 @@ export function parseCookieImportFile(
     cookies.push(converted.cookie);
     hosts.add(converted.host);
   }
-
-  return {
-    cookies,
-    hosts: [...hosts].sort(),
-    skipped,
-  };
+  return { cookies, hosts: [...hosts].sort(), skipped };
 }

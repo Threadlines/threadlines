@@ -27,9 +27,7 @@ import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import { powerMonitor } from "electron";
 
-import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
-import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as ElectronGlobalShortcut from "../electron/ElectronGlobalShortcut.ts";
 import * as ElectronPowerSaveBlocker from "../electron/ElectronPowerSaveBlocker.ts";
 import { type ChromeBrowserId } from "../liveChrome/chromeDiscovery.ts";
@@ -37,6 +35,7 @@ import {
   DesktopLiveChrome,
   type DesktopLiveChromeOptions,
 } from "../liveChrome/DesktopLiveChrome.ts";
+import { makeThreadlinesOrigins } from "../liveChrome/threadlinesOrigins.ts";
 import { buildExcludedThreadlinesOrigins } from "../liveChrome/urlSanitizer.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import {
@@ -59,7 +58,6 @@ const decodeUpdateCommand = Schema.decodeUnknownSync(FleetDesktopCommand, {
 });
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LEASE_SWEEP_INTERVAL_MS = 5_000;
-const ADVERTISED_ORIGINS_CACHE_TTL_MS = 15_000;
 const DEFAULT_SLEEP_INHIBITION_LEASE_MS = 90_000;
 const DEFAULT_SLEEP_INHIBITION_STOP_RETRY_MS = 5_000;
 const VALID_CHROME_BROWSER_IDS = new Set<string>([
@@ -2486,30 +2484,13 @@ export class DesktopControlServer extends Context.Service<
 export const layer = Layer.effect(
   DesktopControlServer,
   Effect.gen(function* () {
-    const config = yield* DesktopConfig.DesktopConfig;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const globalShortcut = yield* ElectronGlobalShortcut.ElectronGlobalShortcut;
     const powerSaveBlocker = yield* Effect.serviceOption(
       ElectronPowerSaveBlocker.ElectronPowerSaveBlocker,
     );
     const desktopWindow = yield* Effect.serviceOption(DesktopWindow.DesktopWindow);
-    const serverExposure = yield* Effect.serviceOption(DesktopServerExposure.DesktopServerExposure);
-
-    const staticExtraOrigins: string[] = [...config.desktopHttpsEndpointUrls];
-    if (Option.isSome(config.devServerUrl)) {
-      staticExtraOrigins.push(config.devServerUrl.value.origin);
-    }
-    const staticPorts: number[] = [];
-    if (Option.isSome(config.configuredBackendPort)) {
-      staticPorts.push(config.configuredBackendPort.value);
-    }
-    const staticExcludedOrigins = buildExcludedThreadlinesOrigins({
-      localServerPorts: staticPorts,
-      extraOrigins: staticExtraOrigins,
-    });
-
-    let cachedAdvertisedOrigins: string[] = [];
-    let cachedAdvertisedExpiresAt = 0;
+    const threadlinesOrigins = yield* makeThreadlinesOrigins;
 
     const showStop =
       environment.platform === "win32"
@@ -2527,44 +2508,8 @@ export const layer = Layer.effect(
         ownerPid: process.pid,
       },
       liveChromeOptions: {
-        excludedOrigins: staticExcludedOrigins,
-        resolveExcludedOrigins: async () => {
-          if (Option.isNone(serverExposure)) {
-            return staticExcludedOrigins;
-          }
-          const localPorts: number[] = [...staticPorts];
-          const extraOrigins: string[] = [...staticExtraOrigins];
-          try {
-            const [backendCfg, exposureState] = await Promise.all([
-              Effect.runPromise(serverExposure.value.backendConfig),
-              Effect.runPromise(serverExposure.value.getState),
-            ]);
-            if (backendCfg.port > 0) localPorts.push(backendCfg.port);
-            if (backendCfg.tailscaleServeEnabled && backendCfg.tailscaleServePort > 0) {
-              localPorts.push(backendCfg.tailscaleServePort);
-            }
-            if (exposureState.endpointUrl) {
-              extraOrigins.push(exposureState.endpointUrl);
-            }
-            const now = Date.now();
-            if (now >= cachedAdvertisedExpiresAt) {
-              cachedAdvertisedExpiresAt = now + ADVERTISED_ORIGINS_CACHE_TTL_MS;
-              const endpoints = await Effect.runPromise(
-                serverExposure.value.getAdvertisedEndpoints.pipe(Effect.orElseSucceed(() => [])),
-              );
-              cachedAdvertisedOrigins = endpoints
-                .map((ep) => ep.httpBaseUrl)
-                .filter((u): u is string => typeof u === "string" && u.length > 0);
-            }
-            extraOrigins.push(...cachedAdvertisedOrigins);
-          } catch {
-            // Keep static excluded origins on transient lookup failure.
-          }
-          return buildExcludedThreadlinesOrigins({
-            localServerPorts: localPorts,
-            extraOrigins,
-          });
-        },
+        excludedOrigins: threadlinesOrigins.fixed,
+        resolveExcludedOrigins: threadlinesOrigins.resolve,
       },
       ...(Option.isSome(powerSaveBlocker)
         ? {

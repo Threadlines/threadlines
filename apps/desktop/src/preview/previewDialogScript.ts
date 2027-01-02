@@ -19,8 +19,13 @@
  * Same-origin child frames authenticate to `window.top`'s controller with the
  * same token so a single armed one-shot response cannot authorize two
  * synchronous calls across frames.
+ *
+ * It also carries the passkey watcher (`previewPasskeyWatch.ts`), which needs
+ * the same place in every document and frame and reports the same way.
  */
 import type { PreviewAutomationDialogType } from "@threadlines/contracts";
+
+import { PASSKEY_WATCH_SOURCE } from "./previewPasskeyWatch.ts";
 
 export const PREVIEW_DIALOG_BINDING = "__threadlinesPreviewDialog";
 export const MAX_PREVIEW_DIALOG_EVENTS = 50;
@@ -129,6 +134,7 @@ export function buildPreviewDialogScript(config: PreviewDialogPageConfig): strin
   const TOKEN = ${token};
   const CFG = ${serializedConfig};
   const CTRL_SYM = Symbol.for("__threadlinesPreviewDialogCtrl");
+  ${PASSKEY_WATCH_SOURCE}
   const installIn = (win) => {
     let existing;
     try {
@@ -226,6 +232,8 @@ export function buildPreviewDialogScript(config: PreviewDialogPageConfig): strin
         }
         activeController()(TOKEN, "report", serialized);
       };
+
+      watchPasskeys(win, report);
 
       const wrap = (name, impl) => {
         try {

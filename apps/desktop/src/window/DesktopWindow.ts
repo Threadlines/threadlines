@@ -61,6 +61,7 @@ import {
   type SignInPopupWindowOptions,
 } from "../preview/signInPopups.ts";
 import { browserIdentity, presentIdentityInWindow } from "../preview/previewIdentity.ts";
+import { passkeyTroubleOf, watchPopupPasskeys } from "../preview/previewPasskeyWatch.ts";
 import { makeWindowOpenBudget } from "../preview/windowOpenBudget.ts";
 
 /**
@@ -1328,6 +1329,13 @@ const make = Effect.gen(function* () {
           openerWebContentsId: guest.id,
         });
         presentIdentityInWindow(popup.webContents, browserIdentity(Electron.app));
+        watchPopupPasskeys(popup.webContents, (stuck) => {
+          if (guest.isDestroyed() || window.webContents.isDestroyed()) return;
+          const trouble = passkeyTroubleOf(guest, stuck);
+          if (trouble !== null) {
+            window.webContents.send(IpcChannels.PREVIEW_PASSKEY_TROUBLE_CHANNEL, trouble);
+          }
+        });
         setUpSignInPopup(
           popup,
           url,

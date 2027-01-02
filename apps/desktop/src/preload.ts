@@ -356,6 +356,23 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.PREVIEW_PERMISSION_PROMPT_RESOLVE_CHANNEL, input),
   previewImportCookies: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_IMPORT_COOKIES_CHANNEL, input),
+  previewStartChromeSignIn: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_START_CHROME_SIGN_IN_CHANNEL, input),
+  previewFinishChromeSignIn: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_FINISH_CHROME_SIGN_IN_CHANNEL, input),
+  previewCancelChromeSignIn: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_CANCEL_CHROME_SIGN_IN_CHANNEL, input),
+  onPreviewPasskeyTrouble: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, event: unknown) => {
+      if (typeof event !== "object" || event === null) return;
+      listener(event as Parameters<typeof listener>[0]);
+    };
+
+    ipcRenderer.on(IpcChannels.PREVIEW_PASSKEY_TROUBLE_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.PREVIEW_PASSKEY_TROUBLE_CHANNEL, wrappedListener);
+    };
+  },
   previewClip: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLIP_CHANNEL, input),
   previewStartFlowRecording: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_START_FLOW_RECORDING_CHANNEL, input),

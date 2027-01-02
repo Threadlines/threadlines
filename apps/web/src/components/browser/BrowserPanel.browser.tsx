@@ -15,6 +15,7 @@ import {
 import { BrowserPanel } from "./BrowserPanel";
 import { __resetEnvironmentApiOverridesForTests } from "../../environmentApi";
 import { resetBrowserHostClaimForTests } from "./browserHostClaim";
+import { subscribeToPasskeyTrouble, useChromeSignInStore } from "./browserChromeSignInStore";
 import { useBrowserPermissionStore } from "./browserPermissionStore";
 import { useActiveBrowserRecordingStore } from "./browserRecorder";
 
@@ -52,6 +53,7 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
   afterEach(() => {
     useBrowserPanelStore.setState({ browserStateByThreadKey: {}, agentStateByThreadKey: {} });
     useBrowserPermissionStore.getState().reset();
+    useChromeSignInStore.getState().reset();
     useActiveBrowserRecordingStore.setState({ byThreadKey: {} });
     resetBrowserHostClaimForTests();
     __resetEnvironmentApiOverridesForTests();
@@ -397,6 +399,155 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
       expect(options.parentElement!.getBoundingClientRect().width).toBeGreaterThan(50);
     } finally {
       screen.unmount();
+    }
+  });
+
+  /** The panel on a public page, with the desktop's side of "Sign in with Chrome" scripted. */
+  async function renderSignInPanel(bridge: Partial<NonNullable<typeof window.desktopBridge>>) {
+    const tab = { ...makeBrowserTab(), url: "https://github.com/login" };
+    const loadURL = vi.fn(async () => {});
+    window.desktopBridge = {
+      setTheme: () => Promise.resolve(),
+      previewProfilePartition: () =>
+        Promise.resolve({
+          partition: `persist:threadlines-preview-${"a".repeat(32)}`,
+          scope: `persist:threadlines-preview-${"a".repeat(32)}`,
+        }),
+      previewSetNavigationPolicy: () => Promise.resolve(),
+      ...bridge,
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [tab], activeTabId: tab.id },
+      },
+    });
+    registerPreviewWebview(THREAD, tab.id, fakeWebviewHandle(77, { loadURL }));
+    const screen = await render(
+      <BrowserPanel threadRef={THREAD} projectId={PROJECT} flexGrow={1} onClose={() => {}} />,
+    );
+    const bar = screen.getByTestId("browser-chrome-sign-in-bar");
+    return {
+      screen,
+      loadURL,
+      bar,
+      says: (text: string) => vi.waitFor(() => expect(bar.element().textContent).toContain(text)),
+      unmount: () => {
+        registerPreviewWebview(THREAD, tab.id, null);
+        screen.unmount();
+      },
+    };
+  }
+
+  it("walks through signing in with Chrome and opens the signed-in page", async () => {
+    const start = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "debugging-off",
+        browserId: "brave",
+        browserLabel: "Brave",
+      })
+      .mockResolvedValue({ status: "waiting", site: "github.com", browserLabel: "Brave" });
+    const onOkta = { status: "other-site", site: "okta.com", expectedSite: "github.com" };
+    const finish = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "nothing-to-copy", site: "github.com" })
+      .mockResolvedValueOnce(onOkta)
+      .mockResolvedValueOnce({ status: "nothing-to-copy", site: "okta.com" })
+      .mockResolvedValueOnce(onOkta)
+      .mockResolvedValue({
+        status: "copied",
+        site: "okta.com",
+        browserLabel: "Brave",
+        url: "https://acme.okta.com/home",
+        skipped: 0,
+      });
+    const { screen, bar, says, loadURL, unmount } = await renderSignInPanel({
+      previewStartChromeSignIn: start,
+      previewFinishChromeSignIn: finish,
+    });
+    try {
+      await screen.getByTestId("browser-overflow").click();
+      await screen.getByTestId("browser-chrome-sign-in").click();
+      await says("brave://inspect/#remote-debugging");
+
+      await screen.getByTestId("browser-chrome-sign-in-start").click();
+      await says("Sign in to github.com in Brave");
+
+      await screen.getByTestId("browser-chrome-sign-in-copy").click();
+      await says("No github.com sign-in in Brave yet");
+
+      await screen.getByTestId("browser-chrome-sign-in-copy").click();
+      await says("Brave is on okta.com now");
+      expect(finish).toHaveBeenLastCalledWith({ webContentsId: 77 });
+      expect(loadURL).not.toHaveBeenCalled();
+
+      await screen.getByTestId("browser-chrome-sign-in-copy").click();
+      await says("No okta.com sign-in in Brave yet");
+      await screen.getByTestId("browser-chrome-sign-in-copy").click();
+      await says("Brave is on okta.com now");
+
+      await screen.getByTestId("browser-chrome-sign-in-copy").click();
+      await expect.element(bar).not.toBeInTheDocument();
+      expect(finish).toHaveBeenLastCalledWith({ webContentsId: 77, confirmedSite: "okta.com" });
+      // Agreeing to copy a site is not agreeing that the project may visit it.
+      const question = screen.getByTestId("browser-approval-bar");
+      await expect.element(question).toBeVisible();
+      expect(question.element().textContent).toContain("wants to visit acme.okta.com");
+      expect(loadURL).not.toHaveBeenCalled();
+      await screen.getByTestId("browser-approval-allow").click();
+      await vi.waitFor(() => expect(loadURL).toHaveBeenCalledWith("https://acme.okta.com/home"));
+
+      // A site the project already visits opens without a question.
+      loadURL.mockClear();
+      await screen.getByTestId("browser-overflow").click();
+      await screen.getByTestId("browser-chrome-sign-in").click();
+      await screen.getByTestId("browser-chrome-sign-in-copy").click();
+      await vi.waitFor(() => expect(loadURL).toHaveBeenCalledWith("https://acme.okta.com/home"));
+      await expect.element(question).not.toBeInTheDocument();
+    } finally {
+      unmount();
+    }
+  });
+
+  it("offers Chrome when a passkey fails, until it is dismissed for that site", async () => {
+    let report: Parameters<
+      NonNullable<NonNullable<typeof window.desktopBridge>["onPreviewPasskeyTrouble"]>
+    >[0] = () => {};
+    const { screen, bar, says, unmount } = await renderSignInPanel({
+      previewStartChromeSignIn: vi.fn(),
+      onPreviewPasskeyTrouble: (listener) => {
+        report = listener;
+        return () => {};
+      },
+    });
+    const unsubscribe = subscribeToPasskeyTrouble();
+    const trouble = { webContentsId: 77, host: "github.com", site: "github.com", stuck: true };
+    try {
+      report(trouble);
+      await says("Sign in to github.com with Chrome instead");
+      // A slow passkey that worked after all.
+      report({ ...trouble, stuck: false });
+      await expect.element(bar).not.toBeInTheDocument();
+
+      report(trouble);
+      await screen.getByTestId("browser-chrome-sign-in-close").click();
+      await expect.element(bar).not.toBeInTheDocument();
+      report(trouble);
+      expect(useChromeSignInStore.getState().steps).toEqual({});
+
+      // What was left over from another site does not silence this one.
+      useChromeSignInStore.setState({
+        declinedSites: new Set(),
+        steps: {
+          77: { step: "stopped", host: "a.example", problem: "not-running", browserLabel: "Brave" },
+        },
+      });
+      await expect.element(bar).not.toBeInTheDocument();
+      report(trouble);
+      await says("Sign in to github.com with Chrome instead");
+    } finally {
+      unsubscribe();
+      unmount();
     }
   });
 });

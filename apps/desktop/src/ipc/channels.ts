@@ -50,6 +50,10 @@ export const PREVIEW_PERMISSION_PROMPT_DISMISS_CHANNEL =
 export const PREVIEW_PERMISSION_PROMPT_RESOLVE_CHANNEL =
   "desktop:preview-permission-prompt-resolve";
 export const PREVIEW_IMPORT_COOKIES_CHANNEL = "desktop:preview-import-cookies";
+export const PREVIEW_START_CHROME_SIGN_IN_CHANNEL = "desktop:preview-start-chrome-sign-in";
+export const PREVIEW_FINISH_CHROME_SIGN_IN_CHANNEL = "desktop:preview-finish-chrome-sign-in";
+export const PREVIEW_CANCEL_CHROME_SIGN_IN_CHANNEL = "desktop:preview-cancel-chrome-sign-in";
+export const PREVIEW_PASSKEY_TROUBLE_CHANNEL = "desktop:preview-passkey-trouble";
 export const PREVIEW_CLIP_CHANNEL = "desktop:preview-clip";
 export const PREVIEW_START_FLOW_RECORDING_CHANNEL = "desktop:preview-start-flow-recording";
 export const PREVIEW_STOP_FLOW_RECORDING_CHANNEL = "desktop:preview-stop-flow-recording";

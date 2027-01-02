@@ -71,6 +71,11 @@ import {
   type BrowserTab,
 } from "../../browserPanelStore";
 import { browserSearchUrl } from "@threadlines/shared/browserSearch";
+import {
+  isBrowserHostAllowed,
+  isLoopbackHost,
+  type BrowserSiteAccess,
+} from "@threadlines/shared/preview";
 import { getClientSettings, updateSettings, useSettings } from "../../hooks/useSettings";
 import {
   BROWSER_PAGE_SIZE_PRESETS,
@@ -86,6 +91,8 @@ import {
   type BrowserViewport,
 } from "./pageSizes";
 import { PageSizeLabel } from "./PageSizeLabel";
+import { BrowserChromeSignInBar } from "./BrowserChromeSignInBar";
+import { useChromeSignInStore } from "./browserChromeSignInStore";
 import { BrowserDiagnosticsDrawer, type DiagnosticsDrawerTab } from "./BrowserDiagnosticsDrawer";
 import { BrowserFindBar } from "./BrowserFindBar";
 import { BrowserPageErrorsButton } from "./BrowserPageErrors";
@@ -156,7 +163,11 @@ import {
   trustCertificateForProject,
   useBrowserApprovals,
 } from "./browserApprovals";
-import { answerBrowserApproval, type BrowserApprovalDecision } from "./browserApprovalRequests";
+import {
+  answerBrowserApproval,
+  nextBrowserApprovalId,
+  type BrowserApprovalDecision,
+} from "./browserApprovalRequests";
 import { noteBrowserUserIntent } from "./browserFocusGuard";
 import { setPageHasAnnotation } from "./browserLifecycle";
 import { completeUrl } from "./urlCompletion";
@@ -467,6 +478,27 @@ function DesktopBrowserPanel({
     [visitedUrls],
   );
 
+  const loadAddress = useCallback(
+    (tabId: string, url: string, allowed: BrowserSiteAccess) => {
+      setTabUrl(threadRef, tabId, url);
+      const webview = webviewFor(tabId);
+      // Armed before the page loads rather than on the next render: a site that
+      // redirects on arrival would otherwise be judged against the allowlist as
+      // it stood a moment before the user approved it.
+      const webContentsId =
+        webview === null ? null : callWhenReady(() => webview.getWebContentsId());
+      if (webContentsId !== null) {
+        pushNavigationPolicy(webContentsId, allowed);
+      }
+      // Swallowed rather than surfaced: a page that redirects on arrival
+      // aborts the load it interrupts, and a load the navigation guard refuses
+      // already asks its question through the approval bar. Left unhandled,
+      // either one dumps a GUEST_VIEW_MANAGER_CALL rejection on the console.
+      callWhenReady(() => void webview?.loadURL(url).catch(() => {}));
+    },
+    [setTabUrl, threadRef, webviewFor],
+  );
+
   /**
    * Going somewhere yourself is approval.
    *
@@ -476,25 +508,8 @@ function DesktopBrowserPanel({
    * the app not listening.
    */
   const openAddress = useCallback(
-    (tabId: string, url: string) => {
-      const approved = approveHost(hostOf(url));
-      setTabUrl(threadRef, tabId, url);
-      const webview = webviewFor(tabId);
-      // Armed before the page loads rather than on the next render: a site that
-      // redirects on arrival would otherwise be judged against the allowlist as
-      // it stood a moment before the user approved it.
-      const webContentsId =
-        webview === null ? null : callWhenReady(() => webview.getWebContentsId());
-      if (webContentsId !== null) {
-        pushNavigationPolicy(webContentsId, approved);
-      }
-      // Swallowed rather than surfaced: a page that redirects on arrival
-      // aborts the load it interrupts, and a load the navigation guard refuses
-      // already asks its question through the approval bar. Left unhandled,
-      // either one dumps a GUEST_VIEW_MANAGER_CALL rejection on the console.
-      callWhenReady(() => void webview?.loadURL(url).catch(() => {}));
-    },
-    [approveHost, setTabUrl, threadRef, webviewFor],
+    (tabId: string, url: string) => loadAddress(tabId, url, approveHost(hostOf(url))),
+    [approveHost, loadAddress],
   );
 
   const submitAddress = useCallback(
@@ -1220,6 +1235,55 @@ function DesktopBrowserPanel({
     }
     return permissionPrompts.find((p) => threadContentsIds.has(p.webContentsId)) ?? null;
   })();
+
+  // Signing in with the user's own Chrome. The tab that started it has the bar,
+  // and only that tab goes to the signed-in page.
+  const chromeSignInSteps = useChromeSignInStore((store) => store.steps);
+  const chromeSignIn = (() => {
+    const webContentsId = getActiveWebContentsId();
+    const step = webContentsId === null ? undefined : chromeSignInSteps[webContentsId];
+    if (webContentsId === null || step === undefined) return null;
+    if ("host" in step && step.host !== hostOf(activeUrl ?? "")) return null;
+    return { webContentsId, step };
+  })();
+  const startChromeSignIn = () => {
+    const webContentsId = getActiveWebContentsId();
+    if (webContentsId === null) return;
+    void useChromeSignInStore.getState().start(webContentsId, hostOf(activeUrl ?? ""));
+  };
+  const copyChromeSignIn = (webContentsId: number, tabId: string, confirmedSite?: string) => {
+    void useChromeSignInStore
+      .getState()
+      .copy(webContentsId, hostOf(activeUrl ?? ""), confirmedSite)
+      .then((copied) => {
+        if (copied === null) return;
+        const host = hostOf(copied.url);
+        if (isBrowserHostAllowed(host, access)) {
+          loadAddress(tabId, copied.url, access);
+        } else {
+          // Chrome chose this address, not the user, so the project asks about
+          // it as it would if the page had gone there itself.
+          useBrowserPanelStore.getState().enqueueBrowserApproval(threadRef, {
+            id: nextBrowserApprovalId(),
+            waiting: false,
+            host,
+            url: copied.url,
+            source: "page",
+            fromHost: hostOf(activeUrl ?? "") || null,
+            tabId,
+          });
+        }
+        toastManager.add({
+          type: "success",
+          title: `Copied ${copied.site} sign-in`,
+          ...(copied.skipped > 0
+            ? {
+                description: `Skipped ${copied.skipped} cookie${copied.skipped === 1 ? "" : "s"}. Some pages may still ask you to sign in.`,
+              }
+            : {}),
+        });
+      });
+  };
 
   // Reproducible browser flow recording (DOM steps + video + keyframes -> composer draft).
   // Kept in an app-wide store keyed by threadKey so switching threads preserves
@@ -1981,6 +2045,18 @@ function DesktopBrowserPanel({
                 </MenuRadioItem>
               </MenuRadioGroup>
               <MenuSeparator />
+              <MenuItem
+                data-testid="browser-chrome-sign-in"
+                disabled={
+                  activeUrl === null ||
+                  hostOf(activeUrl) === "" ||
+                  isLoopbackHost(hostOf(activeUrl)) ||
+                  window.desktopBridge?.previewStartChromeSignIn === undefined
+                }
+                onClick={startChromeSignIn}
+              >
+                Sign in with Chrome…
+              </MenuItem>
               {/* Acts on this tab's profile: private tab, this project's own, or shared. */}
               <MenuItem
                 data-testid="browser-import-cookies"
@@ -2114,6 +2190,17 @@ function DesktopBrowserPanel({
           onDecision={(decision) =>
             answerPermissionPrompt(activePermissionPrompt.requestId, decision)
           }
+        />
+      ) : null}
+
+      {isElectron && chromeSignIn !== null ? (
+        <BrowserChromeSignInBar
+          step={chromeSignIn.step}
+          onStart={startChromeSignIn}
+          onCopy={(confirmedSite) =>
+            copyChromeSignIn(chromeSignIn.webContentsId, activeTabId, confirmedSite)
+          }
+          onClose={() => useChromeSignInStore.getState().close(chromeSignIn.webContentsId)}
         />
       ) : null}
 

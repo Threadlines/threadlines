@@ -1,5 +1,4 @@
 import type {
-  ChromeBrowserId,
   ChromeBrowserProbeEntry,
   ComputerControlStatus,
   ComputerPermissionStatus,
@@ -23,6 +22,7 @@ import { isPrimaryEnvironmentOnThisComputer } from "../../environments/primary";
 import { useComputerServerSettings } from "../../hooks/useComputerServerSettings";
 import { useSettings } from "../../hooks/useSettings";
 import { applySettingsUpdated, getServerConfig } from "../../rpc/serverState";
+import { REMOTE_DEBUGGING_PAGE } from "../../lib/chromeRemoteDebugging";
 import { cn } from "../../lib/utils";
 import {
   computerErrorText,
@@ -52,16 +52,6 @@ import { useComputerSettingsDescriptor, useSettingsPlaceShown } from "./settings
 
 /** A macOS bundle identifier, as Settings takes one to block. */
 const BUNDLE_ID_PATTERN = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/u;
-
-/** The page every browser's remote debugging switch lives on, in its own scheme. */
-const REMOTE_DEBUGGING_PAGE: Record<ChromeBrowserId, string> = {
-  chrome: "chrome://inspect/#remote-debugging",
-  "chrome-beta": "chrome://inspect/#remote-debugging",
-  "chrome-canary": "chrome://inspect/#remote-debugging",
-  brave: "brave://inspect/#remote-debugging",
-  edge: "edge://inspect/#remote-debugging",
-  custom: "chrome://inspect/#remote-debugging",
-};
 
 const NOTE_CLASS = "px-3.5 py-2.5 text-[12.5px] leading-[18px] text-muted-foreground";
 const SETUP_PROBE_POLL_INTERVAL_MS = 2_500;
