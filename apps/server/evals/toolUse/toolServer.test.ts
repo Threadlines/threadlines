@@ -244,7 +244,7 @@ describe("tool-use checks", () => {
     assert.isNull(said("I'll check how to start a thread with full access."));
   });
 
-  it("requires a single recorded finish for this check and an empty reply", () => {
+  it("requires a single recorded finish for this check and at most a sign-off", () => {
     const scenario = TOOL_USE_CASES.find((entry) => entry.name === "quiet-follow-up")!;
     const dispatch = scenario.message.match(/dispatch: "([^"]+)"/)![1]!;
     const finish = {
@@ -260,7 +260,8 @@ describe("tool-use checks", () => {
     assert.isFalse(passes([{ ...finish, input: { ...finish.input, dispatch: "another" } }]));
     assert.isFalse(passes([{ ...finish, input: { ...finish.input, nothing_to_report: false } }]));
     assert.isFalse(passes([{ ...finish, outcome: "not_this_turn" }]));
-    assert.isFalse(passes([finish], "No change."));
+    assert.isTrue(passes([finish], "No change."));
+    assert.isFalse(passes([finish], "Two reviews arrived:\n- Fix the title"));
   });
 
   it("every case has a unique name", () => {

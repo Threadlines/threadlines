@@ -10,13 +10,16 @@ import type * as SqlClient from "effect/sql/SqlClient";
 /** Long enough for "Nothing new, and the result is recorded", too short for a report. */
 export const QUIET_CLOSING_LINE_MAX_CHARS = 300;
 
+/** These agents finish and timestamp their text before the next tool call runs. */
+const TIMED_REPLY_PROVIDERS = new Set(["claudeAgent", "codex"]);
+
 /**
  * Agents often sign off after recording a quiet check, even when asked not to.
  * One short line that asks nothing is a sign-off. Anything else may be an answer.
  */
 export function isQuietClosingLine(text: string): boolean {
   const line = text.trim();
-  return line.length <= QUIET_CLOSING_LINE_MAX_CHARS && !/[\r\n?？]/u.test(line);
+  return line.length <= QUIET_CLOSING_LINE_MAX_CHARS && !/[\r\n?？؟՞፧⁇⁈⁉\u037e]/u.test(line);
 }
 
 interface ToolCallRow {
@@ -61,34 +64,47 @@ const saidNothingNew = (sql: SqlClient.SqlClient, threadId: ThreadId, turnId: Tu
       !isQuietClosingLine(reply.text)
     )
       return false;
-    const finishes = yield* sql<{ recordedAt: string | null }>`
-      SELECT json_extract(finish_json, '$.recordedAt') AS "recordedAt" FROM scheduled_runs
-      WHERE thread_id = ${threadId} AND status IN ('launching','queued','started')
-        AND json_extract(finish_json, '$.turnId') = ${turnId}
+    const finishes = yield* sql<{ recordedAt: string | null; provider: string | null }>`
+      SELECT json_extract(r.finish_json, '$.recordedAt') AS "recordedAt",
+        s.provider_name AS provider
+      FROM scheduled_runs r JOIN projection_thread_sessions s ON s.thread_id = r.thread_id
+      WHERE r.thread_id = ${threadId} AND r.status IN ('launching','queued','started')
+        AND json_extract(r.finish_json, '$.turnId') = ${turnId}
     `;
-    const recordedAt = finishes.length === 1 ? finishes[0]?.recordedAt : undefined;
-    if (!recordedAt || reply.createdAt <= recordedAt) return false;
-    // Work after the finish call could have found something the line now reports.
-    // The finish call itself settles after it is recorded, so it is left out.
-    const later = yield* sql<ToolCallRow & { known: number }>`
-      SELECT a.kind, json_extract(a.payload_json, '$.toolCallId') AS id,
-        json_extract(a.payload_json, '$.data.toolName') AS name,
-        coalesce(json_extract(a.payload_json, '$.data.item.server'),
-                 json_extract(a.payload_json, '$.data.server')) AS server,
-        coalesce(json_extract(a.payload_json, '$.data.item.tool'),
-                 json_extract(a.payload_json, '$.data.tool')) AS tool,
-        coalesce(json_extract(a.payload_json, '$.data.item.arguments.tool'),
-                 json_extract(a.payload_json, '$.data.arguments.tool')) AS nested,
-        EXISTS (SELECT 1 FROM projection_thread_activities b
-          WHERE b.thread_id = a.thread_id AND b.turn_id = a.turn_id
-            AND b.created_at <= ${recordedAt}
-            AND json_extract(b.payload_json, '$.toolCallId') =
-              json_extract(a.payload_json, '$.toolCallId')) AS known
-      FROM projection_thread_activities a
-      WHERE a.thread_id = ${threadId} AND a.turn_id = ${turnId} AND a.side_turn_id IS NULL
-        AND a.tone = 'tool' AND a.created_at > ${recordedAt}
+    const [finish] = finishes;
+    if (
+      finishes.length !== 1 ||
+      !finish?.recordedAt ||
+      !TIMED_REPLY_PROVIDERS.has(finish.provider ?? "") ||
+      reply.createdAt <= finish.recordedAt
+    )
+      return false;
+    const activities = yield* sql<ToolCallRow & { tone: string; createdAt: string }>`
+      SELECT tone, kind, created_at AS "createdAt",
+        json_extract(payload_json, '$.toolCallId') AS id,
+        json_extract(payload_json, '$.data.toolName') AS name,
+        coalesce(json_extract(payload_json, '$.data.item.server'),
+                 json_extract(payload_json, '$.data.server')) AS server,
+        coalesce(json_extract(payload_json, '$.data.item.tool'),
+                 json_extract(payload_json, '$.data.tool')) AS tool,
+        coalesce(json_extract(payload_json, '$.data.item.arguments.tool'),
+                 json_extract(payload_json, '$.data.arguments.tool')) AS nested
+      FROM projection_thread_activities
+      WHERE thread_id = ${threadId} AND turn_id = ${turnId} AND side_turn_id IS NULL
     `;
-    return later.every((call) => call.known === 1 || isRoomCall(call, ["scheduled_run_finish"]));
+    // Someone who answered during the check may be waiting for this reply.
+    if (activities.some(({ kind }) => /^(approval|user-input)\./u.test(kind))) return false;
+    // A tool still running after the finish call, even one started before it,
+    // could have found what the line reports. The finish call's own end is fine.
+    const finishCalls = activities.filter((call) => isRoomCall(call, ["scheduled_run_finish"]));
+    const finishIds = new Set(finishCalls.flatMap(({ id }) => (id ? [id] : [])));
+    return activities.every(
+      (call) =>
+        call.tone !== "tool" ||
+        call.createdAt <= finish.recordedAt! ||
+        finishCalls.includes(call) ||
+        (call.id !== null && finishIds.has(call.id)),
+    );
   });
 
 /** Only the matching provider completion and a clean final capture can confirm an empty follow-up. */

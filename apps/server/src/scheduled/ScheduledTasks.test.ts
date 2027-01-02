@@ -955,6 +955,9 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
     "question after finish",
     "two closing lines",
     "answer after more work",
+    "answer after an earlier read ends",
+    "answer after an approval",
+    "closing line from Muse",
     "left running",
     "blocking input",
     "planning",
@@ -1332,18 +1335,45 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
             ],
           ],
           ["answer after more work", [["The build failed.", 20]]],
+          ["answer after an earlier read ends", [["The build failed.", 20]]],
+          ["answer after an approval", [[line, 20]]],
+          // Muse can deliver earlier text late, with a new timestamp.
+          ["closing line from Muse", [[line, 20]]],
         ]).get(scenario);
         if (replies) {
           // The finish call settles just after it is recorded, before any sign-off.
-          const tools = ["scheduled_run_finish"];
-          if (scenario === "answer after more work") tools.push("app_guide");
-          for (const tool of tools) {
+          const tools: Array<[tool: string, millis: number]> = [["scheduled_run_finish", 10]];
+          if (scenario === "answer after more work") tools.push(["app_guide", 10]);
+          if (scenario === "answer after an earlier read ends")
+            tools.push(["app_guide", -10], ["app_guide", 10]);
+          if (scenario === "closing line from Muse")
+            yield* computer.sql`UPDATE projection_thread_sessions SET provider_name = 'muse' WHERE thread_id = ${threadId}`;
+          if (scenario === "answer after an approval") {
+            for (const kind of ["approval.requested", "approval.resolved"]) {
+              yield* computer.engine.dispatch({
+                type: "thread.activity.append",
+                commandId: CommandId.make(kind),
+                threadId,
+                activity: {
+                  id: EventId.make(kind),
+                  tone: "approval",
+                  kind,
+                  summary: "Read the folder",
+                  payload: { requestId: "approval", requestKind: "file-read" },
+                  turnId,
+                  createdAt: fromFinish(-10),
+                },
+                createdAt: fromFinish(-10),
+              });
+            }
+          }
+          for (const [tool, millis] of tools) {
             yield* computer.engine.dispatch({
               type: "thread.activity.append",
-              commandId: CommandId.make(`after-${tool}`),
+              commandId: CommandId.make(`after-${tool}-${millis}`),
               threadId,
               activity: {
-                id: EventId.make(`after-${tool}`),
+                id: EventId.make(`after-${tool}-${millis}`),
                 tone: "tool",
                 kind: "tool.completed",
                 summary: "Tool ran",
@@ -1353,9 +1383,9 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
                   data: { toolName: `mcp__threadlines_room__${tool}` },
                 },
                 turnId,
-                createdAt: fromFinish(10),
+                createdAt: fromFinish(millis),
               },
-              createdAt: fromFinish(10),
+              createdAt: fromFinish(millis),
             });
           }
           for (const [index, [delta, millis]] of replies.entries()) {
