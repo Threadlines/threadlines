@@ -1775,7 +1775,8 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           sshWrapperPath,
           [
             "#!/bin/sh",
-            'printf "%s\\n" "${SSH_ASKPASS_REQUIRE:-}" > "$T3_TEST_SSH_ASKPASS_LOG"',
+            // Appends: Git starts SSH twice, first to see which one it is.
+            'printf "%s\\n" "${SSH_ASKPASS_REQUIRE:-}" >> "$T3_TEST_SSH_ASKPASS_LOG"',
             "exit 1",
             "",
           ].join("\n"),
@@ -1792,8 +1793,9 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
 
           yield* (yield* GitVcsDriver.GitVcsDriver).statusDetails(cwd);
 
-          yield* waitForFileText(sshLogPath, (output) => output.trim() === "never");
-          assert.equal((yield* fileSystem.readFileString(sshLogPath)).trim(), "never");
+          yield* waitForFileText(sshLogPath, (output) => output.includes("\n"));
+          const requested = (yield* fileSystem.readFileString(sshLogPath)).trim().split("\n");
+          assert.deepEqual([...new Set(requested)], ["never"]);
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
