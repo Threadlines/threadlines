@@ -215,6 +215,18 @@ interface PiModelRef {
   readonly modelId: string;
 }
 
+/** What a request cost, or undefined when Pi did not say. */
+function piSpentTokens(usage: PiUsage | undefined): number | undefined {
+  const spent = Math.round(
+    usage?.totalTokens ??
+      (usage?.input ?? 0) +
+        (usage?.cacheRead ?? 0) +
+        (usage?.cacheWrite ?? 0) +
+        (usage?.output ?? 0),
+  );
+  return spent > 0 ? spent : undefined;
+}
+
 export interface PiAdapterOptions {
   readonly promptSuggestions?: Effect.Effect<boolean>;
   readonly instanceId: ProviderInstanceId;
@@ -1628,14 +1640,18 @@ export function makePiAdapter(options: PiAdapterOptions) {
                 },
               },
             });
-            if (!failed && postTokens !== undefined) {
+            // The context shrinks to `postTokens`, but writing the summary cost
+            // its own request, and that is what a goal's budget pays. Without a
+            // size after, zero leaves the last context reading in place.
+            const spentTokens = piSpentTokens(value.result?.usage) ?? postTokens;
+            if (!failed && spentTokens !== undefined) {
               yield* emit({
                 type: "thread.token-usage.updated",
                 ...(yield* eventBase(ctx, turnId)),
                 payload: {
                   usage: {
-                    usedTokens: postTokens,
-                    lastUsedTokens: postTokens,
+                    usedTokens: postTokens ?? 0,
+                    lastUsedTokens: spentTokens,
                     ...(ctx.contextWindow && ctx.contextWindow > 0
                       ? { maxTokens: ctx.contextWindow }
                       : {}),

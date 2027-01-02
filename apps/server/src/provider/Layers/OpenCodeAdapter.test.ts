@@ -1066,6 +1066,74 @@ describe("OpenCodeAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.live("asks again when a Stop misses a subagent, and names one that keeps running", () =>
+    Effect.gen(function* () {
+      const asked: Array<string> = [];
+      const running: Record<string, unknown> = { ses_slow: {}, ses_stuck: {} };
+      const { adapter, allEvents, send, next, threadId, cwd } = yield* harnessWith({
+        "session.active": () => ({ ...running }),
+        "session.interrupt": ({ sessionID }: { sessionID: string }) => {
+          asked.push(sessionID);
+          if (sessionID === ROOT) return { interrupted: false };
+          if (sessionID === "ses_stuck" || asked.filter((id) => id === sessionID).length === 1) {
+            throw new Error("OpenCode is busy");
+          }
+          delete running[sessionID];
+          return { interrupted: true };
+        },
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      yield* adapter.sendTurn({ threadId, messageId: MessageId.make("m1"), input: "delegate" });
+      yield* send("session.execution.started", { sessionID: ROOT });
+      for (const [sessionID, title] of [
+        ["ses_slow", "Audit deps"],
+        ["ses_stuck", "Fix tests"],
+      ]) {
+        yield* send("session.created", { sessionID, parentID: ROOT, agent: "general", title });
+        yield* next((event) => event.type === "subagent.metadata.updated");
+      }
+      const call = { sessionID: ROOT, assistantMessageID: "msg_a", id: "call_stuck" };
+      yield* send("session.tool.input.started", { ...call, name: "subagent" });
+      yield* send("session.tool.called", {
+        ...call,
+        input: { agent: "general", description: "Fix tests", prompt: "Fix" },
+        executed: false,
+      });
+
+      yield* adapter.interruptTurn(threadId);
+      // The call that started it names it only now. It is still to be stopped.
+      yield* send("session.tool.progress", {
+        sessionID: ROOT,
+        id: "call_stuck",
+        metadata: { sessionID: "ses_stuck", status: "running" },
+      });
+      yield* next((event) => event.type === "turn.completed");
+      const warnings = () => allEvents.filter((event) => event.type === "runtime.warning");
+      yield* waitUntil("the warning", () => warnings().length > 0, 10_000);
+
+      expect(asked.filter((id) => id === "ses_slow")).toHaveLength(2);
+      expect(asked.filter((id) => id === "ses_stuck")).toHaveLength(5);
+      // The one that ended did so without an event of its own.
+      expect(
+        allEvents.filter(
+          (event) =>
+            event.type === "subagent.metadata.updated" && event.payload.status === "interrupted",
+        ),
+      ).toMatchObject([{ payload: { agentThreadId: "ses_slow" } }]);
+      expect(warnings()).toMatchObject([
+        { payload: { message: "A subagent may still be running after Stop: Fix tests" } },
+      ]);
+
+      // Ending the session can't reach it either, and OpenCode's server runs on.
+      yield* adapter.stopSession(threadId);
+      yield* next((event) => event.type === "session.exited");
+      expect(warnings()).toHaveLength(2);
+      expect(warnings()[1]).toMatchObject({
+        payload: { message: expect.stringContaining("may still be running") },
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live("stops one background subagent without stopping the agent", () =>
     Effect.gen(function* () {
       const { adapter, calls, send, next, threadId, cwd } = yield* harness;
@@ -2085,6 +2153,42 @@ describe("OpenCodeAdapter", () => {
       const usageEvent = yield* next((event) => event.type === "thread.token-usage.updated");
       expect(usageEvent.payload).toMatchObject({
         usage: { usedTokens: 2000, lastInputTokens: 1200, lastCachedInputTokens: 500 },
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("charges reasoning and subagents to the turn, and leaves them out of the context", () =>
+    Effect.gen(function* () {
+      const { adapter, send, next, threadId, cwd } = yield* harness;
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      const { turnId } = yield* adapter.sendTurn({
+        threadId,
+        messageId: MessageId.make("m1"),
+        input: "delegate",
+      });
+      yield* send("session.execution.started", { sessionID: ROOT });
+      yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: "msg_tl_m1" });
+      const reading = (sessionID: string, tokens: Record<string, unknown>) =>
+        Effect.gen(function* () {
+          yield* send("session.step.ended", { sessionID, assistantMessageID: "msg_a", tokens });
+          return yield* next((event) => event.type === "thread.token-usage.updated");
+        });
+      expect(
+        yield* reading(ROOT, { input: 400, output: 70, reasoning: 30, cache: { read: 200 } }),
+      ).toMatchObject({ turnId, payload: { usage: { usedTokens: 670, lastUsedTokens: 700 } } });
+
+      yield* send("session.created", { sessionID: "ses_child", parentID: ROOT, agent: "general" });
+      yield* next((event) => event.type === "subagent.metadata.updated");
+      yield* send("session.execution.succeeded", { sessionID: ROOT });
+      yield* next((event) => event.type === "turn.completed");
+      // Started between turns, by a subagent the turn left working.
+      yield* send("session.created", { sessionID: "ses_nested", parentID: "ses_child" });
+      expect(
+        yield* reading("ses_nested", { input: 90, output: 5, reasoning: 5, cache: { read: 10 } }),
+      ).toMatchObject({
+        turnId,
+        providerRefs: { providerThreadId: "ses_nested" },
+        payload: { usage: { usedTokens: 0, lastUsedTokens: 110 } },
       });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );

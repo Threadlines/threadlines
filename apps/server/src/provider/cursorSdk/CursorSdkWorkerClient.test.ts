@@ -7,6 +7,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Schedule from "effect/Schedule";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -107,6 +108,7 @@ const workspaceKey = ({ local, teamId }) => JSON.stringify([
 ]);
 let agentCounter = 0;
 let runCounter = 0;
+const hangingRuns = [];
 
 export const Cursor = {
   configure: () => {},
@@ -245,6 +247,29 @@ function makeAgentHandle(agentId, localStore, opts) {
     send: async (message, sendOpts) => {
       const text = typeof message === "string" ? message : message.text;
       if (startInFlight) throw new Error("Agent already has an active run.");
+      if (text === "RUN_LOG") {
+        return {
+          id: "run-log",
+          async *stream() {},
+          wait: async () => ({ status: "finished", result: hangingRuns.join(",") }),
+          cancel: async () => {},
+        };
+      }
+      if (text.startsWith("HANG")) {
+        hangingRuns.push("started " + text);
+        if (text === "HANG_START") await new Promise((resolve) => setTimeout(resolve, 150));
+        let cancelled;
+        const ended = new Promise((resolve) => { cancelled = resolve; });
+        return {
+          id: "run-" + text,
+          async *stream() {},
+          wait: async () => {
+            await ended;
+            return { status: "cancelled" };
+          },
+          cancel: async () => { hangingRuns.push("cancelled " + text); cancelled(); },
+        };
+      }
       if (text === "SLOW_START") {
         startInFlight = true;
         await new Promise((resolve) => setTimeout(resolve, 150));
@@ -858,6 +883,46 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
           status: "finished",
           result: expect.stringContaining("echo:hello"),
         });
+      }),
+    ));
+
+  it("ends a generation nobody waits for, and nothing else in the shared worker", () =>
+    withWorker("cursor-worker-textgen-cancel-", ({ client }) =>
+      Effect.gen(function* () {
+        const generate = (prompt: string, timeout?: Duration.Input) =>
+          client.request(
+            "textgen.run",
+            { prompt, model: { id: "default" } },
+            timeout === undefined ? {} : { timeout },
+          );
+        const other = yield* generate("HANG_OTHER").pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const logged = (entry: string) =>
+          generate("RUN_LOG").pipe(
+            Effect.repeat({
+              until: ({ text }) => text.split(",").includes(entry),
+              schedule: Schedule.spaced("10 millis"),
+            }),
+            Effect.timeout("5 seconds"),
+          );
+
+        // The worker is up, so what follows gets as far as a run.
+        yield* logged("started HANG_OTHER");
+
+        // One that times out, and one stopped while the SDK is still starting it.
+        expect(yield* generate("HANG_TIMEOUT", "1 second").pipe(Effect.flip)).toMatchObject({
+          code: "timeout",
+        });
+        yield* logged("cancelled HANG_TIMEOUT");
+        const stopped = yield* generate("HANG_START").pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* logged("started HANG_START");
+        yield* Fiber.interrupt(stopped);
+        const { text } = yield* logged("cancelled HANG_START");
+        expect(text).not.toContain("cancelled HANG_OTHER");
+        expect(other.pollUnsafe()).toBeUndefined();
       }),
     ));
 

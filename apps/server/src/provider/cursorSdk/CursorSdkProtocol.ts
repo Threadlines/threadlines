@@ -323,6 +323,11 @@ export interface CursorSdkRequestMap {
     readonly params: CursorSdkTextGenParams;
     readonly result: { readonly text: string; readonly usage?: CursorSdkTokenUsage };
   };
+  /** Ends a `textgen.run` nobody waits for any more, by the id of its request. */
+  readonly "textgen.cancel": {
+    readonly params: { readonly requestId: string };
+    readonly result: { readonly cancelled: boolean };
+  };
   readonly shutdown: {
     readonly params: Record<string, never>;
     readonly result: { readonly ok: true };

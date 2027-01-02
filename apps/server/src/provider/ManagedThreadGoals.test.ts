@@ -30,6 +30,7 @@ const makeState = (overrides: Partial<ManagedGoalState> = {}): ManagedGoalState 
   boundTurnId: TurnId.make("turn-1"),
   awaitingTurnStart: false,
   pendingPromptKind: null,
+  turnIds: new Set(),
   replyTail: "",
   turnLastTokensSum: 5_000,
   turnPeakUsedTokens: 0,

@@ -113,6 +113,7 @@ import {
   type ManagedGoalState,
   accumulateManagedGoalElapsedSeconds,
   appendManagedGoalReplyTail,
+  bindManagedGoalToTurn,
   computeManagedGoalTurnTokens,
   evaluateManagedGoalTurn,
   formatManagedGoalContinuePrompt,
@@ -1198,6 +1199,42 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       );
     });
 
+  /** Counts what a subagent spent, and ends the goal when that reaches its budget between rounds. */
+  const chargeManagedGoalForChild = (
+    source: {
+      readonly instanceId: ProviderInstanceId;
+      readonly provider: ProviderDriverKind;
+    },
+    threadId: ThreadId,
+    entry: ManagedGoalState,
+    spent: number,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const tokensUsed = entry.snapshot.tokensUsed + spent;
+      entry.snapshot = { ...entry.snapshot, tokensUsed };
+      // The end of a running round checks the budget and publishes the total.
+      if (entry.boundTurnId !== null || entry.awaitingTurnStart) return;
+      if (entry.snapshot.status === "active") {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const tokenBudget = entry.supportsTokenBudget ? entry.snapshot.tokenBudget : null;
+        const overBudget = tokenBudget != null && tokensUsed >= tokenBudget;
+        entry.snapshot = {
+          ...entry.snapshot,
+          timeUsedSeconds: accumulateManagedGoalElapsedSeconds(entry, nowMs),
+          updatedAt: yield* nowIso,
+          ...(overBudget
+            ? { status: "budgetLimited" as const, lastCheck: "Token budget reached" }
+            : {}),
+        };
+        entry.activeSinceMs = overBudget ? null : nowMs;
+        if (overBudget) {
+          entry.pendingPromptKind = null;
+          entry.revision = allocateManagedGoalRevision();
+        }
+      }
+      yield* emitManagedGoalEvent(source, threadId, entry.snapshot);
+    });
+
   const observeManagedGoalEvent = (
     source: {
       readonly instanceId: ProviderInstanceId;
@@ -1210,8 +1247,26 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         return;
       }
       // Child-session events (for example OpenCode subagent sessions) carry a
-      // distinct providerThreadId and must not evaluate the parent's goal.
+      // distinct providerThreadId and must not evaluate the parent's goal. What
+      // a child spends still counts toward the goal whose turn started it, even
+      // when it reports between two turns.
       if (event.providerRefs?.providerThreadId !== undefined) {
+        const parentGoal = managedGoals.get(event.threadId);
+        // Cursor names its own session on every event. Only a child's reading
+        // leaves out the context in use.
+        const spent =
+          event.type === "thread.token-usage.updated" && event.payload.usage.usedTokens === 0
+            ? (event.payload.usage.lastUsedTokens ?? 0)
+            : 0;
+        if (
+          spent > 0 &&
+          parentGoal !== undefined &&
+          parentGoal.providerInstanceId === source.instanceId &&
+          event.turnId !== undefined &&
+          parentGoal.turnIds.has(event.turnId)
+        ) {
+          yield* chargeManagedGoalForChild(source, event.threadId, parentGoal, spent);
+        }
         return;
       }
       if (event.type === "thread.token-usage.updated") {
@@ -1229,8 +1284,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           turnId: event.turnId ?? null,
         });
         if (matchesEntry && entry.awaitingTurnStart && event.turnId !== undefined) {
-          entry.boundTurnId = event.turnId;
-          entry.awaitingTurnStart = false;
+          bindManagedGoalToTurn(entry, event.turnId);
         }
         return;
       }
@@ -2932,8 +2986,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             currentEntry.revision === managedRevisionBeforeSend &&
             currentEntry.awaitingTurnStart
           ) {
-            currentEntry.boundTurnId = turn.turnId;
-            currentEntry.awaitingTurnStart = false;
+            bindManagedGoalToTurn(currentEntry, turn.turnId);
           }
         }
         // The provider has the turn from here: what follows is bookkeeping. A
@@ -3816,16 +3869,26 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           }
           flushManagedGoalTurnTokens(sameInstanceExisting);
           const timeUsedSeconds = accumulateManagedGoalElapsedSeconds(sameInstanceExisting, nowMs);
+          // Subagents can spend the rest of the budget while the goal waits. The
+          // user may resume it past that, but it does not do so by itself.
+          const { tokenBudget, tokensUsed } = sameInstanceExisting.snapshot;
+          const overBudget =
+            input.origin === "automatic" && tokenBudget != null && tokensUsed >= tokenBudget;
           sameInstanceExisting.snapshot = {
             ...sameInstanceExisting.snapshot,
-            status: "active",
             timeUsedSeconds,
             updatedAt: createdAt,
+            ...(overBudget
+              ? { status: "budgetLimited" as const, lastCheck: "Token budget reached" }
+              : { status: "active" as const }),
           };
-          sameInstanceExisting.activeSinceMs = nowMs;
+          sameInstanceExisting.activeSinceMs = overBudget ? null : nowMs;
           sameInstanceExisting.roundsSinceResume = 0;
-          sameInstanceExisting.pendingPromptKind =
-            (sameInstanceExisting.snapshot.checks ?? 0) === 0 ? "start" : "continue";
+          sameInstanceExisting.pendingPromptKind = overBudget
+            ? null
+            : (sameInstanceExisting.snapshot.checks ?? 0) === 0
+              ? "start"
+              : "continue";
           sameInstanceExisting.boundTurnId = null;
           sameInstanceExisting.awaitingTurnStart = false;
           sameInstanceExisting.revision = allocateManagedGoalRevision();
@@ -3903,6 +3966,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   ? "continue"
                   : "start"
                 : null,
+            turnIds: sameInstanceExisting?.turnIds ?? new Set(),
             replyTail: "",
             turnLastTokensSum: 0,
             turnPeakUsedTokens: 0,
@@ -4264,8 +4328,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             acceptedEntry.revision === expectedRevision &&
             acceptedEntry.awaitingTurnStart
           ) {
-            acceptedEntry.boundTurnId = turn.turnId;
-            acceptedEntry.awaitingTurnStart = false;
+            bindManagedGoalToTurn(acceptedEntry, turn.turnId);
           }
           // Best-effort bookkeeping after adapter acceptance (same invariant as sendTurn).
           yield* directory

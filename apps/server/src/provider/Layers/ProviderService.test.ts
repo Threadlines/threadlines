@@ -350,6 +350,7 @@ function makeFakeCodexAdapter(
       manualContextCompaction: "supported",
       reviewStart: provider === CODEX_DRIVER ? "supported" : "unsupported",
       threadGoals: provider === CODEX_DRIVER ? "supported" : "unsupported",
+      ...(provider === OPENCODE_DRIVER ? { threadGoalBudget: "supported" as const } : {}),
       earlySessionStart: provider === CODEX_DRIVER ? "supported" : "unsupported",
     },
     // Like the real Claude adapter: it places the device note itself.
@@ -3052,9 +3053,32 @@ routing.layer("ProviderServiceLive routing", (it) => {
         yield* Effect.yieldNow;
         yield* Effect.yieldNow;
 
+        // What a subagent spends counts toward the goal whose turn started it,
+        // after that turn too. One from before the goal is not the goal's, and a
+        // reading with a context size is the agent's own (Cursor names itself).
+        for (const [turnId, lastUsedTokens, usedTokens] of [
+          [turn1Id, 700, 0],
+          ["turn-before-goal", 9_000, 0],
+          [turn1Id, 4_000, 4_000],
+        ] as const) {
+          routing.cursor.emit({
+            type: "thread.token-usage.updated",
+            eventId: asEventId(`evt-managed-child-tokens-${lastUsedTokens}`),
+            provider: CURSOR_DRIVER,
+            createdAt: "2026-01-01T00:00:03.500Z",
+            threadId,
+            turnId,
+            providerRefs: { providerThreadId: "child-session-1" },
+            payload: { usage: { usedTokens, lastUsedTokens } },
+          } as unknown as LegacyProviderRuntimeEvent);
+        }
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
         const afterRound1 = yield* provider.getThreadGoal({ threadId });
         assert.equal(afterRound1?.status, "active");
         assert.equal(afterRound1?.checks, 1);
+        assert.equal(afterRound1?.tokensUsed, 700);
 
         const round2 = yield* provider.dispatchManagedGoalTurn!({
           threadId,
@@ -3099,6 +3123,86 @@ routing.layer("ProviderServiceLive routing", (it) => {
         yield* Fiber.interrupt(collector);
         assert.isTrue(goalEvents.some((event) => event.type === "goal.cleared"));
       }),
+  );
+
+  it.effect("ends a goal at its budget when a subagent reports its spend between rounds", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-managed-goal-child-budget");
+      yield* provider.startSession(threadId, {
+        provider: OPENCODE_DRIVER,
+        providerInstanceId: ProviderInstanceId.make("opencode"),
+        threadId,
+        cwd: "/tmp/project-managed-goal-child-budget",
+        runtimeMode: "full-access",
+      });
+      const published: Array<unknown> = [];
+      const collector = yield* Stream.runForEach(provider.streamEvents, (event) =>
+        Effect.sync(() => {
+          if (event.threadId === threadId && event.type === "goal.updated") {
+            published.push([event.payload.goal.status, event.payload.goal.tokensUsed]);
+          }
+        }),
+      ).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* provider.setThreadGoal({ threadId, objective: "Keep it green", tokenBudget: 1_000 });
+      const { turnId } = yield* provider.dispatchManagedGoalTurn!({ threadId });
+      const spend = (name: string, usage: object, child: boolean) => {
+        routing.opencode.emit({
+          type: "thread.token-usage.updated",
+          eventId: asEventId(`evt-child-budget-${name}`),
+          provider: OPENCODE_DRIVER,
+          createdAt: "2026-01-01T00:00:01.000Z",
+          threadId,
+          turnId,
+          ...(child ? { providerRefs: { providerThreadId: "ses_child" } } : {}),
+          payload: { usage },
+        } as unknown as LegacyProviderRuntimeEvent);
+        return Effect.yieldNow.pipe(Effect.andThen(Effect.yieldNow));
+      };
+      yield* spend("root", { usedTokens: 600, lastUsedTokens: 600 }, false);
+      routing.opencode.emit({
+        type: "turn.completed",
+        eventId: asEventId("evt-child-budget-turn-done"),
+        provider: OPENCODE_DRIVER,
+        createdAt: "2026-01-01T00:00:02.000Z",
+        threadId,
+        turnId,
+        payload: { state: "completed" },
+      } as unknown as LegacyProviderRuntimeEvent);
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      yield* spend("child", { usedTokens: 0, lastUsedTokens: 500 }, true);
+
+      assert.deepEqual(published, [
+        ["active", 0],
+        ["active", 600],
+        ["budgetLimited", 1_100],
+      ]);
+      assert.deepEqual(yield* provider.dispatchManagedGoalTurn!({ threadId }), {
+        dispatched: false,
+      });
+
+      // Spent after the goal ended, and still the goal's.
+      yield* spend("late", { usedTokens: 0, lastUsedTokens: 50 }, true);
+      assert.deepEqual(published.at(-1), ["budgetLimited", 1_150]);
+
+      // Waiting for something else does not start it again. The user can.
+      yield* provider.setThreadGoal({ threadId, status: "paused", origin: "automatic" });
+      const waited = yield* provider.setThreadGoal({
+        threadId,
+        status: "active",
+        origin: "automatic",
+      });
+      assert.equal(waited.status, "budgetLimited");
+      assert.equal(
+        (yield* provider.setThreadGoal({ threadId, status: "active" })).status,
+        "active",
+      );
+      yield* provider.clearThreadGoal({ threadId });
+      yield* provider.stopSession({ threadId });
+      yield* Fiber.interrupt(collector);
+    }),
   );
 
   it.effect(

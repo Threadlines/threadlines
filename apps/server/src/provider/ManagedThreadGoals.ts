@@ -128,6 +128,8 @@ export interface ManagedGoalState {
   awaitingTurnStart: boolean;
   /** Next prompt kind to dispatch once the thread is idle and unblocked. */
   pendingPromptKind: ManagedGoalPendingKind | null;
+  /** Every turn this goal ran: what their subagents spend counts toward it, whenever they report. */
+  readonly turnIds: Set<TurnId>;
   /** Bounded tail of assistant text for the bound root turn. */
   replyTail: string;
   /** Cumulative per-call tokens reported during the bound root turn. */
@@ -136,6 +138,12 @@ export interface ManagedGoalState {
   turnPeakUsedTokens: number;
   /** Baseline context fill when the goal started, for fill-only telemetry. */
   baselineContextTokens: number | null;
+}
+
+export function bindManagedGoalToTurn(state: ManagedGoalState, turnId: TurnId): void {
+  state.boundTurnId = turnId;
+  state.awaitingTurnStart = false;
+  state.turnIds.add(turnId);
 }
 
 export function appendManagedGoalReplyTail(current: string, delta: string): string {
